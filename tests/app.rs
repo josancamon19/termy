@@ -871,8 +871,13 @@ fn pasted_text_cannot_end_the_paste() {
 
 #[test]
 fn a_large_paste_arrives_whole() {
-    // The program stays after it has counted: the app ends with its program.
-    let app = App::start(None, &["/bin/sh", "-c", "printf ready; wc -c; sleep 30"]);
+    // The program stays after it has counted: the app ends with its program. No echo:
+    // under a megabyte of input the terminal driver drops some of its echo, which is
+    // not what is counted here.
+    let app = App::start(
+        None,
+        &["/bin/sh", "-c", "stty -echo; printf ready; wc -c; sleep 30"],
+    );
     app.wait("ready");
     let line = format!("{}\n", "0123456789".repeat(6));
     let text = line.repeat((1 << 20) / line.len());
@@ -881,7 +886,7 @@ fn a_large_paste_arrives_whole() {
     app.ok(&Request::Send {
         text: "\u{4}".into(),
     });
-    app.wait(&format!(r"^ *{}$", text.len()));
+    app.wait(&format!(r"\s{}$", text.len()));
 }
 
 #[test]
