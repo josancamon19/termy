@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command as Process, ExitCode};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
@@ -37,7 +37,7 @@ use winit::platform::macos::{
 };
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use self::keymap::{KeyParts, key_input};
 use self::renderers::Renderers;
@@ -86,7 +86,7 @@ pub fn run() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let config = read_config(args.config.as_deref());
+    let (config, config_path) = read_config(args.config.as_deref());
     trace::step("config");
     let bindings = Bindings::new(&config.keys).unwrap_or_else(|error| {
         eprintln!("termy: {error}; the default shortcuts are used");
@@ -155,6 +155,7 @@ pub fn run() -> ExitCode {
     let pasteboard = Pasteboard::general();
     let mut app = App {
         config: Rc::new(config),
+        config_path,
         bindings: Rc::new(bindings),
         first: Some((mailbox, started)),
         tabs: Tabs::default(),
@@ -180,6 +181,8 @@ pub fn run() -> ExitCode {
 /// The app's state on the main thread.
 struct App {
     config: Rc<Config>,
+    /// Where the config was read from.
+    config_path: PathBuf,
     bindings: Rc<Bindings>,
     /// The first tab's mailbox, and what the starter thread hands over, until the
     /// first window is open.
@@ -364,20 +367,62 @@ impl App {
         }
     }
 
-    /// Does what a shortcut's action asks of the app.
-    fn perform(&mut self, action: Action) -> Result<(), String> {
+    /// Does what a shortcut's action asks: the tab's actions in the tab, the rest
+    /// here. Tabs and windows of their own are for the next version: those actions
+    /// do nothing.
+    fn perform(&mut self, event_loop: &ActiveEventLoop, action: Action) -> Result<(), String> {
+        let hidden = self.hidden;
         let Some(open) = self.tabs.first_mut() else {
             return Err("there is no window".into());
         };
+        if open.tab.perform(&action) {
+            // A new font size: the window grows and shrinks by its cells.
+            let (width, height) = open.tab.geometry().cell;
+            open.window
+                .set_resize_increments(Some(PhysicalSize::new(width, height)));
+            return Ok(());
+        }
         match action {
-            Action::Copy => open.tab.copy(),
             Action::Paste => {
                 if let Some(text) = self.pasteboard.text() {
                     open.tab.paste(&text);
                 }
             }
-            action => return Err(format!("not yet: {}", action.name())),
+            // A window never shown stays as it is.
+            Action::ToggleFullScreen if hidden => {}
+            Action::ToggleFullScreen => {
+                let full = open.window.fullscreen().is_some();
+                open.window
+                    .set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+            }
+            Action::OpenConfig => self.open_config()?,
+            Action::CloseTab => {
+                let id = open.window.id();
+                self.close(event_loop, id);
+            }
+            Action::NewWindow
+            | Action::NewTab
+            | Action::NextTab
+            | Action::PreviousTab
+            | Action::GoToTab(_) => {}
+            action => return Err(format!("\"{}\" is not done here", action.name())),
         }
+        Ok(())
+    }
+
+    /// Opens the config file in the user's text editor, writing the commented
+    /// defaults first when there is none.
+    fn open_config(&self) -> Result<(), String> {
+        let path = &self.config_path;
+        config::write_default_if_missing(path)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let mut child = editor(path)
+            .spawn()
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        // `open` ends at once; it is collected off this thread.
+        let _ = thread::Builder::new()
+            .name("termy-open".into())
+            .spawn(move || child.wait());
         Ok(())
     }
 
@@ -420,10 +465,10 @@ impl App {
 
     /// Answers a request from the automation socket.
     #[cfg(feature = "automation")]
-    fn automate(&mut self, call: automation::Call) {
+    fn automate(&mut self, event_loop: &ActiveEventLoop, call: automation::Call) {
         use termy::control::Request;
         let reply = match &call.request {
-            Request::Key { chords } => automation::Reply::Done(self.press(chords)),
+            Request::Key { chords } => automation::Reply::Done(self.press(event_loop, chords)),
             Request::Clipboard { set } => {
                 if let Some(text) = set {
                     self.pasteboard.set_text(text);
@@ -439,11 +484,8 @@ impl App {
             },
             Request::Action { name } => {
                 let action = Action::named(name).ok_or(format!("there is no action \"{name}\""));
-                automation::Reply::Done(
-                    action
-                        .and_then(|action| self.perform(action))
-                        .map(|()| String::new()),
-                )
+                let done = action.and_then(|action| self.perform(event_loop, action));
+                automation::Reply::Done(done.map(|()| String::new()))
             }
             request => match self.tabs.first_mut() {
                 Some(open) => {
@@ -461,13 +503,13 @@ impl App {
     /// Presses keys named like shortcuts, as a US keyboard would, so that shortcuts
     /// apply.
     #[cfg(feature = "automation")]
-    fn press(&mut self, chords: &[String]) -> Result<String, String> {
+    fn press(&mut self, event_loop: &ActiveEventLoop, chords: &[String]) -> Result<String, String> {
         for chord in chords {
             let (mods, key) = termy::input::parse_chord(chord)?;
             let input = termy::input::KeyInput::press(key, mods);
             let open = self.tabs.first_mut().ok_or("there is no window yet")?;
             if let Some(action) = open.tab.key(input) {
-                self.perform(action)?;
+                self.perform(event_loop, action)?;
             }
         }
         Ok(String::new())
@@ -506,7 +548,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Mail(number) => self.mail(event_loop, number),
             #[cfg(feature = "automation")]
-            UserEvent::Automation(call) => self.automate(call),
+            UserEvent::Automation(call) => self.automate(event_loop, call),
             #[cfg(feature = "automation")]
             UserEvent::Quit => self.close_all(event_loop),
         }
@@ -546,8 +588,9 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let action = key_input(&parts, mods).and_then(|input| open.tab.key(input));
                 if let Some(action) = action {
-                    // A shortcut the app has nothing for yet does nothing.
-                    let _ = self.perform(action);
+                    if let Err(error) = self.perform(event_loop, action) {
+                        eprintln!("termy: {error}");
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -614,8 +657,12 @@ impl ApplicationHandler<UserEvent> for App {
         let mut next: Option<Instant> = None;
         let mut drawn = false;
         for open in self.tabs.values_mut() {
-            // A selection dragged past an edge scrolls on its own.
-            if let Some(at) = open.tab.drag_tick(now) {
+            // A selection dragged past an edge scrolls on its own; a blinking cursor
+            // blinks.
+            for at in [open.tab.drag_tick(now), open.tab.blink(now)]
+                .into_iter()
+                .flatten()
+            {
                 next = Some(next.map_or(at, |next| next.min(at)));
             }
             let mut frame = open.tab.frame(now);
@@ -726,17 +773,17 @@ fn event_loop(quiet: bool) -> Result<EventLoop<UserEvent>, String> {
         .map_err(|error| format!("cannot start: {error}"))
 }
 
-/// The config: the file asked for, else the one at the usual place, where the
-/// commented defaults are written at the first start. A file that cannot be used is
-/// said, and the defaults are used.
-fn read_config(asked: Option<&Path>) -> Config {
+/// The config, and where it is: the file asked for, else the one at the usual
+/// place, where the commented defaults are written at the first start. A file that
+/// cannot be used is said, and the defaults are used.
+fn read_config(asked: Option<&Path>) -> (Config, PathBuf) {
     let path = match asked {
         Some(path) if !path.exists() => {
             eprintln!(
                 "termy: {} is not there; the defaults are used",
                 path.display()
             );
-            return Config::default();
+            return (Config::default(), path.to_owned());
         }
         Some(path) => path.to_owned(),
         None => {
@@ -750,10 +797,18 @@ fn read_config(asked: Option<&Path>) -> Config {
             path
         }
     };
-    config::load(&path).unwrap_or_else(|error| {
+    let config = config::load(&path).unwrap_or_else(|error| {
         eprintln!("termy: {}: {error}; the defaults are used", path.display());
         Config::default()
-    })
+    });
+    (config, path)
+}
+
+/// What opens a file in the user's text editor.
+fn editor(path: &Path) -> Process {
+    let mut command = Process::new("/usr/bin/open");
+    command.arg("-t").arg(path);
+    command
 }
 
 fn usage() -> String {
@@ -801,6 +856,14 @@ fn alt_keys(option: OptionAsAlt) -> AltKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_config_opens_in_an_editor() {
+        let command = editor(Path::new("/somewhere/termy/config.toml"));
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["-t", "/somewhere/termy/config.toml"]);
+    }
 
     #[test]
     fn closing_twice_is_closing_once() {

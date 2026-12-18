@@ -911,3 +911,179 @@ fn a_program_sets_the_clipboard_only_in_the_window_the_user_is_in() {
     assert!(!screen.contains("52;"), "{screen}");
     assert_eq!(clipboard(&app), "hello");
 }
+
+#[test]
+fn the_page_keys_scroll_and_typing_returns() {
+    let app = App::start(
+        None,
+        &["/bin/sh", "-c", "seq 1 200; stty raw -echo; exec cat -v"],
+    );
+    app.wait("^200$");
+    app.ok(&Request::Key {
+        chords: vec!["shift+pageup".into()],
+    });
+    let rows = number(&app.window()["rows"]);
+    app.wait_for_window(|window| window["scrolled_back"] == rows);
+    app.ok(&Request::Key {
+        chords: vec!["a".into()],
+    });
+    app.wait_for_window(|window| window["scrolled_back"] == 0);
+}
+
+#[test]
+fn clear_leaves_the_prompt() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "seq 1 100; printf 'prompt> '; stty raw -echo; exec cat -v",
+        ],
+    );
+    // The screen's text leaves out the spaces at the end of a row.
+    app.wait("^prompt>$");
+    app.ok(&Request::Key {
+        chords: vec!["cmd+k".into()],
+    });
+    let history = app.ok(&Request::Text { history: true });
+    assert!(history.starts_with("prompt>\n"), "{history}");
+    // Nothing went to the program, which would show it.
+    thread::sleep(Duration::from_millis(200));
+    let screen = app.ok(&Request::Text { history: false });
+    assert!(screen.starts_with("prompt>\n"), "{screen}");
+}
+
+#[test]
+fn zoom_changes_the_cell_and_the_grid_not_the_window() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "trap 'stty size' WINCH; echo ready; while :; do sleep 0.05; done",
+        ],
+    );
+    app.wait("^ready$");
+    let before = app.window();
+    app.ok(&Request::Key {
+        chords: vec!["cmd+=".into()],
+    });
+    let bigger = app.wait_for_window(|window| window["font_size"] == 15.0);
+    assert!(number(&bigger["cell_height"]) > number(&before["cell_height"]));
+    assert!(number(&bigger["cols"]) < number(&before["cols"]));
+    assert!(number(&bigger["rows"]) < number(&before["rows"]));
+    assert_eq!(
+        (&bigger["width"], &bigger["height"]),
+        (&before["width"], &before["height"])
+    );
+    app.wait(&format!("^{} {}$", bigger["rows"], bigger["cols"]));
+
+    app.ok(&Request::Key {
+        chords: vec!["cmd+0".into()],
+    });
+    let back = app.wait_for_window(|window| window["font_size"] == 14.0);
+    for what in [
+        "cell_width",
+        "cell_height",
+        "cols",
+        "rows",
+        "width",
+        "height",
+    ] {
+        assert_eq!(back[what], before[what], "{what}");
+    }
+    app.ok(&Request::Key {
+        chords: vec!["cmd+minus".into(); 300],
+    });
+    app.wait_for_window(|window| window["font_size"] == 6.0);
+}
+
+#[test]
+fn focus_is_told_to_a_program_that_asked_and_shown_in_the_cursor() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[?1004hready'; stty raw -echo; exec cat -v",
+        ],
+    );
+    app.wait("ready");
+    let config = Config::default();
+    let picture = |focused: bool, screen: &str| {
+        let shot = app.folder.join(format!("focus-{focused}.png"));
+        app.ok(&Request::Png {
+            path: shot.to_str().unwrap().into(),
+        });
+        let replayed = replay_snapshot(
+            screen.as_bytes(),
+            120,
+            36,
+            config.scrollback.lines,
+            &Palette::from_config(&config.colors),
+            config.cursor,
+        );
+        let view = View {
+            cursor_shown: true,
+            focused,
+        };
+        let expected = renderer(&config).image(&replayed, view).unwrap();
+        let expected_file = app.folder.join(format!("expected-{focused}.png"));
+        write_png(&expected, &expected_file).unwrap();
+        std::fs::read(&shot).unwrap() == std::fs::read(&expected_file).unwrap()
+    };
+    app.ok(&Request::Focus { focused: true });
+    app.wait(r"^ready\^\[\[I$");
+    assert!(picture(true, "ready^[[I"), "the cursor is not full");
+    app.ok(&Request::Focus { focused: false });
+    app.wait(r"^ready\^\[\[I\^\[\[O$");
+    assert!(picture(false, "ready^[[I^[[O"), "the cursor is not hollow");
+}
+
+#[test]
+fn a_blinking_cursor_blinks_and_an_idle_window_draws_nothing() {
+    for (blink, fewest, most) in [(true, 2, 5), (false, 0, 0)] {
+        let config = format!("[cursor]\nblink = {blink}\n");
+        let app = App::start(Some(&config), &["/bin/sh", "-c", "printf ready; sleep 30"]);
+        app.wait("ready");
+        app.ok(&Request::Focus { focused: true });
+        // The frame for the focus is drawn first.
+        thread::sleep(Duration::from_millis(100));
+        let first = number(&app.window()["frames"]);
+        thread::sleep(Duration::from_secs(2));
+        let frames = number(&app.window()["frames"]) - first;
+        assert!(
+            (fewest..=most).contains(&frames),
+            "blink = {blink}: {frames} frames in 2 s"
+        );
+    }
+}
+
+#[test]
+fn plan_four_actions_do_nothing_yet() {
+    let app = App::start(None, &["/bin/sh", "-c", "printf ready; sleep 30"]);
+    app.wait("ready");
+    let before = app.window();
+    for name in [
+        "new_window",
+        "new_tab",
+        "next_tab",
+        "previous_tab",
+        "go_to_tab_1",
+    ] {
+        app.ok(&Request::Action { name: name.into() });
+    }
+    let after = app.window();
+    for what in ["cols", "rows", "width", "height", "title"] {
+        assert_eq!(after[what], before[what], "{what}");
+    }
+    // A window never shown does not go full screen, which would show it.
+    app.ok(&Request::Action {
+        name: "toggle_full_screen".into(),
+    });
+    let after = app.window();
+    assert_eq!(
+        (&after["fullscreen"], &after["visible"]),
+        (&false.into(), &false.into())
+    );
+}

@@ -32,6 +32,12 @@ const MAX_TITLE: usize = 256;
 /// How often a selection dragged past the top or the bottom scrolls another line.
 const DRAG_SCROLL: Duration = Duration::from_millis(50);
 
+/// How long a blinking cursor shows, and how long it hides.
+const BLINK: Duration = Duration::from_millis(600);
+
+/// The smallest and the largest font a tab is zoomed to.
+const FONT_SIZES: (f32, f32) = (6.0, 72.0);
+
 /// The shape the pointer has over the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pointer {
@@ -100,6 +106,10 @@ pub struct Tab {
     taken: HashSet<Key>,
     /// What the pointer is doing.
     pointing: Pointing,
+    /// The cursor shows: off half the time while it blinks.
+    cursor_on: bool,
+    /// When a blinking cursor shows or hides next.
+    blink_at: Option<Instant>,
 }
 
 /// The pointer and its buttons.
@@ -173,6 +183,8 @@ impl Tab {
                 wheel: Wheel::default(),
                 tick: None,
             },
+            cursor_on: true,
+            blink_at: None,
         };
         tab.fit();
         Ok(tab)
@@ -266,7 +278,82 @@ impl Tab {
         if focused != self.focused {
             self.focused = focused;
             self.wanted = true;
+            if self.session.modes().focus_events {
+                let report: &'static [u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                self.session.write(report);
+            }
         }
+    }
+
+    /// Does what a shortcut's action asks of the tab; false when it is not the
+    /// tab's to do.
+    pub fn perform(&mut self, action: &Action) -> bool {
+        match action {
+            Action::ScrollPageUp => self.scroll(Scroll::PageUp),
+            Action::ScrollPageDown => self.scroll(Scroll::PageDown),
+            Action::ScrollToTop => self.scroll(Scroll::Top),
+            Action::ScrollToBottom => self.scroll(Scroll::Bottom),
+            Action::Clear => {
+                self.session.clear();
+                self.wanted = true;
+            }
+            Action::FontBigger => {
+                let size = (self.font_size + 1.0).min(FONT_SIZES.1);
+                self.zoom(size.max(self.font_size));
+            }
+            Action::FontSmaller => {
+                let size = (self.font_size - 1.0).max(FONT_SIZES.0);
+                self.zoom(size.min(self.font_size));
+            }
+            Action::FontReset => self.zoom(self.config.font.size),
+            Action::Copy => self.copy(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn scroll(&mut self, scroll: Scroll) {
+        self.session.scroll(scroll);
+        self.wanted = true;
+    }
+
+    /// Draws with another font size. The window keeps its size: the grid follows
+    /// the cell.
+    fn zoom(&mut self, size: f32) {
+        if size == self.font_size {
+            return;
+        }
+        match self.renderers.get(size, self.scale) {
+            Ok(renderer) => {
+                self.renderer = renderer;
+                self.font_size = size;
+                self.fit();
+            }
+            // Drawn as before.
+            Err(error) => eprintln!("termy: {error}"),
+        }
+    }
+
+    /// Shows and hides a blinking cursor, each for [`BLINK`], while the window has
+    /// the keyboard; a frame for each change and none between. When to call again:
+    /// `None` while the cursor does not blink.
+    pub fn blink(&mut self, now: Instant) -> Option<Instant> {
+        let blinks = self.focused && self.snapshot.cursor.is_some_and(|cursor| cursor.blinking);
+        if !blinks {
+            if !self.cursor_on {
+                self.cursor_on = true;
+                self.wanted = true;
+            }
+            self.blink_at = None;
+            return None;
+        }
+        let at = *self.blink_at.get_or_insert(now + BLINK);
+        if now >= at {
+            self.cursor_on = !self.cursor_on;
+            self.wanted = true;
+            self.blink_at = Some(now + BLINK);
+        }
+        self.blink_at
     }
 
     /// Whether anything of the window can be seen: nothing is drawn while it cannot
@@ -303,13 +390,16 @@ impl Tab {
         None
     }
 
-    /// Writes what was typed, and goes back to the bottom to show what it does.
+    /// Writes what was typed, and goes back to the bottom to show what it does. A
+    /// blinking cursor shows, and starts over.
     fn type_in(&mut self, bytes: Vec<u8>) {
         self.session.write(bytes);
         self.session.scroll(Scroll::Bottom);
-        if self.snapshot.scrolled_back > 0 {
+        if self.snapshot.scrolled_back > 0 || !self.cursor_on {
             self.wanted = true;
         }
+        self.cursor_on = true;
+        self.blink_at = None;
     }
 
     /// Asks the session for the selected text: it comes back as `Changes::copied`.
@@ -543,7 +633,7 @@ impl Tab {
     /// How the screen is drawn: the cursor full while the window has the keyboard.
     fn view(&self) -> View {
         View {
-            cursor_shown: true,
+            cursor_shown: self.cursor_on,
             focused: self.focused,
         }
     }
@@ -719,7 +809,12 @@ mod tests {
 
     /// A tab of `size` pixels on a layer in no window, running `/bin/sh -c script`.
     fn rig(script: &str, size: (u32, u32)) -> Rig {
-        let config = Rc::new(config());
+        rig_with(script, size, config())
+    }
+
+    /// As [`rig`], with another config.
+    fn rig_with(script: &str, size: (u32, u32), config: Config) -> Rig {
+        let config = Rc::new(config);
         let (renderer, _) = Renderer::new(&config, 1.0).unwrap();
         let layer = Layer::new(renderer.device(), size, 1.0);
         let renderers = Rc::new(Renderers::new(Rc::clone(&config), renderer, 1.0));
@@ -1374,6 +1469,101 @@ mod tests {
             );
             std::thread::sleep(ms(10));
         }
+    }
+
+    #[test]
+    fn a_cursor_blinks_while_the_window_has_the_keyboard_and_typing_shows_it() {
+        let mut blinking = config();
+        blinking.cursor.blink = true;
+        let mut rig = rig_with("printf ready; exec cat > /dev/null", SIZE, blinking);
+        rig.shows("ready");
+        let now = Instant::now();
+        assert_eq!(rig.tab.frame(now), Frame::Drawn);
+        // Without the keyboard, it does not blink.
+        assert_eq!(rig.tab.blink(now), None);
+        rig.tab.set_focused(true);
+        assert_eq!(rig.tab.blink(now), Some(now + BLINK));
+        assert!(rig.tab.cursor_on);
+        assert_eq!(rig.tab.blink(now + BLINK), Some(now + 2 * BLINK));
+        assert!(!rig.tab.cursor_on);
+        // A frame for the change, and none between.
+        assert_eq!(rig.tab.frame(now + BLINK), Frame::Drawn);
+        assert_eq!(rig.tab.frame(now + BLINK + ms(300)), Frame::Nothing);
+        // Typing shows it at once, and the blink starts over.
+        rig.tab.key(KeyInput::press(Key::Char('x'), Mods::empty()));
+        assert!(rig.tab.cursor_on);
+        let typed = now + BLINK + ms(400);
+        assert_eq!(rig.tab.blink(typed), Some(typed + BLINK));
+        // Without the keyboard again: shown, and still.
+        assert_eq!(rig.tab.blink(typed + BLINK), Some(typed + 2 * BLINK));
+        rig.tab.set_focused(false);
+        assert_eq!(rig.tab.blink(typed + 2 * BLINK), None);
+        assert!(rig.tab.cursor_on);
+    }
+
+    #[test]
+    fn a_tab_keeps_its_own_font_size() {
+        // Two tabs drawn by the same renderers.
+        let config = Rc::new(config());
+        let (renderer, _) = Renderer::new(&config, 1.0).unwrap();
+        let layers = [
+            Layer::new(renderer.device(), SIZE, 1.0),
+            Layer::new(renderer.device(), SIZE, 1.0),
+        ];
+        let renderers = Rc::new(Renderers::new(Rc::clone(&config), renderer, 1.0));
+        let tab = |layer: Layer| {
+            let mailbox = Arc::new(Mailbox::new(|| {}));
+            let grid = PtySize {
+                cols: 80,
+                rows: 24,
+                cell_width: 7,
+                cell_height: 15,
+            };
+            let program = (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "sleep 30".into()],
+            );
+            let options = SessionOptions::for_window(&config, grid, None, Some(program));
+            let sink: Arc<dyn EventSink> = Arc::clone(&mailbox) as Arc<dyn EventSink>;
+            let session = Arc::new(Session::spawn(options, sink).unwrap());
+            let bindings = Rc::new(Bindings::new(&config.keys).unwrap());
+            let renderers = Rc::clone(&renderers);
+            Tab::new(
+                session,
+                mailbox,
+                renderers,
+                bindings,
+                Rc::clone(&config),
+                layer,
+                SIZE,
+                1.0,
+            )
+            .unwrap()
+        };
+        let [first, second] = layers;
+        let (mut zoomed, other) = (tab(first), tab(second));
+        let before = other.geometry();
+        assert!(zoomed.perform(&Action::FontBigger));
+        assert_eq!((zoomed.font_size(), other.font_size()), (15.0, 14.0));
+        assert!(zoomed.geometry().cell.1 > before.cell.1);
+        assert_eq!(other.geometry(), before);
+        // The window keeps its size; the grid follows the cell.
+        assert_eq!(zoomed.size(), SIZE);
+        assert_eq!(zoomed.grid(), zoomed.geometry().grid_for(SIZE.0, SIZE.1));
+        assert!(zoomed.perform(&Action::FontReset));
+        assert_eq!(zoomed.geometry(), before);
+        // Within 6 to 72 points.
+        for _ in 0..100 {
+            zoomed.perform(&Action::FontSmaller);
+        }
+        assert_eq!(zoomed.font_size(), 6.0);
+        for _ in 0..100 {
+            zoomed.perform(&Action::FontBigger);
+        }
+        assert_eq!(zoomed.font_size(), 72.0);
+        // What is not the tab's to do.
+        assert!(!zoomed.perform(&Action::Paste));
+        assert!(!zoomed.perform(&Action::NewTab));
     }
 
     #[test]
