@@ -13,6 +13,7 @@
 //! whoever asked for it knows. One made by the reader is.
 
 mod guard;
+pub mod mailbox;
 mod ops;
 pub mod osc_tap;
 pub mod palette;
@@ -40,6 +41,7 @@ use alacritty_terminal::term::{Config as EngineConfig, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::{self, Processor};
 
 use self::guard::Guard;
+pub use self::mailbox::{Mail, Mailbox};
 use self::ops::{Op, Queue};
 pub use self::ops::{Scroll, SelectionKind, Side, ViewPoint};
 use self::osc_tap::{OscTap, TapEvent};
