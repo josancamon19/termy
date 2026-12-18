@@ -49,7 +49,7 @@ use self::palette::Palette;
 pub use self::snapshot::{Cell, CellFlags, MAX_CLUSTER, ScreenCursor, Snapshot, Underline};
 pub use self::status::{BlockedOn, ProgramState, ProgramStatus};
 use self::status::{Message, Records};
-use crate::config::{CursorConfig, CursorStyle};
+use crate::config::{Config, CursorConfig, CursorStyle};
 use crate::input::keys::{KeyMode, KittyFlags};
 use crate::input::mouse::MouseMode;
 use crate::pty::{self, Pty, PtySize, PtyWriter, SpawnOptions};
@@ -127,6 +127,42 @@ pub struct SessionOptions {
     /// How many of the most recent output bytes to keep for [`Session::take_raw`];
     /// 0 keeps none.
     pub capture_raw: usize,
+}
+
+impl SessionOptions {
+    /// What a window runs: `program` with its arguments when one is given, else the
+    /// config's shell, else the user's login shell, each with the config's shell
+    /// arguments; at `size`, in `cwd`, with the config's scrollback, colors and
+    /// cursor. A window keeps none of the output for [`Session::take_raw`].
+    pub fn for_window(
+        config: &Config,
+        size: PtySize,
+        cwd: Option<std::path::PathBuf>,
+        program: Option<(String, Vec<String>)>,
+    ) -> SessionOptions {
+        let (program, args) = program.unwrap_or_else(|| {
+            let shell = config.shell.program.trim();
+            let shell = match shell {
+                "" => pty::login_shell(),
+                shell => shell.to_owned(),
+            };
+            (shell, config.shell.args.clone())
+        });
+        SessionOptions {
+            spawn: SpawnOptions {
+                program,
+                args,
+                cwd,
+                env: Vec::new(),
+                unset: Vec::new(),
+                size,
+            },
+            scrollback: config.scrollback.lines,
+            palette: Palette::from_config(&config.colors),
+            cursor: config.cursor,
+            capture_raw: 0,
+        }
+    }
 }
 
 /// The modes the running program has set, as the input encoders need them.
@@ -1746,5 +1782,58 @@ mod tests {
             cell_height: 18,
         });
         assert_eq!((usual.cell_width, usual.cell_height), (9, 18));
+    }
+
+    #[test]
+    fn a_window_runs_the_shell_of_the_config_or_the_program_given() {
+        let size = PtySize {
+            cols: 100,
+            rows: 30,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let mut config = crate::config::Config::default();
+        config.scrollback.lines = 1234;
+        config.colors.foreground = crate::config::Rgb::new(1, 2, 3);
+        config.cursor = CursorConfig {
+            style: CursorStyle::Beam,
+            blink: true,
+        };
+        let cwd = Some(std::path::PathBuf::from("/usr"));
+
+        // The login shell, with the config's arguments.
+        let login = SessionOptions::for_window(&config, size, cwd.clone(), None);
+        assert_eq!(login.spawn.program, pty::login_shell());
+        assert_eq!(login.spawn.args, ["-l"]);
+        assert_eq!((login.spawn.size, &login.spawn.cwd), (size, &cwd));
+        assert!(login.spawn.env.is_empty() && login.spawn.unset.is_empty());
+        assert_eq!(login.scrollback, 1234);
+        assert_eq!(login.palette, Palette::from_config(&config.colors));
+        assert_eq!(login.cursor, config.cursor);
+        // A window keeps none of the output for itself.
+        assert_eq!(login.capture_raw, 0);
+        // A program of nothing but spaces is no program.
+        config.shell.program = "  ".into();
+        let blank = SessionOptions::for_window(&config, size, None, None);
+        assert_eq!(blank.spawn.program, pty::login_shell());
+
+        // The config's shell, with its arguments.
+        config.shell.program = "/bin/sh".into();
+        config.shell.args = vec!["-c".into(), "echo hi".into()];
+        let configured = SessionOptions::for_window(&config, size, None, None);
+        assert_eq!(configured.spawn.program, "/bin/sh");
+        assert_eq!(configured.spawn.args, ["-c", "echo hi"]);
+        assert_eq!(configured.spawn.cwd, None);
+
+        // A program given wins, and takes none of the shell's arguments.
+        let given = Some(("/usr/bin/env".to_string(), vec!["A=1".to_string()]));
+        let given = SessionOptions::for_window(&config, size, None, given);
+        assert_eq!(given.spawn.program, "/usr/bin/env");
+        assert_eq!(given.spawn.args, ["A=1"]);
+        let bare = Some(("/bin/cat".to_string(), Vec::new()));
+        let bare = SessionOptions::for_window(&config, size, None, bare);
+        assert_eq!(bare.spawn.program, "/bin/cat");
+        assert!(bare.spawn.args.is_empty());
+        assert_eq!(bare.scrollback, 1234);
     }
 }

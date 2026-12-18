@@ -9,6 +9,8 @@ publish = false
 default = []
 # The control socket used by the termy-probe dev tool.
 control = ["dep:serde_json", "dep:regex-lite"]
+# The app answers the control socket and can run hidden, for tests. Not shipped.
+automation = ["control"]
 
 [[bin]]
 name = "termy-probe"

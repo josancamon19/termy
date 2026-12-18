@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -391,6 +392,31 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
+/// Writes the commented defaults to `path` when nothing is there, and makes the
+/// folders it needs. True when it wrote the file. Whatever is there already is left as
+/// it is: a file, even an empty one, and a link, which is not followed.
+pub fn write_default_if_missing(path: &Path) -> io::Result<bool> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let mut file = match made {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = file.write_all(DEFAULT_CONFIG_TOML.as_bytes()) {
+        // Half a file would be read as the config, and none is all defaults.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(true)
+}
+
 /// Where the config file lives: `$TERMY_CONFIG`, else `$XDG_CONFIG_HOME/termy/config.toml`,
 /// else `~/.config/termy/config.toml`.
 pub fn default_path() -> PathBuf {
@@ -656,5 +682,37 @@ mod tests {
             e.to_string(),
             "line 3, column 8: font.size must be between 4 and 200, got 500"
         );
+    }
+
+    #[test]
+    fn a_missing_config_file_is_written_once() {
+        let folder =
+            std::env::temp_dir().join(format!("termy-test-default-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = folder.join("deeper").join("termy").join("config.toml");
+        assert!(write_default_if_missing(&path).unwrap());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written, DEFAULT_CONFIG_TOML);
+        assert_eq!(parse(&written).unwrap(), Config::default());
+        assert!(!write_default_if_missing(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TOML);
+
+        // A file that is there is left as it is, even an empty one.
+        for kept in ["", "[font]\nsize = 20\n", "not toml at all ["] {
+            std::fs::write(&path, kept).unwrap();
+            assert!(!write_default_if_missing(&path).unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+        }
+        // So is a link, and nothing is written where it points.
+        let link = folder.join("link.toml");
+        let target = folder.join("nowhere.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!write_default_if_missing(&link).unwrap());
+        assert!(!target.exists());
+        // A folder that cannot be made is an error.
+        let blocked = path.join("config.toml");
+        assert!(write_default_if_missing(&blocked).is_err());
+
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

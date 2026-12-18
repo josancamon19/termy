@@ -779,3 +779,48 @@ fn a_full_ultrawide_frame_is_built_and_drawn_in_time() {
         "not the picture of the screen"
     );
 }
+
+#[test]
+fn a_renderer_made_on_another_thread_draws_here() {
+    // Made and used on a thread of its own, as the app's starter thread makes the
+    // first one, then handed over.
+    let (mut moved, there) = std::thread::spawn(|| {
+        let mut renderer = renderer();
+        let picture = renderer.image(&look_page(), View::default()).unwrap();
+        (renderer, picture)
+    })
+    .join()
+    .unwrap();
+    let here = moved.image(&look_page(), View::default()).unwrap();
+    let made_here = renderer().image(&look_page(), View::default()).unwrap();
+    assert_eq!(
+        (here.width, here.height, there.width, there.height),
+        (
+            made_here.width,
+            made_here.height,
+            made_here.width,
+            made_here.height
+        )
+    );
+    assert!(
+        here.bgra == made_here.bgra,
+        "drawn otherwise after the move"
+    );
+    assert!(
+        there.bgra == made_here.bgra,
+        "drawn otherwise on that thread"
+    );
+
+    // It draws into a texture here as well.
+    let size = (made_here.width, made_here.height);
+    let target = texture(&moved, size, MTLPixelFormat::BGRA8Unorm);
+    let (commands, _) = draw_whole(&mut moved, &look_page(), View::default(), &target);
+    let commands = commands.expect("commands that draw the screen");
+    commands.commit();
+    // SAFETY: committed above, so the wait ends.
+    unsafe { commands.waitUntilCompleted() };
+    assert!(
+        bytes_of(&target) == made_here.bgra,
+        "drawn otherwise into a texture"
+    );
+}

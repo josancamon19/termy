@@ -14,12 +14,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use termy::config::{Config, Rgb};
-use termy::control::{Request, Response, Server, escape_bytes, request, unescape};
+use termy::control::{
+    EventLog, Listener, Request, Response, Server, answer_session, escape_bytes, request, unescape,
+};
 use termy::pty::{PtySize, SpawnOptions};
 use termy::render::font::Fonts;
 use termy::render::{Renderer, View, write_png};
 use termy::session::palette::Palette;
-use termy::session::{Session, SessionEvent, SessionOptions, replay_snapshot};
+use termy::session::{EventSink, Session, SessionEvent, SessionOptions, replay_snapshot};
 
 fn socket_path() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -33,6 +35,11 @@ fn socket_path() -> PathBuf {
 
 fn session(script: &str) -> (Session, Receiver<SessionEvent>) {
     let (sender, events) = mpsc::channel();
+    (session_for(script, Arc::new(sender)), events)
+}
+
+/// Runs `script` in a session that reports to `sink`.
+fn session_for(script: &str, sink: Arc<dyn EventSink>) -> Session {
     let options = SessionOptions {
         spawn: SpawnOptions {
             program: "/bin/sh".into(),
@@ -52,7 +59,7 @@ fn session(script: &str) -> (Session, Receiver<SessionEvent>) {
         cursor: Config::default().cursor,
         capture_raw: 1 << 20,
     };
-    (Session::spawn(options, Arc::new(sender)).unwrap(), events)
+    Session::spawn(options, sink).unwrap()
 }
 
 /// Runs `script` in a session with a server on a socket of its own.
@@ -104,6 +111,7 @@ fn mouse(button: &str, kind: &str, col: usize, row: usize, mods: &str) -> Reques
         col,
         row,
         mods: mods.into(),
+        side: String::new(),
     }
 }
 
@@ -1525,4 +1533,423 @@ fn a_font_that_is_not_installed_is_said_and_the_probe_goes_on_with_another() {
     assert!(output.status.success());
     // Said once, when the probe started.
     assert_eq!(err(&output), format!("termy-probe: {warning}\n"));
+}
+
+/// The requests only the app answers, each with its name on the wire.
+fn the_apps_requests() -> [(Request, &'static str); 5] {
+    [
+        (Request::Window, "window"),
+        (
+            Request::NsKey {
+                code: 0,
+                chars: "a".into(),
+                plain: "a".into(),
+                mods: String::new(),
+                up: false,
+                repeat: false,
+            },
+            "ns_key",
+        ),
+        (
+            Request::Action {
+                name: "copy".into(),
+            },
+            "action",
+        ),
+        (
+            Request::Clipboard {
+                set: Some("x".into()),
+            },
+            "clipboard",
+        ),
+        (
+            Request::Wheel {
+                lines: 1,
+                col: 0,
+                row: 0,
+                mods: String::new(),
+            },
+            "wheel",
+        ),
+    ]
+}
+
+#[test]
+fn the_probe_leaves_the_apps_requests_to_the_app() {
+    let (sock, server) = serve("sleep 5");
+    for (asked, name) in the_apps_requests() {
+        let response = request(&sock, &asked).unwrap();
+        assert_eq!(
+            response,
+            Response {
+                ok: false,
+                output: format!("only the app answers \"{name}\""),
+            },
+            "{asked:?}"
+        );
+    }
+    // It goes on serving.
+    ok(request(&sock, &Request::Status).unwrap());
+    stop(&sock, server);
+}
+
+#[test]
+fn a_mouse_request_names_a_side_of_the_cell_or_none() {
+    let (sock, server) = serve("printf '\\033[?1000h\\033[?1006hready'; sleep 5");
+    wait(&sock, "ready");
+    let on = |side: &str| Request::Mouse {
+        button: "left".into(),
+        kind: "press".into(),
+        col: 1,
+        row: 0,
+        mods: String::new(),
+        side: side.into(),
+    };
+    for side in ["", "left", "right"] {
+        ok(request(&sock, &on(side)).unwrap());
+    }
+    let refused = request(&sock, &on("middle")).unwrap();
+    assert!(
+        !refused.ok && refused.output.contains("\"middle\""),
+        "{refused:?}"
+    );
+    stop(&sock, server);
+}
+
+#[test]
+fn what_concerns_only_the_session_is_answered_without_a_server() {
+    let log = Arc::new(EventLog::default());
+    let sink: Arc<dyn EventSink> = log.clone();
+    let session = session_for("printf '\\033]2;named\\007ready\\n'; exec cat", sink);
+    let mut raw = Vec::new();
+    let mut answer = |asked: Request| answer_session(&session, &log, &mut raw, &asked);
+
+    let screen = answer(Request::Wait {
+        pattern: "^ready$".into(),
+        timeout_ms: 5000,
+    })
+    .unwrap()
+    .unwrap();
+    assert!(screen.starts_with("ready\n"), "{screen}");
+    let typed = Request::Send {
+        text: "typed\r".into(),
+    };
+    assert_eq!(answer(typed), Some(Ok(String::new())));
+    // What the terminal echoes comes at once, what cat writes back a moment later.
+    answer(Request::Wait {
+        pattern: "^typed\ntyped$".into(),
+        timeout_ms: 5000,
+    })
+    .unwrap()
+    .unwrap();
+    let hex = Request::SendHex {
+        hex: "68 65 78 0d".into(),
+    };
+    assert_eq!(answer(hex), Some(Ok(String::new())));
+    answer(Request::Wait {
+        pattern: "^hex\nhex$".into(),
+        timeout_ms: 5000,
+    })
+    .unwrap()
+    .unwrap();
+    let text = answer(Request::Text { history: false }).unwrap().unwrap();
+    assert!(
+        text.starts_with("ready\ntyped\ntyped\nhex\nhex\n"),
+        "{text}"
+    );
+    let history = answer(Request::Text { history: true }).unwrap().unwrap();
+    assert!(history.starts_with("ready\ntyped"), "{history}");
+    let output = answer(Request::Raw { clear: true }).unwrap().unwrap();
+    assert!(output.starts_with(r"\x1b]2;named\x07ready\r\n"), "{output}");
+    assert_eq!(
+        answer(Request::Raw { clear: false }),
+        Some(Ok(String::new()))
+    );
+    let modes = answer(Request::Modes).unwrap().unwrap();
+    let modes: serde_json::Value = serde_json::from_str(&modes).unwrap();
+    assert_eq!(modes["alt_screen"], false);
+    let events = answer(Request::Events { clear: true }).unwrap().unwrap();
+    assert!(events.contains("Title(Some(\"named\"))"), "{events}");
+    assert_eq!(
+        answer(Request::Events { clear: false }),
+        Some(Ok(String::new()))
+    );
+    let status = answer(Request::Status).unwrap().unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["pid"], serde_json::json!(session.pid()));
+    let quiet = Request::WaitIdle {
+        quiet_ms: 100,
+        timeout_ms: 5000,
+    };
+    assert!(matches!(answer(quiet), Some(Ok(_))));
+
+    // What a window, or the probe, answers itself.
+    let others = [
+        Request::Key {
+            chords: vec!["a".into()],
+        },
+        Request::Paste { text: "x".into() },
+        mouse("left", "press", 0, 0, ""),
+        Request::Focus { focused: true },
+        Request::Resize { cols: 10, rows: 10 },
+        Request::Png {
+            path: "/nowhere/screen.png".into(),
+        },
+        Request::Kill,
+    ];
+    let apps = the_apps_requests().map(|(asked, _)| asked);
+    for asked in others.into_iter().chain(apps) {
+        assert_eq!(answer(asked.clone()), None, "{asked:?}");
+    }
+    // None of them reached the program, which would have echoed it.
+    let quiet = Request::WaitIdle {
+        quiet_ms: 200,
+        timeout_ms: 5000,
+    };
+    assert!(matches!(answer(quiet), Some(Ok(_))));
+    assert_eq!(
+        answer(Request::Raw { clear: false }),
+        Some(Ok(String::new()))
+    );
+}
+
+fn never(asked: &Request) -> Result<String, String> {
+    panic!("nothing was to be answered, and {asked:?} was")
+}
+
+#[test]
+fn a_listener_answers_a_client_and_gives_the_request_back() {
+    let sock = socket_path();
+    let listener = Listener::bind(&sock).unwrap();
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&sock).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600, "the socket is its owner's alone");
+
+    let asking = sock.clone();
+    let client = std::thread::spawn(move || request(&asking, &Request::Window));
+    let mut seen = None;
+    let given = listener
+        .serve(|asked| {
+            seen = Some(asked.clone());
+            Ok("an answer".into())
+        })
+        .unwrap();
+    assert_eq!(
+        (given, seen),
+        (Some(Request::Window), Some(Request::Window))
+    );
+    let response = client.join().unwrap().unwrap();
+    assert_eq!(
+        response,
+        Response {
+            ok: true,
+            output: "an answer".into()
+        }
+    );
+
+    // A refusal reaches the client as one, and the request still comes back.
+    let asking = sock.clone();
+    let copy = Request::Action {
+        name: "copy".into(),
+    };
+    let asked = copy.clone();
+    let client = std::thread::spawn(move || request(&asking, &asked));
+    let given = listener.serve(|_| Err("not yet".into())).unwrap();
+    assert_eq!(given, Some(copy));
+    let response = client.join().unwrap().unwrap();
+    assert_eq!(
+        response,
+        Response {
+            ok: false,
+            output: "not yet".into()
+        }
+    );
+
+    drop(listener);
+    assert!(!sock.exists(), "the socket file goes with the listener");
+}
+
+#[test]
+fn a_listener_gives_nothing_back_for_what_is_no_request() {
+    let sock = socket_path();
+    let listener = Listener::bind(&sock).unwrap();
+    // Somebody who connects and leaves: nothing to answer.
+    drop(UnixStream::connect(&sock).unwrap());
+    assert_eq!(listener.serve(never).unwrap(), None);
+    // Something that is no request: answered with the error.
+    let mut garbage = UnixStream::connect(&sock).unwrap();
+    garbage.write_all(b"not json\n").unwrap();
+    assert_eq!(listener.serve(never).unwrap(), None);
+    let mut answer = String::new();
+    BufReader::new(&garbage).read_line(&mut answer).unwrap();
+    let response: Response = serde_json::from_str(&answer).unwrap();
+    assert!(
+        !response.ok && response.output.contains("invalid request"),
+        "{response:?}"
+    );
+    // A second listener on the same socket is refused while this one is there.
+    assert!(Listener::bind(&sock).is_err());
+    assert!(sock.exists());
+}
+
+#[test]
+fn the_command_line_sends_the_apps_requests() {
+    let sock = socket_path();
+    let listener = Arc::new(Listener::bind(&sock).unwrap());
+    let ns_key = |code: u16, chars: &str, plain: &str, mods: &str, up, repeat| Request::NsKey {
+        code,
+        chars: chars.into(),
+        plain: plain.into(),
+        mods: mods.into(),
+        up,
+        repeat,
+    };
+    let mouse = |kind: &str, mods: &str, side: &str| Request::Mouse {
+        button: "left".into(),
+        kind: kind.into(),
+        col: 3,
+        row: 1,
+        mods: mods.into(),
+        side: side.into(),
+    };
+    let wheel = |lines, col, row, mods: &str| Request::Wheel {
+        lines,
+        col,
+        row,
+        mods: mods.into(),
+    };
+    for (args, expected) in [
+        (vec!["window"], Request::Window),
+        (
+            vec![
+                "ns-key",
+                "36",
+                r"\r",
+                r"\r",
+                "--mods",
+                "shift+cmd",
+                "--up",
+                "--repeat",
+            ],
+            ns_key(36, "\r", "\r", "shift+cmd", true, true),
+        ),
+        (
+            vec!["ns-key", "0", "a", "a"],
+            ns_key(0, "a", "a", "", false, false),
+        ),
+        // Held down: the key comes again, and has not gone up.
+        (
+            vec!["ns-key", "0", "a", "a", "--repeat"],
+            ns_key(0, "a", "a", "", false, true),
+        ),
+        (
+            vec!["ns-key", "0", "a", "a", "--up"],
+            ns_key(0, "a", "a", "", true, false),
+        ),
+        // A dead key: no characters yet.
+        (
+            vec!["ns-key", "50", "", "`", "--mods", "alt"],
+            ns_key(50, "", "`", "alt", false, false),
+        ),
+        (
+            vec!["ns-key", "53", r"\e", r"\e"],
+            ns_key(53, "\u{1b}", "\u{1b}", "", false, false),
+        ),
+        (
+            vec!["action", "copy"],
+            Request::Action {
+                name: "copy".into(),
+            },
+        ),
+        (vec!["clipboard"], Request::Clipboard { set: None }),
+        (
+            vec!["clipboard", "--set", "two\nlines"],
+            Request::Clipboard {
+                set: Some("two\nlines".into()),
+            },
+        ),
+        (
+            vec!["clipboard", "--set", ""],
+            Request::Clipboard {
+                set: Some(String::new()),
+            },
+        ),
+        (vec!["wheel", "-3", "4", "5"], wheel(-3, 4, 5, "")),
+        (
+            vec!["wheel", "2", "0", "0", "--mods", "alt"],
+            wheel(2, 0, 0, "alt"),
+        ),
+        (
+            vec!["mouse", "left", "press", "3", "1", "--side", "right"],
+            mouse("press", "", "right"),
+        ),
+        (
+            vec![
+                "mouse", "left", "motion", "3", "1", "shift", "--side", "left",
+            ],
+            mouse("motion", "shift", "left"),
+        ),
+        (
+            vec!["mouse", "left", "release", "3", "1"],
+            mouse("release", "", ""),
+        ),
+    ] {
+        let serving = Arc::clone(&listener);
+        let app = std::thread::spawn(move || serving.serve(|_| Ok("done".into())).unwrap());
+        let output = cli(&args, Some(&sock));
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {}", err(&output));
+        assert_eq!(out(&output), "done\n", "{args:?}");
+        assert_eq!(app.join().unwrap(), Some(expected), "{args:?}");
+    }
+    // A refusal is the command's failure.
+    let serving = Arc::clone(&listener);
+    let app = std::thread::spawn(move || serving.serve(|_| Err("not yet".into())).unwrap());
+    let refused = cli(&["action", "copy"], Some(&sock));
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(err(&refused), "not yet\n");
+    app.join().unwrap();
+}
+
+#[test]
+fn the_apps_commands_are_explained_when_misused() {
+    let sock = socket_path();
+    for args in [
+        &["window", "now"][..],
+        &["ns-key"],
+        &["ns-key", "36", "a"],
+        &["ns-key", "x", "a", "a"],
+        &["ns-key", "65536", "a", "a"],
+        &["ns-key", "36", r"\q", "a"],
+        &["ns-key", "36", "a", r"\xff"],
+        &["ns-key", "36", "a", "a", "--mods"],
+        &["action"],
+        &["action", "copy", "paste"],
+        &["clipboard", "text"],
+        &["clipboard", "--set"],
+        &["wheel", "1", "2"],
+        &["wheel", "many", "0", "0"],
+        &["wheel", "1", "0", "0", "shift"],
+        &["mouse", "left", "press", "1", "1", "--side"],
+        &["mouse", "left", "press", "1", "1", "--side", "middle"],
+    ] {
+        let misused = cli(args, Some(&sock));
+        assert_eq!(misused.status.code(), Some(2), "{args:?}");
+        let said = err(&misused);
+        assert!(
+            said.contains("termy-probe") && !said.contains("cannot reach"),
+            "{args:?}: {said}"
+        );
+        assert_eq!(out(&misused), "", "{args:?}");
+    }
+    let help = out(&cli(&["--help"], None));
+    for named in [
+        "termy-probe window",
+        "termy-probe ns-key",
+        "termy-probe action",
+        "termy-probe clipboard",
+        "termy-probe wheel",
+        "--side",
+    ] {
+        assert!(help.contains(named), "{named}: {help}");
+    }
 }

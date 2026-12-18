@@ -49,8 +49,8 @@ impl Default for View {
     }
 }
 
-/// Draws screens with one config at one scale. It stays on the thread it was made
-/// on.
+/// Draws screens with one config at one scale. It can be made on one thread and
+/// handed to another, and is used by one thread at a time.
 pub struct Renderer {
     cache: GlyphCache,
     gpu: Gpu,
@@ -62,6 +62,15 @@ pub struct Renderer {
     cursor_text: Rgb,
     selection: Rgb,
 }
+
+// SAFETY: what a renderer keeps between calls may be used from any thread, one at a
+// time: Metal's device, command queue, pipeline states, textures and buffers, and
+// CoreText's fonts, are made for that (Apple documents them as thread-safe), and the
+// rest is plain Rust data that is `Send`. What may not be (a command buffer being
+// encoded, an encoder) lives only inside a call. The one command buffer kept between
+// calls is committed and only waited for, which any thread may do. `Sync` is not
+// claimed: no two threads use one renderer at once.
+unsafe impl Send for Renderer {}
 
 impl Renderer {
     /// Loads the fonts of `config` at `scale` pixels a point and sets up the GPU.

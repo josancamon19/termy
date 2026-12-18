@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use termy::config::Config;
-use termy::control::{Request, Server, request, unescape};
+use termy::control::{Request, Server, request, side_named, unescape};
 use termy::pty::{PtySize, SpawnOptions};
 use termy::render::font::Fonts;
 use termy::session::palette::Palette;
@@ -36,10 +36,11 @@ Use it, from anywhere:
   termy-probe send-hex HEX...       type bytes given as hex digits
   termy-probe key CHORD...          press keys, such as: enter  shift+enter  ctrl+c  up
   termy-probe paste TEXT            paste text
-  termy-probe mouse BUTTON ACTION COL ROW [MODS]
+  termy-probe mouse BUTTON ACTION COL ROW [MODS] [--side left|right]
                                     BUTTON: left middle right wheel-up wheel-down
                                     wheel-left wheel-right none; ACTION: press release
-                                    motion; COL and ROW count from 0
+                                    motion; COL and ROW count from 0; --side is the
+                                    half of the cell, for selecting in the app
   termy-probe focus in|out          tell the program the window gained or lost focus
   termy-probe resize COLS ROWS
   termy-probe wait PATTERN [--timeout MS]
@@ -53,6 +54,19 @@ Use it, from anywhere:
   termy-probe status                process id, size, cursor, exit code
   termy-probe png FILE              save a picture of the screen as a PNG file
   termy-probe kill                  end the session
+
+Only the Termy app answers these (a build with the automation feature):
+  termy-probe window                the window: size, grid, font, title, focus, frames
+  termy-probe ns-key CODE CHARS PLAIN [--mods MODS] [--up] [--repeat]
+                                    a key event as macOS gives it: the virtual key
+                                    code, the text typed and the text without
+                                    modifiers, written as for send
+  termy-probe action NAME           do what a shortcut does: copy, paste, clear...
+  termy-probe clipboard [--set TEXT]
+                                    the text on the app's pasteboard, after setting it
+  termy-probe wheel LINES COL ROW [--mods MODS]
+                                    turn the wheel over a cell: up when LINES is
+                                    positive, down when it is negative
 
 Every command takes --socket PATH; without it the socket is $TERMY_PROBE_SOCKET.
 An argument that starts with -- goes after a single \"--\".
@@ -298,8 +312,12 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         "wait-idle" => (&["socket", "quiet", "timeout"], &[]),
         "text" => (&["socket"], &["history"]),
         "raw" | "events" => (&["socket"], &["clear"]),
-        "send" | "send-hex" | "key" | "paste" | "mouse" | "focus" | "resize" | "modes"
-        | "status" | "png" | "kill" => (&["socket"], &[]),
+        "mouse" => (&["socket", "side"], &[]),
+        "ns-key" => (&["socket", "mods"], &["up", "repeat"]),
+        "wheel" => (&["socket", "mods"], &[]),
+        "clipboard" => (&["socket", "set"], &[]),
+        "send" | "send-hex" | "key" | "paste" | "focus" | "resize" | "modes" | "status" | "png"
+        | "kill" | "window" | "action" => (&["socket"], &[]),
         _ => return Err(format!("unknown command \"{command}\"")),
     };
     let mut parsed = Parsed::of(args, valued, flags)?;
@@ -328,13 +346,18 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         },
         ("paste", [text]) => Request::Paste { text: text.clone() },
         ("paste", _) => return wrong("one argument, the text to paste"),
-        ("mouse", [button, kind, col, row, mods @ ..]) if mods.len() <= 1 => Request::Mouse {
-            button: button.clone(),
-            kind: kind.clone(),
-            col: number("COL", col)?,
-            row: number("ROW", row)?,
-            mods: mods.first().cloned().unwrap_or_default(),
-        },
+        ("mouse", [button, kind, col, row, mods @ ..]) if mods.len() <= 1 => {
+            let side = parsed.one("side")?.unwrap_or_default();
+            side_named(&side)?;
+            Request::Mouse {
+                button: button.clone(),
+                kind: kind.clone(),
+                col: number("COL", col)?,
+                row: number("ROW", row)?,
+                mods: mods.first().cloned().unwrap_or_default(),
+                side,
+            }
+        }
         ("mouse", _) => return wrong("BUTTON ACTION COL ROW and optionally modifiers"),
         ("focus", [state]) if state == "in" => Request::Focus { focused: true },
         ("focus", [state]) if state == "out" => Request::Focus { focused: false },
@@ -374,9 +397,37 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         }
         ("png", _) => return wrong("one argument, the file to write"),
         ("kill", []) => Request::Kill,
+        ("window", []) => Request::Window,
+        ("ns-key", [code, chars, plain]) => Request::NsKey {
+            code: number("CODE", code)?,
+            chars: text_of("CHARS", chars)?,
+            plain: text_of("PLAIN", plain)?,
+            mods: parsed.one("mods")?.unwrap_or_default(),
+            up: parsed.flag("up"),
+            repeat: parsed.flag("repeat"),
+        },
+        ("ns-key", _) => return wrong("CODE CHARS PLAIN"),
+        ("action", [name]) => Request::Action { name: name.clone() },
+        ("action", _) => return wrong("one argument, the name of the action"),
+        ("clipboard", []) => Request::Clipboard {
+            set: parsed.one("set")?,
+        },
+        ("wheel", [lines, col, row]) => Request::Wheel {
+            lines: number("LINES", lines)?,
+            col: number("COL", col)?,
+            row: number("ROW", row)?,
+            mods: parsed.one("mods")?.unwrap_or_default(),
+        },
+        ("wheel", _) => return wrong("LINES COL ROW"),
         _ => return wrong("no arguments"),
     };
     Ok((parsed.socket()?, request))
+}
+
+/// Text written as for `send`, which has to come out as text.
+fn text_of(what: &str, written: &str) -> Result<String, String> {
+    String::from_utf8(unescape(written)?)
+        .map_err(|_| format!("{what} has to be text, and \"{written}\" is not"))
 }
 
 fn hex(bytes: &[u8]) -> String {
