@@ -1,11 +1,13 @@
 //! Input encoding: turning keys, mouse actions and pasted text into the bytes a terminal
 //! program expects. Everything here is a pure function with no window-system types.
 
+pub mod bindings;
 pub mod chord;
 pub mod keys;
 pub mod mouse;
 pub mod paste;
 
+pub use bindings::{Action, Bindings};
 pub use chord::{parse_chord, parse_mods};
 pub use keys::{Key, KeyAction, KeyInput, KeyMode, Keypad, KittyFlags, ModKey, encode_key};
 pub use mouse::{MouseButton, MouseInput, MouseKind, MouseMode, encode_mouse};
