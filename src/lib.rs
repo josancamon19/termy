@@ -4,3 +4,4 @@
 //! the terminal session and the input encoders.
 
 pub mod config;
+pub mod input;
