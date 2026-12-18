@@ -1,0 +1,82 @@
+# Termy configuration.
+#
+# Saving this file applies it immediately. Every key is optional: delete a line to get its
+# default back. Unknown keys are reported as errors, so a typo never passes silently.
+
+# Typeface. `style` is the face within the family (Regular, Light, Medium, ...).
+[font]
+family = "Fira Code"
+style = "Light"
+size = 14.0
+line_height = 1.0
+fallback = ["FiraCode Nerd Font"]
+thicken = false
+
+# Size of a new window in cells, and the space around the text.
+[window]
+padding = [12, 10]        # points: horizontal, vertical
+columns = 120
+rows = 36
+
+# The "Termy Dark" palette. Colors are written "#rrggbb".
+[colors]
+background = "#0f1112"
+foreground = "#d6d9de"
+cursor = "#d6d9de"
+cursor_text = "#0f1112"
+selection = "#293647"
+black = "#26282b"
+red = "#ef8987"
+green = "#82cc8d"
+yellow = "#e0c071"
+blue = "#73aff1"
+magenta = "#cc96dd"
+cyan = "#6ecbd6"
+white = "#bbbec3"
+bright_black = "#787d84"
+bright_red = "#fea5a2"
+bright_green = "#9be2a5"
+bright_yellow = "#f3d489"
+bright_blue = "#92c5ff"
+bright_magenta = "#e0b0ee"
+bright_cyan = "#90e1ea"
+bright_white = "#f2f3f6"
+
+# Cursor shape used until a program asks for another one.
+[cursor]
+style = "block"           # block | beam | underline
+blink = false
+
+# How many lines of history each tab keeps.
+[scrollback]
+lines = 10000
+
+# What runs in a new tab, and where it starts.
+[shell]
+program = ""              # empty: the login shell
+args = ["-l"]
+new_tab_directory = "home"  # home | current
+prewarm = true
+
+# Selecting text with the mouse copies it.
+[mouse]
+copy_on_select = true
+
+# Whether Option acts as Alt (Meta) instead of typing Mac special characters.
+[keys]
+option_as_alt = "none"    # none | left | right | both
+
+# Shortcuts, added to (or overriding) the built-in ones.
+[keys.bindings]
+# "cmd+t" = "new_tab"
+# "ctrl+shift+x" = { send = "\u001b[A" }
+# "cmd+k" = "none"        # removes a default
+
+# How a background tab shows that its program wants attention.
+[attention]
+tab_marker = true
+dock_badge = true
+
+# Command used to open a Cmd+clicked file path.
+[files]
+open_command = ""         # empty: zed if available, else open
