@@ -182,7 +182,7 @@ pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: 
             row,
             mods,
         } => Reply::Done(wheel(tab, *lines, (*row, *col), mods)),
-        Request::Paste { .. } | Request::Clipboard { .. } => Reply::Done(Err("not yet".into())),
+        Request::Paste { .. } | Request::Clipboard { .. } => Reply::Done(Err("not here".into())),
     }
 }
 

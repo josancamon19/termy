@@ -160,7 +160,7 @@ pub fn run() -> ExitCode {
         tabs: Tabs::default(),
         hidden,
         inactive,
-        _pasteboard: pasteboard,
+        pasteboard,
         first_frame: false,
         wrote: false,
         first_output: false,
@@ -189,8 +189,8 @@ struct App {
     hidden: bool,
     /// The window is shown, and the app is not made the active one.
     inactive: bool,
-    /// Where copied text goes.
-    _pasteboard: Pasteboard,
+    /// Where copied text goes, and pasted text comes from.
+    pasteboard: Pasteboard,
     /// The steps of the start that were said.
     first_frame: bool,
     first_output: bool,
@@ -282,6 +282,7 @@ impl App {
         if let Some(title) = &changes.title {
             window.set_title(title);
         }
+        self.clipboard(&changes, tab.focused());
         self.wrote |= changes.redraw;
         if tab.frame(Instant::now()) == Frame::Drawn {
             self.said_drawn();
@@ -318,6 +319,8 @@ impl App {
         if let Some(title) = &changes.title {
             open.window.set_title(title);
         }
+        let focused = open.tab.focused();
+        self.clipboard(&changes, focused);
         self.wrote |= changes.redraw;
         if changes.close {
             self.close(event_loop, id);
@@ -350,9 +353,32 @@ impl App {
         event_loop.exit();
     }
 
+    /// Puts on the pasteboard what was copied, and what a program asked to have
+    /// there, if its window is the one the user is in.
+    fn clipboard(&self, changes: &tab::Changes, focused: bool) {
+        if let Some(copied) = &changes.copied {
+            self.pasteboard.set_text(copied);
+        }
+        if let Some(wanted) = changes.clipboard.as_ref().filter(|_| focused) {
+            self.pasteboard.set_text(wanted);
+        }
+    }
+
     /// Does what a shortcut's action asks of the app.
     fn perform(&mut self, action: Action) -> Result<(), String> {
-        Err(format!("not yet: {}", action.name()))
+        let Some(open) = self.tabs.first_mut() else {
+            return Err("there is no window".into());
+        };
+        match action {
+            Action::Copy => open.tab.copy(),
+            Action::Paste => {
+                if let Some(text) = self.pasteboard.text() {
+                    open.tab.paste(&text);
+                }
+            }
+            action => return Err(format!("not yet: {}", action.name())),
+        }
+        Ok(())
     }
 
     /// Whether Option acts as Alt for the Option key held, as the config says.
@@ -398,6 +424,19 @@ impl App {
         use termy::control::Request;
         let reply = match &call.request {
             Request::Key { chords } => automation::Reply::Done(self.press(chords)),
+            Request::Clipboard { set } => {
+                if let Some(text) = set {
+                    self.pasteboard.set_text(text);
+                }
+                automation::Reply::Done(Ok(self.pasteboard.text().unwrap_or_default()))
+            }
+            Request::Paste { text } => match self.tabs.first_mut() {
+                Some(open) => {
+                    open.tab.paste(text);
+                    automation::Reply::Done(Ok(String::new()))
+                }
+                None => automation::Reply::Done(Err("there is no window yet".into())),
+            },
             Request::Action { name } => {
                 let action = Action::named(name).ok_or(format!("there is no action \"{name}\""));
                 automation::Reply::Done(
@@ -634,7 +673,7 @@ impl<K: Copy + Eq + Hash, T> Tabs<K, T> {
         self.by_key.get_mut(key)
     }
 
-    #[cfg(feature = "automation")]
+    /// The tab the user is in: in this version there is one.
     fn first_mut(&mut self) -> Option<&mut T> {
         self.by_key.values_mut().next()
     }

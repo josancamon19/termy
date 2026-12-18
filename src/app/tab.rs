@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use termy::config::Config;
 use termy::input::{
     Action, Bindings, Clicks, Key, KeyAction, KeyInput, Mods, MouseButton, MouseInput, MouseKind,
-    Wheel, WheelDelta, encode_key, encode_mouse,
+    Wheel, WheelDelta, encode_key, encode_mouse, encode_paste,
 };
 use termy::platform;
 use termy::platform::Layer;
@@ -310,6 +310,19 @@ impl Tab {
         if self.snapshot.scrolled_back > 0 {
             self.wanted = true;
         }
+    }
+
+    /// Asks the session for the selected text: it comes back as `Changes::copied`.
+    /// Nothing selected, nothing comes.
+    pub fn copy(&mut self) {
+        self.session.copy_selection();
+    }
+
+    /// Pastes `text`: bracketed when the program asked for that, so that it cannot
+    /// be taken for typing; otherwise with its line breaks as Enter sends them.
+    pub fn paste(&mut self, text: &str) {
+        let bracketed = self.session.modes().bracketed_paste;
+        self.type_in(encode_paste(text, bracketed));
     }
 
     /// Text an input method put together: it goes to the program as it is.

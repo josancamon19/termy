@@ -750,3 +750,164 @@ fn the_wheel_goes_into_history() {
     }
     app.wait_for_window(|window| window["scrolled_back"] == 9);
 }
+
+/// What the app's pasteboard holds, as the socket reads it.
+fn clipboard(app: &App) -> String {
+    app.ok(&Request::Clipboard { set: None })
+}
+
+/// Waits until the app's pasteboard holds `text`.
+fn wait_for_clipboard(app: &App, text: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    while clipboard(app) != text {
+        assert!(
+            Instant::now() < deadline,
+            "the pasteboard holds {:?}",
+            clipboard(app)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Selects the first five cells with the mouse.
+fn drag_over_hello(app: &App) {
+    app.ok(&mouse("left", "press", 0, 0, "left"));
+    app.ok(&mouse("left", "motion", 0, 4, "right"));
+    app.ok(&mouse("left", "release", 0, 4, "right"));
+}
+
+#[test]
+fn a_selection_is_copied_when_the_button_is_released() {
+    let hello = ["/bin/sh", "-c", "printf 'hello world'; sleep 30"];
+    let app = App::start(None, &hello);
+    app.wait("hello world");
+    drag_over_hello(&app);
+    wait_for_clipboard(&app, "hello");
+
+    // Without copy on select, Cmd+C copies.
+    let app = App::start(Some("[mouse]\ncopy_on_select = false\n"), &hello);
+    app.wait("hello world");
+    drag_over_hello(&app);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(clipboard(&app), "");
+    app.ok(&Request::Key {
+        chords: vec!["cmd+c".into()],
+    });
+    wait_for_clipboard(&app, "hello");
+}
+
+#[test]
+fn copying_nothing_leaves_the_clipboard() {
+    let app = App::start(None, &["/bin/sh", "-c", "printf 'hello world'; sleep 30"]);
+    app.wait("hello world");
+    app.ok(&Request::Clipboard {
+        set: Some("kept".into()),
+    });
+    app.ok(&Request::Key {
+        chords: vec!["cmd+c".into()],
+    });
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(clipboard(&app), "kept");
+}
+
+/// A program that shows each byte it is sent, line feeds as `$`.
+const SHOWN_LINES: [&str; 3] = [
+    "/bin/sh",
+    "-c",
+    "stty raw -echo; printf ready; exec cat -vet",
+];
+
+#[test]
+fn paste_brackets_when_asked_and_turns_newlines_otherwise() {
+    let app = App::start(None, &SHOWN_LINES);
+    app.wait("ready");
+    app.ok(&Request::Clipboard {
+        set: Some("a\nb".into()),
+    });
+    app.ok(&Request::Key {
+        chords: vec!["cmd+v".into()],
+    });
+    app.wait(r"^readya\^Mb$");
+
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[?2004h'; stty raw -echo; printf ready; exec cat -vet",
+        ],
+    );
+    app.wait("ready");
+    app.ok(&Request::Clipboard {
+        set: Some("a\nb".into()),
+    });
+    app.ok(&Request::Key {
+        chords: vec!["cmd+v".into()],
+    });
+    // Raw, a line feed goes down without going back to the left.
+    app.wait(r"^ready\^\[\[200~a\$\n +b\^\[\[201~$");
+}
+
+#[test]
+fn pasted_text_cannot_end_the_paste() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[?2004h'; stty raw -echo; printf ready; exec cat -v",
+        ],
+    );
+    app.wait("ready");
+    app.ok(&Request::Clipboard {
+        set: Some("x\u{1b}[201~y\u{1b}z".into()),
+    });
+    app.ok(&Request::Key {
+        chords: vec!["cmd+v".into()],
+    });
+    // One end of the paste, at its end, and no escape in the text.
+    app.wait(r"^ready\^\[\[200~x\[201~yz\^\[\[201~$");
+}
+
+#[test]
+fn a_large_paste_arrives_whole() {
+    // The program stays after it has counted: the app ends with its program.
+    let app = App::start(None, &["/bin/sh", "-c", "printf ready; wc -c; sleep 30"]);
+    app.wait("ready");
+    let line = format!("{}\n", "0123456789".repeat(6));
+    let text = line.repeat((1 << 20) / line.len());
+    app.ok(&Request::Paste { text: text.clone() });
+    // The end of what is typed: Ctrl+D at the start of a line.
+    app.ok(&Request::Send {
+        text: "\u{4}".into(),
+    });
+    app.wait(&format!(r"^ *{}$", text.len()));
+}
+
+#[test]
+fn a_program_sets_the_clipboard_only_in_the_window_the_user_is_in() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"read line; printf '\033]52;c;aGVsbG8=\a'; read line; printf '\033]52;c;d29ybGQ=\a'; read line; printf '\033]52;c;?\a'; stty raw -echo; printf asked; exec cat -v",
+        ],
+    );
+    app.ok(&Request::Focus { focused: true });
+    app.ok(&Request::Send { text: "\n".into() });
+    wait_for_clipboard(&app, "hello");
+    // Not the window the user is in: the program's wish is dropped.
+    app.ok(&Request::Focus { focused: false });
+    app.ok(&Request::Send { text: "\n".into() });
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(clipboard(&app), "hello");
+    // Asking what is on the clipboard is answered with nothing.
+    app.ok(&Request::Focus { focused: true });
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait("asked");
+    thread::sleep(Duration::from_millis(300));
+    let screen = app.ok(&Request::Text { history: false });
+    assert!(!screen.contains("52;"), "{screen}");
+    assert_eq!(clipboard(&app), "hello");
+}
