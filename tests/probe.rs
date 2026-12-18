@@ -295,6 +295,19 @@ fn paste_resize_status_modes_events() {
 }
 
 #[test]
+fn resize_answers_with_the_new_size_while_output_floods() {
+    // With output being parsed the session resizes a moment after it is asked to.
+    let (sock, server) = serve("yes 0123456789");
+    wait(&sock, "0123456789");
+    for round in 0..40u16 {
+        let (cols, rows) = (40 + round, 10 + round % 7);
+        let answer = ok(request(&sock, &Request::Resize { cols, rows }).unwrap());
+        assert_eq!(answer, format!("{cols}x{rows}"));
+    }
+    stop(&sock, server);
+}
+
+#[test]
 fn status_and_modes_say_what_the_session_says() {
     let (sock, server) = serve("printf '\\033[?1h\\033[?1002h\\033[>5uab\\r\\ncd'; sleep 5");
     wait(&sock, "cd");

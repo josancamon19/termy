@@ -4,8 +4,16 @@
 //! output, feeds the engine and the [`osc_tap`], answers the program's queries and reports
 //! what happened as [`SessionEvent`]s. The writer ([`PtyWriter`]) delivers input. This is
 //! the only module that names engine types in its API.
+//!
+//! Whoever draws the screen must not wait for the reader, which holds the engine while
+//! it parses. [`Session::try_snapshot`] and [`Session::modes`] never wait, and what
+//! changes the screen (scrolling, selecting, clearing, resizing) is done at once when
+//! the engine is free and otherwise by the reader, right after the piece of output it
+//! is parsing. A change made at once is not followed by a [`SessionEvent::Wake`]:
+//! whoever asked for it knows. One made by the reader is.
 
 mod guard;
+mod ops;
 pub mod osc_tap;
 pub mod palette;
 pub mod snapshot;
@@ -14,7 +22,8 @@ pub mod status;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -31,6 +40,8 @@ use alacritty_terminal::term::{Config as EngineConfig, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::{self, Processor};
 
 use self::guard::Guard;
+use self::ops::{Op, Queue};
+pub use self::ops::{Scroll, SelectionKind, Side, ViewPoint};
 use self::osc_tap::{OscTap, TapEvent};
 use self::palette::Palette;
 pub use self::snapshot::{Cell, CellFlags, MAX_CLUSTER, ScreenCursor, Snapshot, Underline};
@@ -79,7 +90,11 @@ pub enum SessionEvent {
     /// reported, this is what most needs the user; `None` when nothing is reported
     /// any more.
     Status(Option<ProgramStatus>),
-    /// The program has exited with this code. All of its output is on the screen.
+    /// The selected text, asked for with [`Session::copy_selection`].
+    Copied(String),
+    /// The program has exited with this code. All of its output is on the screen. The
+    /// code is -1 when the session ended because its reader failed; the program is
+    /// then hung up on.
     Exited(i32),
 }
 
@@ -204,6 +219,71 @@ struct Shared {
     closing: AtomicBool,
     /// A pipe that wakes the reader: the end it watches, and the end written to.
     wake: (OwnedFd, OwnedFd),
+    /// A byte is in that pipe, or about to be.
+    woken: AtomicBool,
+    /// Changes asked for while the engine was busy. The reader makes them.
+    queue: Mutex<Queue>,
+    /// The modes as the last piece of output left them.
+    modes: Mutex<Modes>,
+    /// A snapshot was asked for while the engine was busy.
+    asked: AtomicBool,
+    /// The snapshot the reader left for whoever asked.
+    left: Mutex<Left>,
+}
+
+/// A snapshot the reader took after a piece of output, for an owner that found the
+/// engine busy.
+#[derive(Default)]
+struct Left {
+    snapshot: Snapshot,
+    /// Nobody has taken it, and none has been taken from the engine since.
+    fresh: bool,
+}
+
+impl Shared {
+    fn new(
+        size: PtySize,
+        palette: Palette,
+        capture_raw: usize,
+        modes: Modes,
+    ) -> io::Result<Shared> {
+        Ok(Shared {
+            size: Mutex::new(size),
+            palette: Mutex::new(palette),
+            capture: Mutex::new(Capture::new(capture_raw)),
+            exit: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            wake: pty::pipe()?,
+            woken: AtomicBool::new(false),
+            queue: Mutex::default(),
+            modes: Mutex::new(modes),
+            asked: AtomicBool::new(false),
+            left: Mutex::default(),
+        })
+    }
+
+    /// Has the reader look at what is asked of it: the queue, a snapshot, the end of
+    /// the session. Never waits: at most one byte is in the pipe.
+    fn wake_reader(&self) {
+        if self.woken.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        loop {
+            // SAFETY: the descriptor is this session's own and stays open as long as
+            // `self` does; the byte is read from an array that lives through the call.
+            let written = unsafe { libc::write(self.wake.1.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+            if written == 1 {
+                return;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                log::error!("cannot wake a session's reader: {error}");
+                // The next one to ask tries again.
+                self.woken.store(false, Ordering::Release);
+                return;
+            }
+        }
+    }
 }
 
 /// Set by the reader thread when it ends, however it ends.
@@ -238,6 +318,7 @@ impl Drop for MarkFinished {
 pub struct Session {
     term: SharedTerm,
     shared: Arc<Shared>,
+    sink: Arc<dyn EventSink>,
     master: Arc<OwnedFd>,
     writer: PtyWriter,
     pid: u32,
@@ -262,15 +343,9 @@ impl Session {
             &GridSize::of(size),
             listener,
         );
+        let modes = modes_of(*engine.mode());
         let term: SharedTerm = Arc::new(FairMutex::new(engine));
-        let shared = Arc::new(Shared {
-            size: Mutex::new(size),
-            palette: Mutex::new(opts.palette),
-            capture: Mutex::new(Capture::new(opts.capture_raw)),
-            exit: Mutex::new(None),
-            closing: AtomicBool::new(false),
-            wake: pty::pipe()?,
-        });
+        let shared = Arc::new(Shared::new(size, opts.palette, opts.capture_raw, modes)?);
 
         // The reader thread exists before the program does: if either cannot be
         // started, nothing is left running without the other.
@@ -282,7 +357,7 @@ impl Session {
             .spawn(move || {
                 let _mark = mark;
                 if let Ok(reader) = handed.recv() {
-                    reader.run();
+                    reader.live();
                 }
             })?;
 
@@ -293,7 +368,7 @@ impl Session {
             term: Arc::clone(&term),
             shared: Arc::clone(&shared),
             outbox,
-            sink,
+            sink: Arc::clone(&sink),
             master: Arc::clone(&master),
             writer: writer.clone(),
             child,
@@ -301,11 +376,13 @@ impl Session {
             tap: OscTap::default(),
             records: Records::default(),
             reported: None,
+            spare: Snapshot::default(),
         });
 
         Ok(Session {
             term,
             shared,
+            sink,
             master,
             writer,
             pid,
@@ -321,30 +398,126 @@ impl Session {
 
     /// Changes the size of the screen and tells the program. The size is kept between
     /// 2x1 and 2000x1000 cells; a size equal to the current one does nothing.
+    ///
+    /// Never waits. With the engine free the size has changed when this returns;
+    /// with the engine busy it changes right after the piece of output being parsed,
+    /// to the size asked for last, and [`Session::size`] says so once it has.
     pub fn resize(&self, size: PtySize) {
         let size = clamped(size);
-        // The engine first, and the program only while the engine is still locked:
-        // what the program draws for the new size must find the engine at that size.
-        let mut engine = self.term.lock();
-        let mut current = lock(&self.shared.size);
-        if *current == size {
+        let mut queue = lock(&self.shared.queue);
+        if queue.unattended {
+            drop(queue);
+            let mut engine = self.term.lock();
+            resize_engine(&mut engine, &self.shared, self.master.as_fd(), size);
             return;
         }
-        engine.resize(GridSize::of(size));
-        *current = size;
-        drop(current);
-        if let Err(error) = pty::resize(self.master.as_fd(), size) {
-            // Expected once the program has exited.
-            log::debug!("cannot tell the program its new size: {error}");
+        if queue.is_empty() {
+            if let Some(mut engine) = self.term.try_lock_unfair() {
+                drop(queue);
+                resize_engine(&mut engine, &self.shared, self.master.as_fd(), size);
+                return;
+            }
         }
+        queue.resize(size);
+        drop(queue);
+        self.shared.wake_reader();
     }
 
+    /// The size the screen has now.
     pub fn size(&self) -> PtySize {
         *lock(&self.shared.size)
     }
 
+    /// The modes as the program's output left them, up to the last piece of it that
+    /// was parsed. Never waits.
     pub fn modes(&self) -> Modes {
-        modes_of(*self.term.lock().mode())
+        *lock(&self.shared.modes)
+    }
+
+    /// Moves the view over the scrollback. Output does not move a view that is
+    /// scrolled back. Never waits; see [`Session::resize`] for when it happens.
+    pub fn scroll(&self, scroll: Scroll) {
+        self.change(Op::Scroll(scroll));
+    }
+
+    /// Starts a selection at a cell of the view, dropping the one there was. Of
+    /// `Cells` nothing is selected until [`Session::select_to`] moves the end; a
+    /// point outside the view counts as the nearest cell. Never waits.
+    pub fn select(&self, kind: SelectionKind, at: ViewPoint, side: Side) {
+        self.change(Op::Select(kind, at, side));
+    }
+
+    /// Moves the end of the selection; does nothing when there is none. Never waits.
+    pub fn select_to(&self, at: ViewPoint, side: Side) {
+        self.change(Op::SelectTo(at, side));
+    }
+
+    /// Never waits.
+    pub fn clear_selection(&self) {
+        self.change(Op::ClearSelection);
+    }
+
+    /// Reports the selected text as [`SessionEvent::Copied`]: rows end with `\n`
+    /// unless they wrap, and have no trailing spaces. Nothing is reported when nothing
+    /// is selected, nothing but blanks, or more than 16 MiB. Never waits.
+    pub fn copy_selection(&self) {
+        self.change(Op::CopySelection);
+    }
+
+    /// Removes the scrollback and what is above the line the cursor is on, which
+    /// becomes the first line of the screen. The program is told nothing. Does nothing
+    /// while a full-screen program has the alternate screen. Never waits.
+    pub fn clear(&self) {
+        self.change(Op::Clear);
+    }
+
+    /// Waits until everything asked of the screen so far has been done; `false` when
+    /// it has not within `limit`. Not for a thread that must not wait.
+    pub fn settle(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if lock(&self.shared.queue).is_empty() {
+                // What the reader has taken from the queue it finishes before it lets
+                // go of the engine.
+                drop(self.term.lock());
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Makes a change to the screen: here if the engine is free and nothing is
+    /// waiting, else through the queue.
+    fn change(&self, op: Op) {
+        let mut queue = lock(&self.shared.queue);
+        if queue.unattended {
+            drop(queue);
+            // The reader has ended: nobody holds the engine for long any more.
+            let copied = ops::apply(&mut self.term.lock(), op);
+            self.report(copied);
+            return;
+        }
+        if queue.is_empty() {
+            if let Some(mut engine) = self.term.try_lock_unfair() {
+                drop(queue);
+                let copied = ops::apply(&mut engine, op);
+                drop(engine);
+                self.report(copied);
+                return;
+            }
+        }
+        queue.push(op);
+        drop(queue);
+        self.shared.wake_reader();
+    }
+
+    fn report(&self, copied: Option<String>) {
+        if let Some(text) = copied {
+            self.sink.send(SessionEvent::Copied(text));
+        }
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -376,6 +549,31 @@ impl Session {
         let engine = self.term.lock();
         let palette = lock(&self.shared.palette);
         snapshot::fill(&engine, &palette, into);
+    }
+
+    /// As [`Session::snapshot`], without ever waiting. `false` means that the engine
+    /// is busy and `into` is as it was: the reader then takes a snapshot right after
+    /// the piece of output it is parsing, and the next call after its
+    /// [`SessionEvent::Wake`] gets that one, even from a busy engine.
+    pub fn try_snapshot(&self, into: &mut Snapshot) -> bool {
+        if let Some(engine) = self.term.try_lock_unfair() {
+            let palette = lock(&self.shared.palette);
+            snapshot::fill(&engine, &palette, into);
+            // This one is newer than what the reader left, or is about to be asked for.
+            self.shared.asked.store(false, Ordering::Release);
+            lock(&self.shared.left).fresh = false;
+            return true;
+        }
+        let mut left = lock(&self.shared.left);
+        if left.fresh {
+            left.fresh = false;
+            std::mem::swap(&mut left.snapshot, into);
+            return true;
+        }
+        drop(left);
+        self.shared.asked.store(true, Ordering::Release);
+        self.shared.wake_reader();
+        false
     }
 
     /// Replaces the colors reported to programs that ask. Colors a program has set
@@ -421,8 +619,7 @@ impl Drop for Session {
                 pty::hangup(self.pid);
             }
         }
-        let wake = self.shared.wake.1.as_raw_fd();
-        unsafe { libc::write(wake, [0u8].as_ptr().cast(), 1) };
+        self.shared.wake_reader();
 
         if self.finished.wait(DROP_WAIT) {
             if let Some(reader) = self.reader.take() {
@@ -447,6 +644,8 @@ struct Reader {
     records: Records,
     /// The status the sink was last told.
     reported: Option<ProgramStatus>,
+    /// A snapshot to fill for an owner that found the engine busy.
+    spare: Snapshot,
 }
 
 enum Waited {
@@ -454,16 +653,40 @@ enum Waited {
     Output,
     /// The time ran out, or the wait was interrupted.
     Nothing,
+    /// The owner asks for something: a change, a snapshot, the end of the session.
+    Look,
+}
+
+/// Why the reader stopped reading.
+enum Ending {
+    /// The program closed its side of the terminal.
+    Exited,
     /// The session is being dropped.
-    Stop,
+    Dropped,
 }
 
 impl Reader {
-    fn run(mut self) {
+    /// Everything the reader thread does, to its end.
+    fn live(mut self) {
         let mut buffer = vec![0u8; BATCH];
+        let lived = panic::catch_unwind(AssertUnwindSafe(|| {
+            let ending = self.run(&mut buffer);
+            if let Ending::Exited = ending {
+                self.finish();
+            }
+            ending
+        }));
+        match lived {
+            Ok(Ending::Exited) => {}
+            Ok(Ending::Dropped) => self.close(&mut buffer),
+            Err(_) => self.fail(&mut buffer),
+        }
+    }
+
+    fn run(&mut self, buffer: &mut [u8]) -> Ending {
         loop {
             if self.shared.closing.load(Ordering::Acquire) {
-                return self.close(&mut buffer);
+                return Ending::Dropped;
             }
             // A synchronized update that has run out of time is shown as it stands,
             // also when the program is still writing.
@@ -475,19 +698,75 @@ impl Reader {
             let timeout =
                 deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             match self.wait(timeout) {
-                Waited::Stop => return self.close(&mut buffer),
+                Waited::Look => {
+                    self.take_wake();
+                    if !self.shared.closing.load(Ordering::Acquire) {
+                        self.look();
+                    }
+                }
                 Waited::Nothing => {}
                 Waited::Output => {
                     // Nothing is locked while reading: a read can find the output it
                     // was promised gone (the program flushed it) and wait for more.
-                    let (filled, ended) = read_available(self.master.as_raw_fd(), &mut buffer);
+                    let (filled, ended) = read_available(self.master.as_raw_fd(), buffer);
                     self.process(&buffer[..filled]);
                     if ended {
-                        return self.finish();
+                        return Ending::Exited;
                     }
                 }
             }
         }
+    }
+
+    /// Empties the wake pipe. Whoever asks from here on writes to it again.
+    fn take_wake(&self) {
+        let mut byte = [0u8; 8];
+        // SAFETY: the descriptor is this session's own, and the buffer is as long
+        // as said. The pipe was found readable, so this does not wait.
+        unsafe {
+            libc::read(
+                self.shared.wake.0.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                byte.len(),
+            )
+        };
+        self.shared.woken.store(false, Ordering::Release);
+    }
+
+    /// Does what the owner asked for between two pieces of output.
+    fn look(&mut self) {
+        let term = Arc::clone(&self.term);
+        let attended = self.attend(&mut term.lock());
+        if attended {
+            self.sink.send(SessionEvent::Wake);
+        }
+    }
+
+    /// Makes the changes that wait in the queue, keeps the copy of the modes up to
+    /// date and takes the snapshot that was asked for. Called with the engine
+    /// locked, after each piece of output. `true` when the owner has something new
+    /// to look at.
+    fn attend(&mut self, engine: &mut Term<Listener>) -> bool {
+        let (resize, ops) = lock(&self.shared.queue).take();
+        let mut attended = resize.is_some() || !ops.is_empty();
+        if let Some(size) = resize {
+            resize_engine(engine, &self.shared, self.master.as_fd(), size);
+        }
+        for op in ops {
+            if let Some(text) = ops::apply(engine, op) {
+                self.sink.send(SessionEvent::Copied(text));
+            }
+        }
+        *lock(&self.shared.modes) = modes_of(*engine.mode());
+        if self.shared.asked.swap(false, Ordering::AcqRel) {
+            let palette = lock(&self.shared.palette);
+            snapshot::fill(engine, &palette, &mut self.spare);
+            let mut left = lock(&self.shared.left);
+            std::mem::swap(&mut left.snapshot, &mut self.spare);
+            left.fresh = true;
+            attended = true;
+        }
+        attended
     }
 
     fn wait(&self, timeout: Option<Duration>) -> Waited {
@@ -511,7 +790,7 @@ impl Reader {
             return Waited::Nothing;
         }
         if fds[1].revents != 0 {
-            Waited::Stop
+            Waited::Look
         } else if fds[0].revents != 0 {
             Waited::Output
         } else {
@@ -528,8 +807,9 @@ impl Reader {
         let mut found = Vec::new();
         self.tap.feed(bytes, &mut found);
         lock(&self.shared.capture).push(bytes);
-        {
-            let mut engine = self.term.lock();
+        let attended = {
+            let term = Arc::clone(&self.term);
+            let mut engine = term.lock();
             let outbox = &self.outbox;
             give(&mut self.parser, &mut engine, bytes, &found, |event| {
                 // The questions the tap answers: the engine has been given the output
@@ -544,7 +824,9 @@ impl Reader {
             });
             // Still locked: an answer must describe the engine as the query found it.
             self.answer(&engine);
-        }
+            // And the owner's changes before more output can hold them up.
+            self.attend(&mut engine)
+        };
         // Whether what the programs reported may have changed.
         let mut reported = false;
         for (_, event) in found {
@@ -584,17 +866,20 @@ impl Reader {
             self.report_status();
         }
         self.ring();
-        // Nothing to draw when all of it went into a synchronized update still open.
-        if bytes.len() > self.parser.sync_bytes_count() {
+        // Nothing to draw when all of it went into a synchronized update still open
+        // and the owner changed nothing.
+        if attended || bytes.len() > self.parser.sync_bytes_count() {
             self.sink.send(SessionEvent::Wake);
         }
     }
 
     fn end_synchronized_update(&mut self) {
         {
-            let mut engine = self.term.lock();
+            let term = Arc::clone(&self.term);
+            let mut engine = term.lock();
             self.parser.stop_sync(&mut Guard(&mut engine));
             self.answer(&engine);
+            self.attend(&mut engine);
         }
         self.ring();
         self.sink.send(SessionEvent::Wake);
@@ -659,7 +944,7 @@ impl Reader {
     }
 
     /// The program closed its side of the terminal: it has exited or is about to.
-    fn finish(mut self) {
+    fn finish(&mut self) {
         if self.parser.sync_timeout().sync_timeout().is_some() {
             self.end_synchronized_update();
         }
@@ -668,7 +953,48 @@ impl Reader {
         // failed at is still worth knowing.
         self.records.forget_running();
         self.report_status();
+        self.leave();
         self.sink.send(SessionEvent::Exited(code));
+    }
+
+    /// The last look. What waits in the queue is done; from here on the owner makes
+    /// its changes itself, for there is nobody else to hold the engine.
+    fn leave(&mut self) {
+        let term = Arc::clone(&self.term);
+        let mut engine = term.lock();
+        let mut attended = false;
+        loop {
+            attended |= self.attend(&mut engine);
+            let mut queue = lock(&self.shared.queue);
+            if queue.is_empty() {
+                queue.unattended = true;
+                break;
+            }
+        }
+        drop(engine);
+        if attended {
+            self.sink.send(SessionEvent::Wake);
+        }
+    }
+
+    /// Something in the reader panicked: parsing, or the sink it reports to. A session
+    /// that nobody reads would look alive and never change again, so it is ended as a
+    /// dropped one is. The panic itself has said on stderr what went wrong.
+    fn fail(self, buffer: &mut [u8]) {
+        log::error!("a session's reader failed; the session is ended");
+        lock(&self.shared.queue).abandon();
+        {
+            // As in `Session::drop`: with the lock held the program's number is its own.
+            let exit = lock(&self.shared.exit);
+            if exit.is_none() {
+                pty::hangup(self.child.id());
+            }
+        }
+        // Said at once: the program may take its time, or ignore the hang-up. The
+        // sink may be what failed, and may fail again.
+        let sink = Arc::clone(&self.sink);
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| sink.send(SessionEvent::Exited(-1))));
+        self.close(buffer);
     }
 
     /// The session is being dropped and has hung up on the program: see it out
@@ -686,10 +1012,13 @@ impl Reader {
             tap,
             records,
             reported,
+            spare,
         } = self;
         // The writer's thread ends, and lets go of the terminal, once nobody can
         // write any more.
-        drop((term, outbox, sink, writer, parser, tap, records, reported));
+        drop((
+            term, outbox, sink, writer, parser, tap, records, reported, spare,
+        ));
 
         // Keep reading while the program winds down: it cannot finish exiting while
         // its terminal holds output nobody has read. A program that ignores the
@@ -833,6 +1162,28 @@ impl Dimensions for GridSize {
 
     fn columns(&self) -> usize {
         self.cols
+    }
+}
+
+/// Gives the engine and the program a new size; a size equal to the current one does
+/// nothing. The engine first, and the program only while the engine is still locked:
+/// what the program draws for the new size must find the engine at that size.
+fn resize_engine(
+    engine: &mut Term<Listener>,
+    shared: &Shared,
+    master: BorrowedFd<'_>,
+    size: PtySize,
+) {
+    let mut current = lock(&shared.size);
+    if *current == size {
+        return;
+    }
+    engine.resize(GridSize::of(size));
+    *current = size;
+    drop(current);
+    if let Err(error) = pty::resize(master, size) {
+        // Expected once the program has exited.
+        log::debug!("cannot tell the program its new size: {error}");
     }
 }
 
@@ -1231,16 +1582,11 @@ mod tests {
         };
         let config = engine_config(10, CursorConfig::default());
         let engine = Term::new(config, &GridSize::of(size), listener);
+        let modes = modes_of(*engine.mode());
         let term: SharedTerm = Arc::new(FairMutex::new(engine));
         let colors = crate::config::Config::default().colors;
-        let shared = Arc::new(Shared {
-            size: Mutex::new(size),
-            palette: Mutex::new(Palette::from_config(&colors)),
-            capture: Mutex::new(Capture::new(0)),
-            exit: Mutex::new(None),
-            closing: AtomicBool::new(false),
-            wake: pty::pipe().unwrap(),
-        });
+        let palette = Palette::from_config(&colors);
+        let shared = Arc::new(Shared::new(size, palette, 0, modes).unwrap());
         let (_answers, answer_end) = pty::pipe().unwrap();
         let child = std::process::Command::new("/bin/sh")
             .args(["-c", script])
@@ -1258,6 +1604,7 @@ mod tests {
             tap: OscTap::default(),
             records: Records::default(),
             reported: None,
+            spare: Snapshot::default(),
         };
         Rig {
             reader,
@@ -1272,7 +1619,7 @@ mod tests {
         write(&program_end, b"last words");
         drop(program_end);
         let rig = rig(output, "exit 7");
-        rig.reader.run();
+        rig.reader.live();
         assert_eq!(rows_text(&rig.term.lock(), false), "last words\n");
         assert_eq!(
             rig.events.try_iter().collect::<Vec<_>>(),
@@ -1286,7 +1633,7 @@ mod tests {
         write(&program_end, b"\x1b[?2026hheld back");
         drop(program_end);
         let rig = rig(output, "exit 0");
-        rig.reader.run();
+        rig.reader.live();
         assert_eq!(rows_text(&rig.term.lock(), false), "held back\n");
         let events: Vec<_> = rig.events.try_iter().collect();
         assert_eq!(events.last(), Some(&SessionEvent::Exited(0)), "{events:?}");
@@ -1309,7 +1656,7 @@ mod tests {
         );
         assert_eq!(rows_text(&rig.term.lock(), false), "held back\n");
         drop(program_end);
-        rig.reader.run();
+        rig.reader.live();
     }
 
     #[test]

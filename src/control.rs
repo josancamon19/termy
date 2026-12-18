@@ -319,6 +319,8 @@ impl Server {
                     rows,
                     ..self.session.size()
                 });
+                // While output is being parsed the size changes a moment later.
+                self.session.settle(CLIENT_PATIENCE);
                 let size = self.session.size();
                 Ok(format!("{}x{}", size.cols, size.rows))
             }

@@ -89,6 +89,8 @@ pub struct Snapshot {
     pub background: Rgb,
     /// The cursor's color, if the program set one.
     pub cursor_color: Option<Rgb>,
+    /// How many lines the view is above the bottom: 0 unless scrolled back.
+    pub scrolled_back: usize,
 }
 
 impl Snapshot {
@@ -126,6 +128,7 @@ pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: 
 
     into.cols = engine.columns();
     into.rows = engine.screen_lines();
+    into.scrolled_back = content.display_offset;
     into.cells.clear();
     into.cells.reserve(into.cols * into.rows);
     into.clusters.clear();

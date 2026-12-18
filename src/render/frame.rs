@@ -477,6 +477,7 @@ mod tests {
             foreground: FG,
             background: BG,
             cursor_color: None,
+            scrolled_back: 0,
         }
     }
 

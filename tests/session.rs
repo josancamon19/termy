@@ -12,8 +12,8 @@ use termy::input::keys::KittyFlags;
 use termy::pty::{PtySize, SpawnOptions};
 use termy::session::palette::Palette;
 use termy::session::{
-    BlockedOn, CellFlags, ProgramState, ProgramStatus, Session, SessionEvent, SessionOptions,
-    Snapshot,
+    BlockedOn, CellFlags, EventSink, ProgramState, ProgramStatus, Scroll as ViewScroll,
+    SelectionKind, Session, SessionEvent, SessionOptions, Side as CellSide, Snapshot, ViewPoint,
 };
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -1058,4 +1058,602 @@ fn the_default_cursor_of_a_session_is_the_configured_one() {
     };
     assert_eq!(look("A"), Some((CursorStyle::Beam, true)));
     assert_eq!(look("AB"), Some((CursorStyle::Block, false)));
+}
+
+/// Runs `/bin/sh -c script` at `cols` x `rows`.
+fn start_sized(script: &str, cols: u16, rows: u16) -> (Session, Receiver<SessionEvent>) {
+    let (events, received) = mpsc::channel();
+    let mut options = options("/bin/sh", &["-c", script]);
+    options.spawn.size = size(cols, rows);
+    let session = Session::spawn(options, Arc::new(events)).unwrap();
+    (session, received)
+}
+
+/// Drops the events that have arrived so far.
+fn forget(received: &Receiver<SessionEvent>) {
+    while received.try_recv().is_ok() {}
+}
+
+fn at(row: usize, col: usize) -> ViewPoint {
+    ViewPoint { row, col }
+}
+
+/// The columns of `row` that are marked as selected.
+fn selected_in(snapshot: &Snapshot, row: usize) -> Vec<usize> {
+    (0..snapshot.cols)
+        .filter(|&col| snapshot.cell(row, col).flags.contains(CellFlags::SELECTED))
+        .collect()
+}
+
+fn any_selected(snapshot: &Snapshot) -> bool {
+    (0..snapshot.rows).any(|row| !selected_in(snapshot, row).is_empty())
+}
+
+/// Runs `act` and fails if it took long enough to have waited for something.
+fn at_once<T>(what: &str, act: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = act();
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(50), "{what} took {took:?}");
+    result
+}
+
+/// Waits until `done` says so; fails with `what` after five seconds.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The text of the next `Copied` event.
+fn next_copied(received: &Receiver<SessionEvent>) -> String {
+    match wait_event(received, |event| matches!(event, SessionEvent::Copied(_))) {
+        SessionEvent::Copied(text) => text,
+        other => unreachable!("{other:?}"),
+    }
+}
+
+const SIXTY_LINES: &str = "i=0; while [ $i -lt 60 ]; do echo line-$i; i=$((i+1)); done";
+
+#[test]
+fn a_snapshot_is_taken_without_waiting() {
+    let (s, _rx) = start("printf '\\033[31mred\\033[0m plain'; sleep 5");
+    wait_text(&s, "plain");
+    let (mut waited, mut tried) = (Snapshot::default(), Snapshot::default());
+    s.snapshot(&mut waited);
+    assert!(at_once("try_snapshot", || s.try_snapshot(&mut tried)));
+    assert_eq!(tried, waited);
+    assert_eq!(row_text(&tried, 0), "red plain");
+    assert_eq!(tried.scrolled_back, 0);
+}
+
+#[test]
+fn nothing_waits_while_the_engine_is_busy() {
+    let (s, rx) = start(&format!("{SIXTY_LINES}; printf 'one two three'; sleep 5"));
+    wait_text(&s, "one two three");
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    let before = snapshot.clone();
+
+    let busy = s.term().lock();
+    forget(&rx);
+    assert!(!at_once("try_snapshot", || s.try_snapshot(&mut snapshot)));
+    assert_eq!(
+        snapshot, before,
+        "a snapshot that was not taken is left as it was"
+    );
+    at_once("modes", || s.modes());
+    at_once("scroll", || s.scroll(ViewScroll::Lines(3)));
+    at_once("select", || {
+        s.select(SelectionKind::Cells, at(0, 0), CellSide::Left)
+    });
+    at_once("select_to", || s.select_to(at(0, 6), CellSide::Right));
+    at_once("copy_selection", || s.copy_selection());
+    at_once("clear_selection", || s.clear_selection());
+    at_once("scroll", || s.scroll(ViewScroll::Bottom));
+    at_once("clear", || s.clear());
+    // Nothing of it can have happened yet.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        assert!(!matches!(event, SessionEvent::Copied(_)), "{event:?}");
+    }
+    drop(busy);
+
+    // In the order given: the view went back three lines before the first row was
+    // selected and copied, and the history went last. The program printed nothing.
+    assert_eq!(next_copied(&rx), "line-34");
+    until("the history is gone", || {
+        s.history_text() == s.screen_text()
+    });
+    assert!(s.screen_text().starts_with("one two three\n"));
+    s.snapshot(&mut snapshot);
+    assert!(!any_selected(&snapshot));
+    assert_eq!(snapshot.scrolled_back, 0);
+}
+
+#[test]
+fn a_snapshot_asked_for_while_busy_comes_after_the_batch() {
+    let (s, rx) = start("cat");
+    s.write(&b"first\n"[..]);
+    wait_text(&s, "first\nfirst");
+    let mut snapshot = Snapshot::default();
+
+    // The reader finds the engine taken when the echo of this arrives.
+    let busy = s.term().lock();
+    forget(&rx);
+    s.write(&b"second\n"[..]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!s.try_snapshot(&mut snapshot), "the engine is busy");
+    drop(busy);
+
+    // Its batch done, the reader leaves a snapshot and says so; that one can be had
+    // while the engine is busy.
+    until("a snapshot with the new output", || {
+        let _ = rx.recv_timeout(Duration::from_millis(200));
+        let busy = s.term().lock();
+        let taken = s.try_snapshot(&mut snapshot);
+        drop(busy);
+        taken && row_text(&snapshot, 3) == "second"
+    });
+    assert_eq!(row_text(&snapshot, 0), "first");
+    assert_eq!(row_text(&snapshot, 2), "second");
+}
+
+#[test]
+fn a_snapshot_left_behind_is_not_taken_for_a_newer_one() {
+    let (s, rx) = start("cat");
+    s.write(&b"one\n"[..]);
+    wait_text(&s, "one\none");
+    let mut snapshot = Snapshot::default();
+    // Ask while busy, so that the reader leaves a snapshot of this screen.
+    let busy = s.term().lock();
+    forget(&rx);
+    assert!(!s.try_snapshot(&mut snapshot));
+    drop(busy);
+    wait_event(&rx, |event| *event == SessionEvent::Wake);
+
+    // A fresher one is taken from the free engine once there is more on the screen.
+    s.write(&b"two\n"[..]);
+    wait_text(&s, "two\ntwo");
+    assert!(s.try_snapshot(&mut snapshot));
+    assert_eq!(row_text(&snapshot, 3), "two");
+
+    // What the reader left before that is older, and is not given out any more.
+    let busy = s.term().lock();
+    assert!(!s.try_snapshot(&mut snapshot));
+    drop(busy);
+    assert_eq!(row_text(&snapshot, 3), "two");
+}
+
+#[test]
+fn modes_are_those_of_the_last_batch() {
+    let (quiet, _rx) = start("sleep 5");
+    let modes = quiet.modes();
+    assert!(modes.show_cursor && !modes.bracketed_paste && !modes.alt_screen);
+
+    let (s, _rx) = start("printf '\\033[?2004h\\033[?1004h'; printf ready; sleep 5");
+    wait_text(&s, "ready");
+    let busy = s.term().lock();
+    let modes = at_once("modes", || s.modes());
+    drop(busy);
+    assert!(modes.bracketed_paste && modes.focus_events && modes.show_cursor);
+    assert!(!modes.alt_screen);
+}
+
+#[test]
+fn modes_follow_a_synchronized_update_that_ran_out_of_time() {
+    // The mode is set inside an update that the program never ends.
+    let (s, _rx) = start("printf '\\033[?2026h\\033[?2004hheld'; sleep 5");
+    wait_text(&s, "held");
+    assert!(s.modes().bracketed_paste);
+}
+
+#[test]
+fn changes_made_after_the_program_exited_still_happen() {
+    let (s, rx) = start(&format!("{SIXTY_LINES}; printf 'the end'"));
+    wait_event(&rx, |event| matches!(event, SessionEvent::Exited(_)));
+    let mut snapshot = Snapshot::default();
+
+    s.scroll(ViewScroll::Lines(5));
+    assert!(s.try_snapshot(&mut snapshot));
+    assert_eq!(snapshot.scrolled_back, 5);
+    assert_eq!(row_text(&snapshot, 0), "line-32");
+
+    s.select(SelectionKind::Cells, at(0, 0), CellSide::Left);
+    s.select_to(at(0, 3), CellSide::Right);
+    s.copy_selection();
+    assert_eq!(next_copied(&rx), "line");
+
+    s.resize(size(60, 20));
+    assert_eq!(s.size(), size(60, 20));
+    assert!(s.try_snapshot(&mut snapshot));
+    assert_eq!((snapshot.cols, snapshot.rows), (60, 20));
+}
+
+#[test]
+fn scrolling_moves_the_view_and_output_does_not_move_it_back() {
+    let (s, _rx) = start_sized(
+        "i=0; while [ $i -lt 100 ]; do echo line-$i; i=$((i+1)); done; printf END; read x; echo more-1; echo more-2; printf DONE; sleep 5",
+        80,
+        10,
+    );
+    wait_text(&s, "END");
+    let mut snapshot = Snapshot::default();
+    let mut look = || {
+        s.snapshot(&mut snapshot);
+        (
+            snapshot.scrolled_back,
+            row_text(&snapshot, 0),
+            row_text(&snapshot, 9),
+        )
+    };
+    assert_eq!(look(), (0, "line-91".into(), "END".into()));
+
+    s.scroll(ViewScroll::PageUp);
+    assert_eq!(look(), (10, "line-81".into(), "line-90".into()));
+
+    // More output scrolls the screen; the view stays on its text.
+    s.write(&b"\n"[..]);
+    until("the rest of the output", || {
+        s.history_text().contains("DONE")
+    });
+    assert_eq!(look(), (13, "line-81".into(), "line-90".into()));
+
+    s.scroll(ViewScroll::Bottom);
+    let (back, _, last) = look();
+    assert_eq!((back, last.as_str()), (0, "DONE"));
+
+    s.scroll(ViewScroll::Lines(1000));
+    let (top, first, _) = look();
+    assert_eq!((top, first.as_str()), (94, "line-0"));
+    s.scroll(ViewScroll::Lines(i32::MAX));
+    assert_eq!(look().0, top, "it stops at the top");
+    s.scroll(ViewScroll::Lines(-3));
+    assert_eq!(look(), (top - 3, "line-3".into(), "line-12".into()));
+    s.scroll(ViewScroll::PageDown);
+    assert_eq!(look().0, top - 13);
+    s.scroll(ViewScroll::Top);
+    assert_eq!(look().0, top);
+    s.scroll(ViewScroll::Lines(i32::MIN));
+    assert_eq!(look().0, 0, "and at the bottom");
+    s.scroll(ViewScroll::PageDown);
+    assert_eq!(look().0, 0);
+}
+
+#[test]
+fn cells_words_and_lines_are_selected() {
+    let (s, rx) = start("printf 'one two-three  four\\r\\nsecond line'; sleep 5");
+    wait_text(&s, "second line");
+    let mut snapshot = Snapshot::default();
+    let copied = || {
+        s.copy_selection();
+        next_copied(&rx)
+    };
+
+    s.select(SelectionKind::Cells, at(0, 2), CellSide::Left);
+    s.select_to(at(0, 5), CellSide::Right);
+    assert_eq!(copied(), "e tw");
+    s.snapshot(&mut snapshot);
+    assert_eq!(selected_in(&snapshot, 0), [2, 3, 4, 5]);
+    assert_eq!(selected_in(&snapshot, 1), [] as [usize; 0]);
+
+    // The half of the cell decides whether the cell is in.
+    s.select(SelectionKind::Cells, at(0, 2), CellSide::Right);
+    s.select_to(at(0, 5), CellSide::Left);
+    assert_eq!(copied(), " t");
+
+    // Backwards, and over a line end.
+    s.select(SelectionKind::Cells, at(1, 5), CellSide::Right);
+    s.select_to(at(0, 15), CellSide::Left);
+    assert_eq!(copied(), "four\nsecond");
+
+    s.select(SelectionKind::Words, at(0, 5), CellSide::Left);
+    assert_eq!(copied(), "two-three");
+    s.snapshot(&mut snapshot);
+    assert_eq!(selected_in(&snapshot, 0), (4..13).collect::<Vec<_>>());
+    // By words from there on.
+    s.select_to(at(0, 16), CellSide::Left);
+    assert_eq!(copied(), "two-three  four");
+
+    s.select(SelectionKind::Lines, at(0, 5), CellSide::Left);
+    assert_eq!(copied(), "one two-three  four");
+    s.snapshot(&mut snapshot);
+    assert_eq!(selected_in(&snapshot, 0).len(), 80);
+    assert_eq!(selected_in(&snapshot, 1), [] as [usize; 0]);
+    s.select_to(at(1, 0), CellSide::Left);
+    assert_eq!(copied(), "one two-three  four\nsecond line");
+
+    s.clear_selection();
+    s.snapshot(&mut snapshot);
+    assert!(!any_selected(&snapshot));
+}
+
+#[test]
+fn a_line_that_wraps_is_copied_as_one() {
+    let (s, rx) = start_sized("printf 'abcdefghijklmnopqrstuvwxyz'; sleep 5", 10, 5);
+    wait_text(&s, "uvwxyz");
+    s.select(SelectionKind::Lines, at(1, 3), CellSide::Left);
+    s.copy_selection();
+    assert_eq!(next_copied(&rx), "abcdefghijklmnopqrstuvwxyz");
+}
+
+#[test]
+fn a_selection_follows_its_text_when_output_scrolls() {
+    let (s, _rx) = start_sized(
+        "printf '\\n\\n\\ntop word here'; read x; echo a; echo b; echo c; printf MARK; sleep 5",
+        80,
+        6,
+    );
+    wait_text(&s, "top word here");
+    let mut snapshot = Snapshot::default();
+    s.select(SelectionKind::Words, at(3, 5), CellSide::Left);
+    s.snapshot(&mut snapshot);
+    assert_eq!(selected_in(&snapshot, 3), [4, 5, 6, 7]);
+
+    s.write(&b"\n"[..]);
+    wait_text(&s, "MARK");
+    s.snapshot(&mut snapshot);
+    assert_eq!(row_text(&snapshot, 1), "top word here");
+    assert_eq!(selected_in(&snapshot, 1), [4, 5, 6, 7]);
+    assert_eq!(selected_in(&snapshot, 3), [] as [usize; 0]);
+}
+
+#[test]
+fn a_click_without_a_drag_selects_nothing() {
+    let (s, rx) = start("printf 'some text'; sleep 5");
+    wait_text(&s, "some text");
+    s.select(SelectionKind::Cells, at(0, 2), CellSide::Left);
+    s.copy_selection();
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert!(!any_selected(&snapshot));
+
+    // The next thing copied is the next thing reported: the click reported nothing.
+    forget(&rx);
+    s.select(SelectionKind::Words, at(0, 0), CellSide::Left);
+    s.copy_selection();
+    let reported: Vec<SessionEvent> = rx.try_iter().collect();
+    assert_eq!(reported, [SessionEvent::Copied("some".into())]);
+
+    // Without a selection there is no end to move.
+    s.clear_selection();
+    s.select_to(at(0, 6), CellSide::Right);
+    s.copy_selection();
+    s.snapshot(&mut snapshot);
+    assert!(!any_selected(&snapshot));
+    assert_eq!(rx.try_iter().count(), 0);
+}
+
+#[test]
+fn selecting_outside_the_screen_is_clamped() {
+    let (s, rx) = start("printf 'abc'; sleep 5");
+    wait_text(&s, "abc");
+    s.select(SelectionKind::Cells, at(0, 1), CellSide::Left);
+    s.select_to(at(999, 999), CellSide::Right);
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert_eq!(selected_in(&snapshot, 0), (1..80).collect::<Vec<_>>());
+    assert_eq!(selected_in(&snapshot, 23).len(), 80);
+    s.copy_selection();
+    assert_eq!(next_copied(&rx).trim_end_matches('\n'), "bc");
+
+    for kind in [
+        SelectionKind::Cells,
+        SelectionKind::Words,
+        SelectionKind::Lines,
+    ] {
+        s.select(kind, at(usize::MAX, usize::MAX), CellSide::Right);
+        s.select_to(at(usize::MAX, 0), CellSide::Left);
+        s.snapshot(&mut snapshot);
+        assert!(!selected_in(&snapshot, 23).is_empty(), "{kind:?}");
+        // Both ends beyond the last column: the engine counts on from a column.
+        s.select(kind, at(0, usize::MAX), CellSide::Right);
+        s.select_to(at(0, usize::MAX), CellSide::Left);
+        s.snapshot(&mut snapshot);
+        assert!(selected_in(&snapshot, 0).contains(&79), "{kind:?}");
+    }
+}
+
+#[test]
+fn clear_keeps_the_line_of_the_cursor() {
+    let (s, _rx) = start(&format!(
+        "{SIXTY_LINES}; printf 'prompt$ '; read x; printf 'got-%s' \"$x\"; sleep 5"
+    ));
+    wait_text(&s, "prompt$");
+    assert!(!s.take_raw().is_empty());
+    s.select(SelectionKind::Lines, at(3, 0), CellSide::Left);
+    s.scroll(ViewScroll::Lines(7));
+
+    s.clear();
+    assert_eq!(s.history_text(), s.screen_text(), "no scrollback is left");
+    assert_eq!(s.screen_text().trim_end(), "prompt$");
+    let cursor = s.cursor();
+    assert_eq!((cursor.row, cursor.col), (0, 8));
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert_eq!(snapshot.scrolled_back, 0);
+    assert!(!any_selected(&snapshot));
+    assert_eq!(row_text(&snapshot, 0), "prompt$");
+
+    // The program was told nothing, and goes on where its cursor is.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.take_raw(), b"");
+    s.write(&b"word\n"[..]);
+    let screen = wait_text(&s, "got-word");
+    assert!(screen.starts_with("prompt$ word\ngot-word"), "{screen}");
+}
+
+#[test]
+fn clear_keeps_a_line_that_wraps_whole() {
+    let (s, _rx) = start_sized(
+        "echo one; echo two; printf 'abcdefghijklmnopqrstuvwxyz'; sleep 5",
+        10,
+        5,
+    );
+    wait_text(&s, "uvwxyz");
+    s.clear();
+    assert_eq!(s.history_text(), "abcdefghij\nklmnopqrst\nuvwxyz\n\n");
+    let cursor = s.cursor();
+    assert_eq!((cursor.row, cursor.col), (2, 6));
+}
+
+#[test]
+fn clear_on_the_first_line_only_drops_the_scrollback() {
+    let (s, _rx) = start_sized(
+        "i=0; while [ $i -lt 9 ]; do echo line-$i; i=$((i+1)); done; printf '\\033[Htop'; sleep 5",
+        20,
+        4,
+    );
+    wait_text(&s, "top");
+    let before = s.screen_text();
+    assert!(s.history_text().len() > before.len());
+    s.clear();
+    assert_eq!(s.screen_text(), before);
+    assert_eq!(s.history_text(), before);
+}
+
+#[test]
+fn clear_leaves_a_full_screen_program_alone() {
+    let (s, _rx) = start(&format!(
+        "{SIXTY_LINES}; printf '\\033[?1049h\\033[Hfull screen\\r\\nprogram'; read x; printf '\\033[?1049l'; printf back; sleep 5"
+    ));
+    wait_text(&s, "program");
+    let before = s.screen_text();
+    s.clear();
+    assert_eq!(s.screen_text(), before);
+    s.write(&b"\n"[..]);
+    wait_text(&s, "back");
+    assert!(
+        s.history_text().contains("line-0\n"),
+        "its scrollback is as it was"
+    );
+}
+
+#[test]
+fn a_resize_while_busy_reaches_the_program() {
+    let (s, _rx) = start("trap 'stty size' WINCH; printf ready; while :; do sleep 0.05; done");
+    wait_text(&s, "ready");
+    let busy = s.term().lock();
+    at_once("resize", || s.resize(size(70, 30)));
+    at_once("resize", || s.resize(size(60, 20)));
+    assert_eq!(s.size(), size(80, 24), "not before the engine is free");
+    drop(busy);
+    wait_text(&s, "20 60");
+    assert_eq!(s.size(), size(60, 20));
+    assert!(
+        !s.screen_text().contains("30 70"),
+        "only the last of the sizes asked for meanwhile"
+    );
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert_eq!((snapshot.cols, snapshot.rows), (60, 20));
+
+    // And again: the reader can be asked more than once.
+    let busy = s.term().lock();
+    s.resize(size(50, 15));
+    drop(busy);
+    wait_text(&s, "15 50");
+}
+
+#[test]
+fn a_change_waits_its_turn_behind_what_is_queued() {
+    let (s, rx) = start("printf 'first second'; sleep 5");
+    wait_text(&s, "first second");
+    // The reader is kept from the engine by its place in the line for it, so that
+    // the engine can be free while a change still waits in the queue.
+    let line = s.term().lease();
+    let busy = s.term().lock_unfair();
+    s.select(SelectionKind::Words, at(0, 0), CellSide::Left);
+    drop(busy);
+    // The engine is free now. These two must not overtake the selection they are for.
+    s.select_to(at(0, 8), CellSide::Left);
+    s.copy_selection();
+    assert!(!s.settle(Duration::from_millis(50)));
+    drop(line);
+    assert_eq!(next_copied(&rx), "first second");
+}
+
+#[test]
+fn after_the_end_a_change_waits_for_the_engine_itself() {
+    let (s, rx) = start(&format!("{SIXTY_LINES}; printf 'the end'"));
+    wait_event(&rx, |event| matches!(event, SessionEvent::Exited(_)));
+    // Nobody is left to take a change from the queue.
+    let busy = s.term().lock();
+    std::thread::scope(|scope| {
+        let change = scope.spawn(|| {
+            s.scroll(ViewScroll::Lines(5));
+            s.resize(size(60, 20));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!change.is_finished());
+        drop(busy);
+    });
+    let mut snapshot = Snapshot::default();
+    assert!(s.try_snapshot(&mut snapshot));
+    assert_eq!((snapshot.cols, snapshot.rows), (60, 20));
+    assert!(snapshot.scrolled_back > 0);
+}
+
+#[test]
+fn settling_waits_for_what_was_asked() {
+    let (s, _rx) = start("sleep 5");
+    let busy = s.term().lock();
+    s.resize(size(50, 12));
+    s.scroll(ViewScroll::Top);
+    assert!(!s.settle(Duration::from_millis(50)), "the engine is taken");
+    drop(busy);
+    assert!(s.settle(Duration::from_secs(5)));
+    assert_eq!(s.size(), size(50, 12));
+    // With nothing asked there is nothing to wait for.
+    assert!(at_once("settle", || s.settle(Duration::ZERO)));
+}
+
+/// A sink that fails on a bell, as a defect in whatever takes the events would.
+struct FailsOnBell(mpsc::Sender<SessionEvent>);
+
+impl EventSink for FailsOnBell {
+    fn send(&self, event: SessionEvent) {
+        assert!(event != SessionEvent::Bell, "this sink cannot take a bell");
+        let _ = self.0.send(event);
+    }
+}
+
+#[test]
+fn a_reader_that_fails_ends_its_session() {
+    let (events, rx) = mpsc::channel();
+    let script = "printf 'before'; read x; printf '\\007after'; sleep 30";
+    let s = Session::spawn(
+        options("/bin/sh", &["-c", script]),
+        Arc::new(FailsOnBell(events)),
+    )
+    .unwrap();
+    wait_text(&s, "before");
+    let pid = s.pid();
+    let busy = s.term().lock();
+    s.scroll(ViewScroll::Lines(1));
+    s.write(&b"\n"[..]);
+    drop(busy);
+    // The program is hung up on, and the session says at once that it is over.
+    assert_eq!(
+        wait_event(&rx, |event| matches!(event, SessionEvent::Exited(_))),
+        SessionEvent::Exited(-1)
+    );
+    assert!(gone_within(pid, Duration::from_secs(3)));
+    // What is asked of the session afterwards still happens, without waiting.
+    let mut snapshot = Snapshot::default();
+    assert!(at_once("try_snapshot", || s.try_snapshot(&mut snapshot)));
+    at_once("scroll", || s.scroll(ViewScroll::Lines(1)));
+    at_once("resize", || s.resize(size(40, 10)));
+    assert_eq!(s.size(), size(40, 10));
+    assert!(s.settle(Duration::from_secs(1)));
+    // Also when it finds the engine taken: nobody would take it from the queue.
+    let busy = s.term().lock();
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.resize(size(30, 8)));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(busy);
+    });
+    assert_eq!(s.size(), size(30, 8));
 }
