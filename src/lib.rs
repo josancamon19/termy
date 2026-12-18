@@ -6,3 +6,4 @@
 pub mod config;
 pub mod input;
 pub mod pty;
+pub mod session;
