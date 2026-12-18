@@ -37,7 +37,8 @@ pub struct Quad {
     /// Where the picture is in its atlas.
     pub u: u16,
     pub v: u16,
-    /// The color of the text: red, green, blue, alpha.
+    /// The color of the text: red, green, blue, alpha. A picture with colors of
+    /// its own takes only the alpha.
     pub color: [u8; 4],
     /// [`MASK`] or [`COLOR`]: which atlas the picture is in.
     pub kind: u32,
