@@ -3,9 +3,13 @@
 
 pub mod chord;
 pub mod keys;
+pub mod mouse;
+pub mod paste;
 
 pub use chord::parse_chord;
 pub use keys::{Key, KeyAction, KeyInput, KeyMode, Keypad, KittyFlags, ModKey, encode_key};
+pub use mouse::{MouseButton, MouseInput, MouseKind, MouseMode, encode_mouse};
+pub use paste::{encode_paste, join_paths, quote_path};
 
 bitflags::bitflags! {
     /// Modifier keys held during an input event.
