@@ -1,0 +1,510 @@
+#![cfg(feature = "automation")]
+
+//! The `termy` app, started hidden with a program of the test's and driven over its
+//! automation socket. Nothing shows on screen, nothing takes the keyboard, and the
+//! user's shell, config and clipboard are left alone: every app here has a folder,
+//! a config path and a pasteboard of its own.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use termy::config::{Config, parse};
+use termy::control::{Request, Response, request};
+use termy::platform::{Pasteboard, main_display_scale};
+use termy::render::{Renderer, View, write_png};
+use termy::session::palette::Palette;
+use termy::session::replay_snapshot;
+
+/// How long anything here waits for the app at most.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The app, started for one test. It is killed, and its folder and pasteboard
+/// removed, when the test is over.
+struct App {
+    child: Child,
+    socket: PathBuf,
+    folder: PathBuf,
+    /// Where `TERMY_CONFIG` points.
+    config: PathBuf,
+    pasteboard: String,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl App {
+    /// Starts the app hidden, with `config` in its config file (none: no file), and
+    /// `program` in its window. Returns once the app answers for its session, or
+    /// has ended.
+    fn start(config: Option<&str>, program: &[&str]) -> App {
+        App::start_with(config, &[], program)
+    }
+
+    /// As [`App::start`], with more in the app's environment.
+    fn start_with(config: Option<&str>, env: &[(&str, &str)], program: &[&str]) -> App {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}-{number}", std::process::id());
+        let folder = std::env::temp_dir().join(format!("termy-test-app-{id}"));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let socket = folder.join("app.sock");
+        let config_path = folder.join("config.toml");
+        if let Some(text) = config {
+            std::fs::write(&config_path, text).unwrap();
+        }
+        let pasteboard = format!("test-{id}");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_termy"));
+        command
+            .arg("--hidden")
+            .arg("--automation")
+            .arg(&socket)
+            .args(["--pasteboard", &pasteboard])
+            .arg("--")
+            .args(program)
+            .env("TERMY_CONFIG", &config_path)
+            .env_remove("TERMY_TRACE_STARTUP")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().unwrap();
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let mut pipe = child.stderr.take().unwrap();
+        let kept = Arc::clone(&stderr);
+        thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(read @ 1..) = pipe.read(&mut buffer) {
+                kept.lock().unwrap().extend_from_slice(&buffer[..read]);
+            }
+        });
+        let mut app = App {
+            child,
+            socket,
+            folder,
+            config: config_path,
+            pasteboard,
+            stderr,
+        };
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if app.child.try_wait().unwrap().is_some() {
+                return app;
+            }
+            if request(&app.socket, &Request::Status).is_ok_and(|answer| answer.ok) {
+                return app;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the app did not answer: {}",
+                app.stderr()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn ask(&self, asked: &Request) -> Response {
+        request(&self.socket, asked).unwrap()
+    }
+
+    fn ok(&self, asked: &Request) -> String {
+        let answer = self.ask(asked);
+        assert!(answer.ok, "{asked:?}: {answer:?}");
+        answer.output
+    }
+
+    fn window(&self) -> Value {
+        serde_json::from_str(&self.ok(&Request::Window)).unwrap()
+    }
+
+    /// Waits until the screen matches `pattern`, and gives the screen.
+    fn wait(&self, pattern: &str) -> String {
+        self.ok(&Request::Wait {
+            pattern: pattern.into(),
+            timeout_ms: PATIENCE.as_millis() as u64,
+        })
+    }
+
+    /// Waits until the window says `what` of itself.
+    fn wait_for_window(&self, what: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let window = self.window();
+            if what(&window) {
+                return window;
+            }
+            assert!(Instant::now() < deadline, "never so: {window}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// How the app ended, if it ends within `limit`.
+    fn ended_within(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What the app wrote to its standard error so far.
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+
+    /// Waits until the app's standard error holds `text`, and gives all of it.
+    fn wait_for_stderr(&self, text: &str) -> String {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let said = self.stderr();
+            if said.contains(text) {
+                return said;
+            }
+            assert!(Instant::now() < deadline, "never said {text:?}: {said}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Pasteboard::named(&self.pasteboard).release();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// A renderer as the app makes one for `config` on the main display.
+fn renderer(config: &Config) -> Renderer {
+    Renderer::new(config, main_display_scale() as f32)
+        .unwrap()
+        .0
+}
+
+fn number(value: &Value) -> u64 {
+    value
+        .as_u64()
+        .unwrap_or_else(|| panic!("not a number: {value}"))
+}
+
+#[test]
+fn the_app_runs_a_program_and_draws_it() {
+    let output = "hello \x1b[41m red \x1b[0m";
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r#"printf "hello \033[41m red \033[0m"; sleep 30"#,
+        ],
+    );
+    app.wait("hello");
+    let text = app.ok(&Request::Text { history: false });
+    assert!(text.starts_with("hello  red"), "{text}");
+
+    let shot = app.folder.join("shot.png");
+    let size = app.ok(&Request::Png {
+        path: shot.to_str().unwrap().into(),
+    });
+    let config = Config::default();
+    let mut renderer = renderer(&config);
+    let (width, height) = renderer.size_for(120, 36);
+    assert_eq!(size, format!("{width}x{height}"));
+    let screen = replay_snapshot(
+        output.as_bytes(),
+        120,
+        36,
+        config.scrollback.lines,
+        &Palette::from_config(&config.colors),
+        config.cursor,
+    );
+    // A window that never had the keyboard: the cursor is hollow.
+    let unfocused = View {
+        cursor_shown: true,
+        focused: false,
+    };
+    let expected = renderer.image(&screen, unfocused).unwrap();
+    let expected_file = app.folder.join("expected.png");
+    write_png(&expected, &expected_file).unwrap();
+    assert!(
+        std::fs::read(&shot).unwrap() == std::fs::read(&expected_file).unwrap(),
+        "the window does not show the screen"
+    );
+
+    let window = app.window();
+    assert!(number(&window["frames"]) >= 1, "{window}");
+    assert_eq!(window["visible"], false, "{window}");
+    assert_eq!(window["background"], "#0f1112", "{window}");
+    assert_eq!(
+        (number(&window["width"]), number(&window["height"])),
+        (u64::from(width), u64::from(height))
+    );
+}
+
+#[test]
+fn the_window_fits_the_configured_grid() {
+    let text = "[window]\ncolumns = 100\nrows = 30\npadding = [4, 6]\n\n[font]\nsize = 12\n";
+    let app = App::start(Some(text), &["/bin/sh", "-c", "stty size; sleep 30"]);
+    app.wait("^30 100$");
+    let window = app.window();
+    assert_eq!(
+        (number(&window["cols"]), number(&window["rows"])),
+        (100, 30),
+        "{window}"
+    );
+    let status: Value = serde_json::from_str(&app.ok(&Request::Status)).unwrap();
+    assert_eq!(
+        (number(&status["cols"]), number(&status["rows"])),
+        (100, 30)
+    );
+    let config = parse(text).unwrap();
+    let (width, height) = renderer(&config).size_for(100, 30);
+    assert_eq!(
+        (number(&window["width"]), number(&window["height"])),
+        (u64::from(width), u64::from(height))
+    );
+    assert_eq!(window["font_size"], 12.0, "{window}");
+}
+
+#[test]
+fn resizing_the_window_resizes_the_program() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "trap 'stty size' WINCH; echo ready; while :; do sleep 0.05; done",
+        ],
+    );
+    app.wait("^ready$");
+    assert_eq!(app.ok(&Request::Resize { cols: 90, rows: 20 }), "90x20");
+    app.wait("^20 90$");
+    let window = app.window();
+    let (width, height) = renderer(&Config::default()).size_for(90, 20);
+    assert_eq!(
+        (number(&window["width"]), number(&window["height"])),
+        (u64::from(width), u64::from(height))
+    );
+    assert_eq!((number(&window["cols"]), number(&window["rows"])), (90, 20));
+}
+
+#[test]
+fn the_app_quits_when_the_program_exits() {
+    let mut app = App::start(None, &["/bin/sh", "-c", "exit 3"]);
+    let status = app
+        .ended_within(Duration::from_secs(3))
+        .expect("the app is still running");
+    assert_eq!(status.code(), Some(0), "{}", app.stderr());
+    assert!(!app.socket.exists(), "the socket is left behind");
+}
+
+#[test]
+fn closing_the_window_ends_the_program() {
+    let mut app = App::start(None, &["/bin/sh", "-c", "echo \"pid $$\"; exec sleep 30"]);
+    let screen = app.wait(r"^pid \d+$");
+    let pid: i32 = screen
+        .lines()
+        .find_map(|line| line.strip_prefix("pid "))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    app.ok(&Request::Kill);
+    let status = app
+        .ended_within(Duration::from_secs(3))
+        .expect("the app is still running");
+    assert!(status.success(), "{status:?}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // SAFETY: signal 0 only asks whether the process is there.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the program is still running");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.socket.exists(), "the socket is left behind");
+}
+
+#[test]
+fn a_program_that_cannot_be_started_is_said() {
+    let mut app = App::start(None, &["/nonexistent/program"]);
+    let status = app
+        .ended_within(Duration::from_secs(3))
+        .expect("the app is still running");
+    assert_eq!(status.code(), Some(1));
+    let said = app.stderr();
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(said.contains("/nonexistent/program"), "{said}");
+}
+
+#[test]
+fn a_config_that_does_not_parse_is_said_and_the_defaults_are_used() {
+    let app = App::start(Some("this is not toml"), &["/bin/sh", "-c", "sleep 30"]);
+    let said = app.wait_for_stderr("line 1, column");
+    assert!(said.contains("config.toml"), "{said}");
+    let window = app.window();
+    assert_eq!(
+        (number(&window["cols"]), number(&window["rows"])),
+        (120, 36)
+    );
+    // The file is left as it was.
+    assert_eq!(
+        std::fs::read_to_string(&app.config).unwrap(),
+        "this is not toml"
+    );
+}
+
+#[test]
+fn a_missing_config_file_is_written_at_the_first_start() {
+    let app = App::start(None, &["/bin/sh", "-c", "sleep 30"]);
+    let written = std::fs::read_to_string(&app.config).expect("no config file");
+    assert_eq!(parse(&written).unwrap(), Config::default());
+    assert_eq!(app.stderr(), "");
+}
+
+#[test]
+fn startup_steps_are_said() {
+    // The program writes once the window is drawn, so that the first frame and the
+    // first one with its output are two.
+    let app = App::start_with(
+        None,
+        &[("TERMY_TRACE_STARTUP", "1")],
+        &["/bin/sh", "-c", "read line; printf hello; sleep 30"],
+    );
+    app.wait_for_stderr("] first frame");
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait("hello");
+    let said = app.wait_for_stderr("] first output");
+    let steps: Vec<&str> = said
+        .lines()
+        .filter_map(|line| line.split_once(" ms] ").map(|(_, step)| step))
+        .collect();
+    let at = |step: &str| {
+        let found: Vec<usize> = (0..steps.len()).filter(|at| steps[*at] == step).collect();
+        assert_eq!(found.len(), 1, "{step} said {} times: {said}", found.len());
+        found[0]
+    };
+    let main = [
+        "main",
+        "config",
+        "event loop",
+        "resumed",
+        "window",
+        "first frame",
+    ];
+    let starter = ["fonts", "program started", "renderer"];
+    for steps in [&main[..], &starter[..]] {
+        for pair in steps.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{pair:?}: {said}");
+        }
+    }
+    assert!(at("renderer") < at("first frame"), "{said}");
+    assert!(at("program started") < at("first output"), "{said}");
+    assert!(at("first frame") < at("first output"), "{said}");
+}
+
+#[test]
+fn the_window_stays_live_under_a_flood() {
+    let mut app = App::start(None, &["/bin/sh", "-c", "yes 0123456789"]);
+    let first = number(&app.window()["frames"]);
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    while started.elapsed() < Duration::from_secs(2) {
+        let asked = Instant::now();
+        app.window();
+        slowest = slowest.max(asked.elapsed());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let last = number(&app.window()["frames"]);
+    assert!(
+        slowest < Duration::from_millis(200),
+        "the window took {slowest:?} to answer"
+    );
+    assert!(last >= first + 20, "{} frames in 2 s", last - first);
+    app.ok(&Request::Kill);
+    assert!(
+        app.ended_within(Duration::from_secs(3)).is_some(),
+        "the app is still running"
+    );
+}
+
+#[test]
+fn new_characters_are_drawn_in_the_frames_that_follow_and_then_the_window_rests() {
+    // 2,000 characters no font has: finding that out takes some 250 ms, more than a
+    // frame has, so the frames after the first finish the screen.
+    let text: String = (0xE8000..0xE8000 + 2000)
+        .filter_map(char::from_u32)
+        .collect();
+    let file =
+        std::env::temp_dir().join(format!("termy-test-app-no-font-{}.txt", std::process::id()));
+    std::fs::write(&file, &text).unwrap();
+    let script = format!(
+        "read line; cat '{}'; echo; echo done; exec sleep 30",
+        file.display()
+    );
+    let app = App::start(None, &["/bin/sh", "-c", &script]);
+    let before = number(&app.window()["frames"]);
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait("^done$");
+    std::fs::remove_file(&file).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    let after = number(&app.window()["frames"]);
+    assert!(after >= before + 10, "{} frames", after - before);
+    // Nothing new: no more frames.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(number(&app.window()["frames"]), after);
+}
+
+#[test]
+fn titles_reach_the_window() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033]2;build\007'; read line; printf '\033]1;tab\007'; sleep 30",
+        ],
+    );
+    app.wait_for_window(|window| window["title"] == "build");
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait_for_window(|window| window["title"] == "tab");
+}
+
+#[test]
+fn an_argument_that_is_not_one_is_said() {
+    let folder = std::env::temp_dir().join(format!("termy-test-args-{}", std::process::id()));
+    let run = |args: &[&str]| {
+        // Hidden, and with a program that ends at once, should the arguments be read
+        // as something to run.
+        Command::new(env!("CARGO_BIN_EXE_termy"))
+            .arg("--hidden")
+            .args(args)
+            .args(["--", "/usr/bin/true"])
+            .env("TERMY_CONFIG", folder.join("config.toml"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let wrong = run(&["--nope"]);
+    assert_eq!(wrong.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&wrong.stderr);
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(said.contains("--nope"), "{said}");
+    assert!(wrong.stdout.is_empty());
+
+    let version = run(&["--version"]);
+    assert_eq!(version.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&version.stdout), "termy 0.1.0\n");
+    assert!(version.stderr.is_empty());
+    assert!(!folder.exists(), "the arguments were not read alone");
+}

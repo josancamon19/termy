@@ -11,7 +11,7 @@ use std::time::Duration;
 use core_graphics::display::CGDisplay;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSColor, NSEvent, NSView};
+use objc2_app_kit::{NSColor, NSColorSpace, NSEvent, NSView};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
 
 use crate::config::Rgb;
@@ -80,6 +80,32 @@ pub unsafe fn set_window_background(view: NonNull<c_void>, color: Rgb) {
         NSColor::colorWithSRGBRed_green_blue_alpha(part(color.r), part(color.g), part(color.b), 1.0)
     };
     window.setBackgroundColor(Some(&color));
+}
+
+/// The background color of the window of `view`, in sRGB: `None` when the view is in
+/// no window, or its color is no color in sRGB (a pattern).
+///
+/// # Safety
+///
+/// `view` is a live `NSView` and this is the main thread.
+pub unsafe fn window_background(view: NonNull<c_void>) -> Option<Rgb> {
+    // SAFETY: the caller's promise.
+    let view: &NSView = unsafe { view.cast::<NSView>().as_ref() };
+    let window = view.window()?;
+    // SAFETY: reads a property of a live window, and converts the color it gives to
+    // a color space there is; the components of a color in sRGB can then be read.
+    let (red, green, blue) = unsafe {
+        let color = window
+            .backgroundColor()
+            .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+        (
+            color.redComponent(),
+            color.greenComponent(),
+            color.blueComponent(),
+        )
+    };
+    let byte = |part: f64| (part * 255.0).round().clamp(0.0, 255.0) as u8;
+    Some(Rgb::new(byte(red), byte(green), byte(blue)))
 }
 
 #[cfg(test)]

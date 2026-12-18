@@ -13,9 +13,17 @@ control = ["dep:serde_json", "dep:regex-lite"]
 automation = ["control"]
 
 [[bin]]
+name = "termy"
+path = "src/main.rs"
+
+[[bin]]
 name = "termy-probe"
 path = "src/bin/termy-probe.rs"
 required-features = ["control"]
+
+[[test]]
+name = "app"
+required-features = ["automation"]
 
 [dependencies]
 alacritty_terminal = "0.26"
@@ -30,6 +38,7 @@ memchr = "2"
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = [
     "NSColor",
+    "NSColorSpace",
     "NSEvent",
     "NSPasteboard",
     "NSResponder",
@@ -50,6 +59,7 @@ objc2-quartz-core = { version = "0.2", features = ["CALayer", "CAMetalLayer", "o
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 unicode-width = "0.2"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 serde_json = { version = "1", optional = true }
 regex-lite = { version = "0.1", optional = true }
 

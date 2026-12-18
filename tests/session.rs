@@ -752,6 +752,27 @@ fn nothing_is_captured_unless_asked() {
 }
 
 #[test]
+fn hanging_up_ends_the_program_without_waiting() {
+    let (session, received) = start("echo ready; exec sleep 30");
+    wait_text(&session, "ready");
+    let pid = session.pid();
+    let asked = Instant::now();
+    session.hang_up();
+    assert!(
+        asked.elapsed() < Duration::from_millis(50),
+        "{:?}",
+        asked.elapsed()
+    );
+    // sleep dies of the hang-up, as a shell would report it: 128 and the signal.
+    let ended = wait_event(&received, |event| matches!(event, SessionEvent::Exited(_)));
+    assert_eq!(ended, SessionEvent::Exited(128 + libc::SIGHUP));
+    // A program that has exited is not signalled again: its number may be another's.
+    session.hang_up();
+    drop(session);
+    assert!(gone_within(pid, Duration::from_secs(2)));
+}
+
+#[test]
 fn drop_hangs_up_the_child_quickly() {
     let (s, _rx) = start("sleep 60");
     let pid = s.pid();

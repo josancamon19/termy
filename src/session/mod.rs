@@ -630,6 +630,18 @@ impl Session {
         self.pid
     }
 
+    /// Hangs up on the program, as closing its window does, and returns at once: a
+    /// program that is still running is sent the hang-up signal, with its group.
+    /// Dropping the session does the same, and then waits a moment for the program.
+    pub fn hang_up(&self) {
+        // With the lock held the program cannot be collected, so a process number
+        // found uncollected here cannot have passed to some other process.
+        let exit = lock(&self.shared.exit);
+        if exit.is_none() {
+            pty::hangup(self.pid);
+        }
+    }
+
     /// The program's exit code, once it has exited.
     pub fn exit_code(&self) -> Option<i32> {
         *lock(&self.shared.exit)
@@ -649,14 +661,7 @@ impl Drop for Session {
     /// be among them.
     fn drop(&mut self) {
         self.shared.closing.store(true, Ordering::Release);
-        {
-            // With the lock held the program cannot be collected, so a process number
-            // found uncollected here cannot have passed to some other process.
-            let exit = lock(&self.shared.exit);
-            if exit.is_none() {
-                pty::hangup(self.pid);
-            }
-        }
+        self.hang_up();
         self.shared.wake_reader();
 
         if self.finished.wait(DROP_WAIT) {

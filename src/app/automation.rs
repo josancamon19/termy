@@ -1,0 +1,199 @@
+//! The app driven over a socket, for tests and measurements: only in a build with the
+//! `automation` feature.
+//!
+//! A thread of its own answers the socket. What concerns only the session it answers
+//! itself, with the session the main thread hands it; the rest the main thread
+//! answers, as a user event with a channel for the answer.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use termy::config::Rgb;
+use termy::control::{EventLog, Listener, Request, answer_session};
+use termy::render::write_png;
+use termy::session::{EventSink, Mailbox, Session, SessionEvent};
+use winit::dpi::PhysicalSize;
+use winit::event_loop::EventLoopProxy;
+use winit::window::Window;
+
+use super::UserEvent;
+use super::tab::Tab;
+
+/// How much of the program's output is kept for `raw`, as the probe keeps.
+pub const CAPTURE: usize = 16 << 20;
+
+/// How long the main thread may take to answer.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long `resize` waits for the program to have the grid asked for.
+const RESIZE_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Hands each event of a session to its mailbox and to the log the socket reads.
+pub struct Both {
+    pub mailbox: Arc<Mailbox>,
+    pub log: Arc<EventLog>,
+}
+
+impl EventSink for Both {
+    fn send(&self, event: SessionEvent) {
+        self.log.send(event.clone());
+        self.mailbox.send(event);
+    }
+}
+
+/// A request for the main thread, and where its answer goes.
+pub struct Call {
+    pub request: Request,
+    pub reply: Sender<Reply>,
+}
+
+/// What the main thread answers.
+pub enum Reply {
+    /// The answer.
+    Done(Result<String, String>),
+    /// The request concerns only the session: the socket's thread answers it.
+    Session(Arc<Session>),
+    /// The window was asked for the size of a grid: the answer is the grid the
+    /// program has once it has that one, or after a while.
+    Resizing(Arc<Session>, (u16, u16)),
+}
+
+/// Answers requests on `listener` on a thread of its own, for as long as the app
+/// runs. After it has answered `kill`, it tells the app to end.
+pub fn serve(listener: Listener, log: Arc<EventLog>, proxy: EventLoopProxy<UserEvent>) {
+    let served = thread::Builder::new()
+        .name("termy-automation".into())
+        .spawn(move || {
+            let mut raw = Vec::new();
+            loop {
+                match listener.serve(|request| ask(&proxy, &log, &mut raw, request)) {
+                    Ok(Some(Request::Kill)) => {
+                        let _ = proxy.send_event(UserEvent::Quit);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("termy: automation stops: {error}");
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(error) = served {
+        eprintln!("termy: automation cannot start: {error}");
+    }
+}
+
+/// Has the main thread answer `request`, or answers it with the session it hands
+/// over.
+fn ask(
+    proxy: &EventLoopProxy<UserEvent>,
+    log: &EventLog,
+    raw: &mut Vec<u8>,
+    request: &Request,
+) -> Result<String, String> {
+    let (reply, replied) = mpsc::channel();
+    let call = Call {
+        request: request.clone(),
+        reply,
+    };
+    proxy
+        .send_event(UserEvent::Automation(call))
+        .map_err(|_| "the app is ending".to_string())?;
+    match replied.recv_timeout(PATIENCE) {
+        Ok(Reply::Done(answer)) => answer,
+        Ok(Reply::Session(session)) => answer_session(&session, log, raw, request)
+            .unwrap_or_else(|| Err(format!("\"{}\" went unanswered", request.name()))),
+        Ok(Reply::Resizing(session, grid)) => Ok(resized(&session, grid)),
+        Err(_) => Err("the app did not answer".into()),
+    }
+}
+
+/// Waits until the program has `grid`, [`RESIZE_PATIENCE`] at most, and says the
+/// grid it has.
+fn resized(session: &Session, (cols, rows): (u16, u16)) -> String {
+    let deadline = Instant::now() + RESIZE_PATIENCE;
+    loop {
+        let size = session.size();
+        if (size.cols, size.rows) == (cols, rows) || Instant::now() >= deadline {
+            return format!("{}x{}", size.cols, size.rows);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Answers on the main thread what is not the session's alone. `background` is the
+/// window's own color, as AppKit has it.
+pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: &Request) -> Reply {
+    match request {
+        Request::Send { .. }
+        | Request::SendHex { .. }
+        | Request::Wait { .. }
+        | Request::WaitIdle { .. }
+        | Request::Text { .. }
+        | Request::Raw { .. }
+        | Request::Modes
+        | Request::Events { .. }
+        | Request::Status => Reply::Session(Arc::clone(tab.session())),
+        Request::Window => Reply::Done(Ok(window_json(window, tab, background).to_string())),
+        Request::Png { path } => Reply::Done(png(tab, path)),
+        Request::Resize { cols, rows } => {
+            let (width, height) = tab.geometry().size_for((*cols).into(), (*rows).into());
+            if let Some(size) = window.request_inner_size(PhysicalSize::new(width, height)) {
+                // Taken at once, and no word of it comes later.
+                tab.resized((size.width, size.height), window.scale_factor());
+            }
+            Reply::Resizing(Arc::clone(tab.session()), (*cols, *rows))
+        }
+        Request::Focus { focused } => {
+            tab.set_focused(*focused);
+            Reply::Done(Ok(String::new()))
+        }
+        // The socket's thread ends the app once the answer is on its way.
+        Request::Kill => Reply::Done(Ok(String::new())),
+        Request::Key { .. }
+        | Request::Paste { .. }
+        | Request::Mouse { .. }
+        | Request::NsKey { .. }
+        | Request::Action { .. }
+        | Request::Clipboard { .. }
+        | Request::Wheel { .. } => Reply::Done(Err("not yet".into())),
+    }
+}
+
+fn window_json(window: &Window, tab: &Tab, background: Option<Rgb>) -> Value {
+    let (cols, rows) = tab.grid();
+    let (width, height) = tab.size();
+    let geometry = tab.geometry();
+    json!({
+        "width": width,
+        "height": height,
+        "scale": tab.scale(),
+        "cols": cols,
+        "rows": rows,
+        "cell_width": geometry.cell.0,
+        "cell_height": geometry.cell.1,
+        "font_size": tab.font_size(),
+        "title": window.title(),
+        "focused": tab.focused(),
+        "visible": window.is_visible().unwrap_or(false),
+        "fullscreen": window.fullscreen().is_some(),
+        "frames": tab.frames(),
+        "scrolled_back": tab.scrolled_back(),
+        "background": background.map(|color| format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)),
+    })
+}
+
+/// Saves what the window shows as a PNG file at `path`, and says its size.
+fn png(tab: &mut Tab, path: &str) -> Result<String, String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err("the path must be absolute".into());
+    }
+    let image = tab.picture()?;
+    write_png(&image, path).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(format!("{}x{}", image.width, image.height))
+}
