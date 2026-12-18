@@ -3,6 +3,7 @@
 //! Every allocation of this test binary is counted, so a test can say how far memory
 //! rose while it ran. The tests take turns, each for all of its work: they share one
 //! counter, and what one of them allocates would show in another's measurement.
+//! The test harness cannot be made to wait its turn; see [`NOISE`].
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,6 +59,10 @@ static ALLOCATOR: Counting = Counting;
 
 const MIB: usize = 1024 * 1024;
 
+/// More than the test harness allocates or frees on its own thread while a test
+/// measures. Seen: a few hundred bytes, freed when another test ends at that moment.
+const NOISE: usize = 64 * 1024;
+
 /// A test's turn at the counter. Take it before anything else and keep it to the end.
 fn turn() -> MutexGuard<'static, ()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -65,11 +70,28 @@ fn turn() -> MutexGuard<'static, ()> {
 }
 
 /// How far the memory in use rose above where it was, at its highest, while `work` ran.
+///
+/// Returns once that memory has been given back. What `work` started may still be
+/// winding down on other threads (a dropped session's are), and what they free would
+/// lower the next test's measurement.
 fn rise(_turn: &MutexGuard<'static, ()>, work: impl FnOnce()) -> usize {
     let before = IN_USE.load(Ordering::Relaxed);
     HIGHEST.store(before, Ordering::Relaxed);
     work();
-    HIGHEST.load(Ordering::Relaxed).saturating_sub(before)
+    let rose = HIGHEST.load(Ordering::Relaxed).saturating_sub(before);
+    let patience = Instant::now() + Duration::from_secs(10);
+    loop {
+        let kept = IN_USE.load(Ordering::Relaxed).saturating_sub(before);
+        if kept < NOISE {
+            return rose;
+        }
+        assert!(
+            Instant::now() < patience,
+            "{} KiB were not given back",
+            kept / 1024
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Fails unless memory rose by less than `limit`. Says by how much either way; run with
@@ -100,7 +122,7 @@ fn long_title_saved_over_and_over() -> Vec<u8> {
 fn the_counter_sees_what_is_allocated() {
     let turn = turn();
     let rose = rise(&turn, || drop(std::hint::black_box(vec![0u8; 8 * MIB])));
-    assert!((8 * MIB..9 * MIB).contains(&rose), "{rose}");
+    assert!((8 * MIB - NOISE..9 * MIB).contains(&rose), "{rose}");
 }
 
 #[test]
