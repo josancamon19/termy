@@ -19,7 +19,7 @@ use termy::control::{Request, Response, request};
 use termy::platform::{Pasteboard, main_display_scale};
 use termy::render::{Renderer, View, write_png};
 use termy::session::palette::Palette;
-use termy::session::replay_snapshot;
+use termy::session::{CellFlags, replay_snapshot};
 
 /// How long anything here waits for the app at most.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -669,4 +669,84 @@ fn option_can_be_alt() {
     // With Shift too: Alt with the shifted character.
     tap(&app, 18, "⁄", "!", "shift+alt");
     app.wait(r"^ready\^\[g\^\[!$");
+}
+
+/// A mouse request at a half of a cell.
+fn mouse(button: &str, kind: &str, row: usize, col: usize, side: &str) -> Request {
+    Request::Mouse {
+        button: button.into(),
+        kind: kind.into(),
+        col,
+        row,
+        mods: String::new(),
+        side: side.into(),
+    }
+}
+
+#[test]
+fn a_drag_shows_as_a_selection() {
+    let app = App::start(None, &["/bin/sh", "-c", "printf 'hello world'; sleep 30"]);
+    app.wait("hello world");
+    app.ok(&mouse("left", "press", 0, 0, "left"));
+    app.ok(&mouse("left", "motion", 0, 4, "right"));
+    app.ok(&mouse("left", "release", 0, 4, "right"));
+    let shot = app.folder.join("selected.png");
+    app.ok(&Request::Png {
+        path: shot.to_str().unwrap().into(),
+    });
+    // The same screen with its first five cells selected.
+    let config = Config::default();
+    let mut screen = replay_snapshot(
+        b"hello world",
+        120,
+        36,
+        config.scrollback.lines,
+        &Palette::from_config(&config.colors),
+        config.cursor,
+    );
+    for cell in &mut screen.cells[..5] {
+        cell.flags |= CellFlags::SELECTED;
+    }
+    let unfocused = View {
+        cursor_shown: true,
+        focused: false,
+    };
+    let expected = renderer(&config).image(&screen, unfocused).unwrap();
+    let expected_file = app.folder.join("expected.png");
+    write_png(&expected, &expected_file).unwrap();
+    assert!(
+        std::fs::read(&shot).unwrap() == std::fs::read(&expected_file).unwrap(),
+        "the selection is not what the window shows"
+    );
+}
+
+#[test]
+fn clicks_reach_a_program_that_asked() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[?1000h\033[?1006h'; stty raw -echo; printf ready; exec cat -v",
+        ],
+    );
+    app.wait("ready");
+    app.ok(&mouse("left", "press", 2, 3, ""));
+    app.ok(&mouse("left", "release", 2, 3, ""));
+    app.wait(r"^ready\^\[\[<0;4;3M\^\[\[<0;4;3m$");
+}
+
+#[test]
+fn the_wheel_goes_into_history() {
+    let app = App::start(None, &["/bin/sh", "-c", "seq 1 200; sleep 30"]);
+    app.wait("^200$");
+    for _ in 0..3 {
+        app.ok(&Request::Wheel {
+            lines: 3,
+            col: 0,
+            row: 0,
+            mods: String::new(),
+        });
+    }
+    app.wait_for_window(|window| window["scrolled_back"] == 9);
 }

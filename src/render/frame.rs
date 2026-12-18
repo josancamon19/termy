@@ -73,6 +73,9 @@ pub struct Look {
     pub cursor_text: Rgb,
     /// The background of selected cells.
     pub selection: Rgb,
+    /// The text of selected cells whose own color would not stand out against the
+    /// selection's.
+    pub selection_text: Rgb,
     /// `false` while a blinking cursor is off.
     pub cursor_shown: bool,
     /// Whether the window has the keyboard.
@@ -126,7 +129,7 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
             // A cursor of the color its cell is drawn in would not be seen, as on
             // inverse video with the colors a config has by default: there it has
             // the color of the cell's text, and the text on it that of the cell.
-            Some(cell) if colors(cell, look.selection).1 == own => colors(cell, look.selection),
+            Some(cell) if colors(cell, look).1 == own => colors(cell, look),
             _ => (own, look.cursor_text),
         }
     });
@@ -152,7 +155,7 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
         let mut before = snapshot.background;
         for (col, cell) in line.iter().enumerate() {
             let spacer = cell.flags.contains(CellFlags::WIDE_SPACER);
-            let (text, background) = match colors(cell, look.selection) {
+            let (text, background) = match colors(cell, look) {
                 // The second half of a wide character looks like the first.
                 (text, _) if spacer && col > 0 => (text, before),
                 own => own,
@@ -180,9 +183,8 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
             if cell.c != ' ' || cluster.is_some() {
                 // A picture too wide for its cell may reach into an empty cell
                 // that looks the same.
-                let free = |next: &Cell| {
-                    blank(snapshot, next) && colors(next, look.selection).1 == background
-                };
+                let free =
+                    |next: &Cell| blank(snapshot, next) && colors(next, look).1 == background;
                 let room = if next.is_some_and(free) { 2 } else { cells };
                 let style = Style {
                     bold: cell.flags.contains(CellFlags::BOLD),
@@ -298,14 +300,21 @@ fn place(snapshot: &Snapshot, look: &Look) -> Option<Place> {
     })
 }
 
+/// The least contrast selected text keeps its own color with, as WCAG measures it:
+/// below it, the text takes the selection's text color.
+const SELECTED_CONTRAST: f64 = 2.0;
+
 /// The colors a cell is drawn in: its text's and its background's.
-fn colors(cell: &Cell, selection: Rgb) -> (Rgb, Rgb) {
+fn colors(cell: &Cell, look: &Look) -> (Rgb, Rgb) {
     let (mut text, mut background) = (cell.fg, cell.bg);
     if cell.flags.contains(CellFlags::INVERSE) {
         std::mem::swap(&mut text, &mut background);
     }
     if cell.flags.contains(CellFlags::SELECTED) {
-        background = selection;
+        background = look.selection;
+        if contrast(text, background) < SELECTED_CONTRAST {
+            text = look.selection_text;
+        }
     }
     if cell.flags.contains(CellFlags::DIM) {
         // A third of the way to the background.
@@ -319,6 +328,24 @@ fn colors(cell: &Cell, selection: Rgb) -> (Rgb, Rgb) {
         );
     }
     (text, background)
+}
+
+/// How much two colors stand out against each other, from 1 (not at all) to 21
+/// (black on white): the ratio of their relative luminances as WCAG defines it.
+pub(crate) fn contrast(one: Rgb, other: Rgb) -> f64 {
+    let luminance = |color: Rgb| {
+        let linear = |part: u8| {
+            let part = f64::from(part) / 255.0;
+            if part <= 0.04045 {
+                part / 12.92
+            } else {
+                ((part + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    };
+    let (one, other) = (luminance(one), luminance(other));
+    (one.max(other) + 0.05) / (one.min(other) + 0.05)
 }
 
 /// Whether nothing is drawn in `cell` but its background.
@@ -439,6 +466,7 @@ mod tests {
             cursor: Rgb::new(200, 200, 200),
             cursor_text: Rgb::new(1, 1, 1),
             selection: Rgb::new(0, 0, 99),
+            selection_text: Rgb::new(250, 250, 250),
             cursor_shown: true,
             focused: true,
         }
@@ -658,13 +686,14 @@ mod tests {
         let cell = put(&mut s, 0, 1, 'b');
         cell.flags = CellFlags::DIM;
         cell.bg = Rgb::new(110, 10, 10);
-        // Inverse first, then the selection, then dim: from the cell's background
-        // color towards the selection's.
+        // Inverse first, then the selection, then dim: the cell's background color
+        // does not stand out against the selection's, so the selection's text color
+        // is dimmed towards the selection's.
         put(&mut s, 0, 2, 'c').flags = CellFlags::DIM | CellFlags::INVERSE | CellFlags::SELECTED;
         let (frame, _) = built(&s, &look());
         assert_eq!(frame.glyphs[0].color, [143, 143, 143, 255]);
         assert_eq!(frame.glyphs[1].color, [177, 143, 143, 255]);
-        assert_eq!(frame.glyphs[2].color, [7, 7, 40, 255]);
+        assert_eq!(frame.glyphs[2].color, [167, 167, 200, 255]);
         // Its lines are dim with it.
         let mut s = screen(80, 24);
         let cell = put(&mut s, 0, 0, 'a');
@@ -836,6 +865,61 @@ mod tests {
         let (frame, _) = built(&s, &look());
         assert_eq!(frame.under, [rect(4, 2, 20, 20, Rgb::new(0, 0, 99))]);
         assert_eq!(frame.glyphs[0].color, [210, 210, 210, 255]);
+    }
+
+    #[test]
+    fn selected_text_that_would_not_show_takes_a_color_that_does() {
+        let theme = crate::config::Colors::default();
+        let look = Look {
+            selection: theme.selection,
+            selection_text: theme.foreground,
+            ..look()
+        };
+        let cell = |fg: Rgb, flags: CellFlags| Cell {
+            c: 'x',
+            fg,
+            bg: theme.background,
+            flags,
+            underline: Underline::None,
+            underline_color: None,
+            cluster: 0,
+        };
+        let selected = CellFlags::SELECTED;
+        for (name, fg, flags, text) in [
+            // Too close to the selection's color: the selection's text color.
+            ("black", theme.black, selected, theme.foreground),
+            (
+                "inverse",
+                theme.foreground,
+                selected | CellFlags::INVERSE,
+                theme.foreground,
+            ),
+            // They stand out: kept.
+            ("red", theme.red, selected, theme.red),
+            (
+                "bright black",
+                theme.bright_black,
+                selected,
+                theme.bright_black,
+            ),
+            ("foreground", theme.foreground, selected, theme.foreground),
+        ] {
+            assert_eq!(
+                colors(&cell(fg, flags), &look),
+                (text, theme.selection),
+                "{name}"
+            );
+        }
+        // Not selected: nothing changes.
+        assert_eq!(
+            colors(&cell(theme.black, CellFlags::empty()), &look),
+            (theme.black, theme.background)
+        );
+        // Dimmed after: a third of the way to the selection's color.
+        let (dim, _) = colors(&cell(theme.black, selected | CellFlags::DIM), &look);
+        let mix = |text: u8, back: u8| ((2 * u16::from(text) + u16::from(back) + 1) / 3) as u8;
+        let (f, s) = (theme.foreground, theme.selection);
+        assert_eq!(dim, Rgb::new(mix(f.r, s.r), mix(f.g, s.g), mix(f.b, s.b)));
     }
 
     #[test]
@@ -1295,8 +1379,9 @@ mod tests {
             cursor: Rgb::new(0, 0, 99),
             ..look
         };
+        // The cell's text is the selection's text color: its own would not show.
         let (frame, _) = built(&s, &selected);
-        assert_eq!(frame.under[1], rect(4, 2, 10, 20, BG));
+        assert_eq!(frame.under[1], rect(4, 2, 10, 20, Rgb::new(250, 250, 250)));
         assert_eq!(frame.glyphs[0].color, [0, 0, 99, 255]);
         let mut s = screen(80, 24);
         put(&mut s, 0, 3, '中').flags = CellFlags::WIDE | CellFlags::INVERSE;

@@ -16,10 +16,10 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
 use objc2_foundation::{NSPoint, NSString};
 use serde_json::{Value, json};
 use termy::config::Rgb;
-use termy::control::{EventLog, Listener, Request, answer_session};
-use termy::input::{Mods, parse_mods};
+use termy::control::{EventLog, Listener, Request, answer_session, side_named};
+use termy::input::{Mods, MouseButton, WheelDelta, parse_mods};
 use termy::render::write_png;
-use termy::session::{EventSink, Mailbox, Session, SessionEvent};
+use termy::session::{EventSink, Mailbox, Session, SessionEvent, Side, ViewPoint};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
@@ -168,11 +168,91 @@ pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: 
         } => Reply::Done(send_key(window, *code, chars, plain, mods, *up, *repeat)),
         // Answered where the app's actions are.
         Request::Key { .. } | Request::Action { .. } => Reply::Done(Err("not here".into())),
-        Request::Paste { .. }
-        | Request::Mouse { .. }
-        | Request::Clipboard { .. }
-        | Request::Wheel { .. } => Reply::Done(Err("not yet".into())),
+        Request::Mouse {
+            button,
+            kind,
+            col,
+            row,
+            mods,
+            side,
+        } => Reply::Done(mouse(tab, button, kind, (*row, *col), mods, side)),
+        Request::Wheel {
+            lines,
+            col,
+            row,
+            mods,
+        } => Reply::Done(wheel(tab, *lines, (*row, *col), mods)),
+        Request::Paste { .. } | Request::Clipboard { .. } => Reply::Done(Err("not yet".into())),
     }
+}
+
+/// The middle of a half of a cell, in pixels of the drawing area: where a request
+/// puts the pointer.
+fn point(tab: &Tab, (row, col): (usize, usize), side: Side) -> (f64, f64) {
+    let (left, top, width, height) = tab.geometry().cell_rect(ViewPoint { row, col });
+    let quarter = f64::from(width) / 4.0;
+    let x = f64::from(left)
+        + match side {
+            Side::Left => quarter,
+            Side::Right => 3.0 * quarter,
+        };
+    (x, f64::from(top) + f64::from(height) / 2.0)
+}
+
+/// Moves the pointer to a half of a cell, and presses or lets go of a button there,
+/// as the hand would.
+fn mouse(
+    tab: &mut Tab,
+    button: &str,
+    kind: &str,
+    at: (usize, usize),
+    mods: &str,
+    side: &str,
+) -> Result<String, String> {
+    let mods = parse_mods(mods)?;
+    let (x, y) = point(tab, at, side_named(side)?);
+    let button = match button {
+        "left" => MouseButton::Left,
+        "middle" => MouseButton::Middle,
+        "right" => MouseButton::Right,
+        "none" => MouseButton::None,
+        other => {
+            return Err(format!(
+                "unknown mouse button \"{other}\" (there are left, middle, right and none; \
+                 the wheel is a request of its own)"
+            ));
+        }
+    };
+    let pressed = match kind {
+        "press" => Some(true),
+        "release" => Some(false),
+        "motion" => None,
+        other => {
+            return Err(format!(
+                "unknown mouse action \"{other}\" (there are press, release and motion)"
+            ));
+        }
+    };
+    if pressed.is_some() && button == MouseButton::None {
+        return Err("a press or a release needs a button".into());
+    }
+    let now = Instant::now();
+    tab.pointer_moved(x, y, mods, now);
+    if let Some(pressed) = pressed {
+        tab.button(button, pressed, mods, now);
+    }
+    Ok(String::new())
+}
+
+/// Turns the wheel over a cell by `lines`, as pixels of that many lines, so that the
+/// number is what scrolls.
+fn wheel(tab: &mut Tab, lines: i32, at: (usize, usize), mods: &str) -> Result<String, String> {
+    let mods = parse_mods(mods)?;
+    let (x, y) = point(tab, at, Side::Left);
+    tab.pointer_moved(x, y, mods, Instant::now());
+    let pixels = f64::from(lines) * f64::from(tab.geometry().cell.1);
+    tab.wheel(WheelDelta::Pixels(pixels), mods);
+    Ok(String::new())
 }
 
 /// Makes a key event as macOS makes one and gives it to the window's view, which

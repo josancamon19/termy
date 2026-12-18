@@ -824,3 +824,36 @@ fn a_renderer_made_on_another_thread_draws_here() {
         "drawn otherwise into a texture"
     );
 }
+#[test]
+fn selected_dark_text_can_be_read() {
+    // Black text on a blue band, as status lines have.
+    let mut screen = replay(b"\x1b[30;44m text \x1b[0m", 20, 2, CursorStyle::Block);
+    screen.cursor = None;
+    let mut renderer = renderer();
+    let geometry = renderer.geometry();
+    let foreground = config().colors.foreground;
+    let band = |image: &Image| {
+        let width = image.width as usize;
+        let mut found = 0;
+        for y in geometry.padding.1..geometry.padding.1 + geometry.cell.1 {
+            for x in geometry.padding.0..geometry.padding.0 + 6 * geometry.cell.0 {
+                let at = (y as usize * width + x as usize) * 4;
+                let pixel = &image.bgra[at..at + 3];
+                if pixel == [foreground.b, foreground.g, foreground.r] {
+                    found += 1;
+                }
+            }
+        }
+        found
+    };
+    let plain = renderer.image(&screen, View::default()).unwrap();
+    assert_eq!(band(&plain), 0, "black text shows no foreground color");
+    for cell in &mut screen.cells[..6] {
+        cell.flags |= CellFlags::SELECTED;
+    }
+    let selected = renderer.image(&screen, View::default()).unwrap();
+    assert!(
+        band(&selected) > 10,
+        "the selected text is not in a color that shows"
+    );
+}

@@ -22,12 +22,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use termy::config::{self, Config, KeysConfig, OptionAsAlt};
-use termy::input::{Action, Bindings, Mods};
+use termy::input::{Action, Bindings, Mods, MouseButton, WheelDelta};
 use termy::platform::{self, Layer, Pasteboard};
 use termy::session::{EventSink, Mailbox};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
+use winit::event::{
+    ElementState, Ime, Modifiers, MouseButton as Button, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersKeyState;
 use winit::platform::macos::{
@@ -35,12 +37,12 @@ use winit::platform::macos::{
 };
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use self::keymap::{KeyParts, key_input};
 use self::renderers::Renderers;
 use self::start::{Command, Started};
-use self::tab::{Frame, REFRESH, Tab};
+use self::tab::{Frame, Pointer, REFRESH, Tab};
 
 /// The number of the first tab, which its mailbox wakes the app with.
 const FIRST: u64 = 1;
@@ -208,6 +210,8 @@ struct App {
 struct Open {
     window: Window,
     tab: Tab,
+    /// The shape the pointer was given last.
+    shape: Option<Pointer>,
 }
 
 impl App {
@@ -286,7 +290,15 @@ impl App {
             window.set_visible(true);
         }
         let id = window.id();
-        self.tabs.insert(FIRST, id, Open { window, tab });
+        self.tabs.insert(
+            FIRST,
+            id,
+            Open {
+                window,
+                tab,
+                shape: None,
+            },
+        );
         if changes.close {
             self.close(event_loop, id);
         }
@@ -499,6 +511,35 @@ impl ApplicationHandler<UserEvent> for App {
                     let _ = self.perform(action);
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                open.tab
+                    .pointer_moved(position.x, position.y, mods, Instant::now());
+                let shape = open.tab.pointer();
+                if open.shape != Some(shape) {
+                    open.shape = Some(shape);
+                    open.window.set_cursor(match shape {
+                        Pointer::Text => CursorIcon::Text,
+                        Pointer::Arrow => CursorIcon::Default,
+                    });
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    Button::Left => MouseButton::Left,
+                    Button::Middle => MouseButton::Middle,
+                    Button::Right => MouseButton::Right,
+                    _ => return,
+                };
+                let pressed = state == ElementState::Pressed;
+                open.tab.button(button, pressed, mods, Instant::now());
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta = match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => WheelDelta::Lines(lines),
+                    MouseScrollDelta::PixelDelta(pixels) => WheelDelta::Pixels(pixels.y),
+                };
+                open.tab.wheel(delta, mods);
+            }
             WindowEvent::Ime(Ime::Commit(text)) => open.tab.text_typed(&text),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 open.tab.composing(&text);
@@ -534,6 +575,10 @@ impl ApplicationHandler<UserEvent> for App {
         let mut next: Option<Instant> = None;
         let mut drawn = false;
         for open in self.tabs.values_mut() {
+            // A selection dragged past an edge scrolls on its own.
+            if let Some(at) = open.tab.drag_tick(now) {
+                next = Some(next.map_or(at, |next| next.min(at)));
+            }
             let mut frame = open.tab.frame(now);
             if frame == Frame::Drawn {
                 drawn = true;

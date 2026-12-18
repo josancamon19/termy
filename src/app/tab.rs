@@ -9,12 +9,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use termy::config::Config;
-use termy::input::{Action, Bindings, Key, KeyAction, KeyInput, encode_key};
+use termy::input::{
+    Action, Bindings, Clicks, Key, KeyAction, KeyInput, Mods, MouseButton, MouseInput, MouseKind,
+    Wheel, WheelDelta, encode_key, encode_mouse,
+};
+use termy::platform;
 use termy::platform::Layer;
 use termy::pty::PtySize;
 use termy::render::{Geometry, Image, Renderer, View};
 use termy::session::snapshot::{Cell, CellFlags, Underline};
-use termy::session::{Mailbox, Scroll, Session, Snapshot, ViewPoint};
+use termy::session::{Mailbox, Scroll, SelectionKind, Session, Side, Snapshot, ViewPoint};
 use unicode_width::UnicodeWidthChar;
 
 use super::renderers::Renderers;
@@ -24,6 +28,18 @@ pub const REFRESH: Duration = Duration::from_micros(16_667);
 
 /// The longest window title, in characters.
 const MAX_TITLE: usize = 256;
+
+/// How often a selection dragged past the top or the bottom scrolls another line.
+const DRAG_SCROLL: Duration = Duration::from_millis(50);
+
+/// The shape the pointer has over the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pointer {
+    /// An I-beam: the mouse selects text.
+    Text,
+    /// An arrow: the program takes the mouse.
+    Arrow,
+}
 
 /// What [`Tab::frame`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +75,7 @@ pub struct Tab {
     renderers: Rc<Renderers>,
     renderer: Rc<RefCell<Renderer>>,
     bindings: Rc<Bindings>,
-    _config: Rc<Config>,
+    config: Rc<Config>,
     layer: Layer,
     /// The screen as it was last drawn.
     snapshot: Snapshot,
@@ -82,6 +98,32 @@ pub struct Tab {
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
     taken: HashSet<Key>,
+    /// What the pointer is doing.
+    pointing: Pointing,
+}
+
+/// The pointer and its buttons.
+struct Pointing {
+    /// Where the pointer is, in pixels of the drawing area.
+    at: (f64, f64),
+    /// The cell it was last over: movement is told when the cell changes.
+    cell: Option<ViewPoint>,
+    /// The button held that the program was told of.
+    reported: Option<MouseButton>,
+    /// The left button is down selecting.
+    selecting: Option<Press>,
+    clicks: Clicks,
+    wheel: Wheel,
+    /// When a selection dragged past an edge scrolls next.
+    tick: Option<Instant>,
+}
+
+/// Where a selection began.
+#[derive(Clone, Copy)]
+struct Press {
+    at: ViewPoint,
+    count: u8,
+    shift: bool,
 }
 
 impl Tab {
@@ -106,7 +148,7 @@ impl Tab {
             renderers,
             renderer,
             bindings,
-            _config: config,
+            config,
             layer,
             snapshot: Snapshot::default(),
             size,
@@ -122,6 +164,15 @@ impl Tab {
             tab_title: None,
             composing: None,
             taken: HashSet::new(),
+            pointing: Pointing {
+                at: (0.0, 0.0),
+                cell: None,
+                reported: None,
+                selecting: None,
+                clicks: Clicks::new(platform::double_click_interval()),
+                wheel: Wheel::default(),
+                tick: None,
+            },
         };
         tab.fit();
         Ok(tab)
@@ -271,6 +322,183 @@ impl Tab {
     pub fn composing(&mut self, text: &str) {
         self.composing = Some(text.to_owned()).filter(|text| !text.is_empty());
         self.wanted = true;
+    }
+
+    /// The pointer moved to `x`, `y`, in pixels of the drawing area.
+    pub fn pointer_moved(&mut self, x: f64, y: f64, mods: Mods, now: Instant) {
+        self.pointing.at = (x, y);
+        let (cell, side) = self.cell_at_pointer();
+        let moved = self.pointing.cell != Some(cell);
+        self.pointing.cell = Some(cell);
+        if self.pointing.selecting.is_some() {
+            self.session.select_to(cell, side);
+            self.wanted = true;
+            if self.edge() == 0 {
+                self.pointing.tick = None;
+            } else if self.pointing.tick.is_none() {
+                self.scroll_towards_edge();
+                self.pointing.tick = Some(now + DRAG_SCROLL);
+            }
+        } else if moved && self.reporting(mods) {
+            let button = self.pointing.reported.unwrap_or(MouseButton::None);
+            self.report(button, MouseKind::Motion, mods, cell);
+        }
+    }
+
+    /// A button went down or up where the pointer is.
+    pub fn button(&mut self, button: MouseButton, pressed: bool, mods: Mods, now: Instant) {
+        let (cell, side) = self.cell_at_pointer();
+        // A selection under way keeps the button until it is let go.
+        if self.pointing.selecting.is_none() && self.reporting(mods) {
+            let kind = if pressed {
+                MouseKind::Press
+            } else {
+                MouseKind::Release
+            };
+            self.report(button, kind, mods, cell);
+            self.pointing.reported = pressed.then_some(button);
+            return;
+        }
+        if button != MouseButton::Left {
+            return;
+        }
+        if pressed {
+            let count = self.pointing.clicks.press(cell.row, cell.col, now);
+            // Shift moves the end of the selection there is; where the program takes
+            // the mouse, Shift is what selects at all, and starts a selection.
+            let shift = mods.contains(Mods::SHIFT) && !self.session.modes().mouse.any();
+            match count {
+                1 if shift => self.session.select_to(cell, side),
+                1 => self.session.select(SelectionKind::Cells, cell, side),
+                2 => self.session.select(SelectionKind::Words, cell, side),
+                _ => self.session.select(SelectionKind::Lines, cell, side),
+            }
+            self.pointing.selecting = Some(Press {
+                at: cell,
+                count,
+                shift,
+            });
+        } else if let Some(press) = self.pointing.selecting.take() {
+            self.pointing.tick = None;
+            if press.count == 1 && !press.shift && press.at == cell {
+                // A click selects nothing.
+                self.session.clear_selection();
+            } else if self.config.mouse.copy_on_select {
+                self.session.copy_selection();
+            }
+        }
+        self.wanted = true;
+    }
+
+    /// The wheel turned, or a trackpad was swept, over the pointer's cell.
+    pub fn wheel(&mut self, delta: WheelDelta, mods: Mods) {
+        let lines = self.pointing.wheel.lines(delta, self.geometry().cell.1);
+        if lines == 0 {
+            return;
+        }
+        let (cell, _) = self.cell_at_pointer();
+        let modes = self.session.modes();
+        let times = lines.unsigned_abs() as usize;
+        if self.reporting(mods) {
+            let button = if lines > 0 {
+                MouseButton::WheelUp
+            } else {
+                MouseButton::WheelDown
+            };
+            let input = MouseInput {
+                button,
+                kind: MouseKind::Press,
+                mods,
+                col: cell.col,
+                row: cell.row,
+            };
+            if let Some(report) = encode_mouse(&input, modes.mouse) {
+                self.session.write(report.repeat(times));
+            }
+        } else if modes.alt_screen && modes.alternate_scroll {
+            // A program of the whole screen has no history: it gets the arrow keys.
+            let key = if lines > 0 { Key::Up } else { Key::Down };
+            if let Some(bytes) = encode_key(&KeyInput::press(key, Mods::empty()), modes.keys) {
+                self.session.write(bytes.repeat(times));
+            }
+        } else {
+            self.session.scroll(Scroll::Lines(lines));
+            self.wanted = true;
+        }
+    }
+
+    /// The shape the pointer should have.
+    pub fn pointer(&self) -> Pointer {
+        if self.session.modes().mouse.any() {
+            Pointer::Arrow
+        } else {
+            Pointer::Text
+        }
+    }
+
+    /// While a selection is dragged past the top or the bottom, scrolls a line
+    /// towards that side when it is time; when to call again.
+    pub fn drag_tick(&mut self, now: Instant) -> Option<Instant> {
+        let tick = self.pointing.tick?;
+        if self.pointing.selecting.is_none() || self.edge() == 0 {
+            self.pointing.tick = None;
+            return None;
+        }
+        if now < tick {
+            return Some(tick);
+        }
+        self.scroll_towards_edge();
+        let (cell, side) = self.cell_at_pointer();
+        self.session.select_to(cell, side);
+        self.wanted = true;
+        let next = now + DRAG_SCROLL;
+        self.pointing.tick = Some(next);
+        Some(next)
+    }
+
+    /// The cell under the pointer, the nearest when it is outside the grid, and the
+    /// half of it.
+    fn cell_at_pointer(&self) -> (ViewPoint, Side) {
+        let (cols, rows) = self.grid();
+        let (x, y) = self.pointing.at;
+        self.geometry().cell_at(x, y, cols.into(), rows.into())
+    }
+
+    /// Whether the pointer is above the grid (-1), below it (1), or neither.
+    fn edge(&self) -> i32 {
+        let rows = self.grid().1;
+        self.geometry()
+            .above_or_below(self.pointing.at.1, rows.into())
+    }
+
+    /// Scrolls a line towards the edge the pointer is past: back into the history
+    /// above the grid, forward below it.
+    fn scroll_towards_edge(&mut self) {
+        let edge = self.edge();
+        if edge != 0 {
+            self.session.scroll(Scroll::Lines(-edge));
+            self.wanted = true;
+        }
+    }
+
+    /// Whether the program is told about the mouse: it asked, and neither Shift nor
+    /// Option keeps the mouse for selecting.
+    fn reporting(&self, mods: Mods) -> bool {
+        self.session.modes().mouse.any() && !mods.intersects(Mods::SHIFT | Mods::ALT)
+    }
+
+    /// Tells the program of the mouse, as it asked to be told.
+    fn report(&mut self, button: MouseButton, kind: MouseKind, mods: Mods, at: ViewPoint) {
+        let input = MouseInput {
+            button,
+            kind,
+            mods,
+            col: at.col,
+            row: at.row,
+        };
+        if let Some(report) = encode_mouse(&input, self.session.modes().mouse) {
+            self.session.write(report);
+        }
     }
 
     /// Where the input method's window goes: the cursor's cell, in pixels from the
@@ -861,6 +1089,278 @@ mod tests {
         rig.tab.key(key('b'));
         now += Duration::from_secs(1);
         assert_eq!(rig.tab.frame(now), Frame::Nothing);
+    }
+
+    /// The middle of a half of a cell, in pixels.
+    fn point(tab: &Tab, row: usize, col: usize, side: termy::session::Side) -> (f64, f64) {
+        let (left, top, width, height) = tab.geometry().cell_rect(ViewPoint { row, col });
+        let quarter = f64::from(width) / 4.0;
+        let x = f64::from(left)
+            + match side {
+                termy::session::Side::Left => quarter,
+                termy::session::Side::Right => 3.0 * quarter,
+            };
+        (x, f64::from(top) + f64::from(height) / 2.0)
+    }
+
+    /// The text of the selected cells, row by row.
+    fn selected(tab: &Tab) -> String {
+        let mut screen = Snapshot::default();
+        tab.session().snapshot(&mut screen);
+        let mut text = String::new();
+        for row in screen.cells.chunks(screen.cols) {
+            let chosen: String = row
+                .iter()
+                .filter(|cell| cell.flags.contains(CellFlags::SELECTED))
+                .map(|cell| cell.c)
+                .collect();
+            if !chosen.is_empty() {
+                text.push_str(chosen.trim_end());
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    use termy::session::Side::{Left, Right};
+
+    fn none() -> Mods {
+        Mods::empty()
+    }
+
+    /// Moves the pointer to a half of a cell.
+    fn to(
+        rig: &mut Rig,
+        row: usize,
+        col: usize,
+        side: termy::session::Side,
+        mods: Mods,
+        now: Instant,
+    ) {
+        let (x, y) = point(&rig.tab, row, col, side);
+        rig.tab.pointer_moved(x, y, mods, now);
+    }
+
+    #[test]
+    fn a_drag_selects_from_press_to_pointer() {
+        let mut rig = rig("printf 'hello world'; exec sleep 30", SIZE);
+        rig.shows("hello world");
+        let now = Instant::now();
+        to(&mut rig, 0, 0, Left, none(), now);
+        rig.tab.button(MouseButton::Left, true, none(), now);
+        to(&mut rig, 0, 4, Right, none(), now + ms(100));
+        assert_eq!(selected(&rig.tab), "hello\n");
+        rig.tab
+            .button(MouseButton::Left, false, none(), now + ms(200));
+        assert_eq!(selected(&rig.tab), "hello\n");
+        // Copied on the release, as the config has it by default.
+        let mut copied = None;
+        while copied.is_none() {
+            copied = rig.news().copied;
+        }
+        assert_eq!(copied.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn two_presses_select_a_word_and_three_a_line() {
+        let mut rig = rig("printf 'hello world'; exec sleep 30", SIZE);
+        rig.shows("hello world");
+        let now = Instant::now();
+        to(&mut rig, 0, 1, Left, none(), now);
+        for (press, expected) in [(0, ""), (1, "hello\n"), (2, "hello world\n")] {
+            let at = now + ms(50 * press);
+            rig.tab.button(MouseButton::Left, true, none(), at);
+            rig.tab
+                .button(MouseButton::Left, false, none(), at + ms(10));
+            assert_eq!(selected(&rig.tab), expected, "press {}", press + 1);
+        }
+    }
+
+    #[test]
+    fn shift_moves_the_end() {
+        let mut rig = rig("printf 'hello world'; exec sleep 30", SIZE);
+        rig.shows("hello world");
+        let now = Instant::now();
+        to(&mut rig, 0, 0, Left, none(), now);
+        rig.tab.button(MouseButton::Left, true, none(), now);
+        to(&mut rig, 0, 4, Right, none(), now);
+        rig.tab.button(MouseButton::Left, false, none(), now);
+        to(
+            &mut rig,
+            0,
+            10,
+            Right,
+            Mods::SHIFT,
+            now + Duration::from_secs(5),
+        );
+        rig.tab.button(
+            MouseButton::Left,
+            true,
+            Mods::SHIFT,
+            now + Duration::from_secs(5),
+        );
+        rig.tab.button(
+            MouseButton::Left,
+            false,
+            Mods::SHIFT,
+            now + Duration::from_secs(5),
+        );
+        assert_eq!(selected(&rig.tab), "hello world\n");
+    }
+
+    #[test]
+    fn a_click_selects_nothing() {
+        let mut rig = rig("printf 'hello world'; exec sleep 30", SIZE);
+        rig.shows("hello world");
+        let now = Instant::now();
+        to(&mut rig, 0, 0, Left, none(), now);
+        rig.tab.button(MouseButton::Left, true, none(), now);
+        to(&mut rig, 0, 4, Right, none(), now);
+        rig.tab.button(MouseButton::Left, false, none(), now);
+        assert_eq!(selected(&rig.tab), "hello\n");
+        // A click somewhere: what was selected no longer is, and nothing else is.
+        let later = now + Duration::from_secs(5);
+        to(&mut rig, 0, 8, Left, none(), later);
+        rig.tab.button(MouseButton::Left, true, none(), later);
+        to(&mut rig, 0, 8, Right, none(), later);
+        rig.tab.button(MouseButton::Left, false, none(), later);
+        assert_eq!(selected(&rig.tab), "");
+    }
+
+    #[test]
+    fn dragging_past_an_edge_scrolls() {
+        let mut rig = rig("seq 1 100; exec sleep 30", SIZE);
+        rig.shows("100");
+        let now = Instant::now();
+        to(&mut rig, 5, 0, Left, none(), now);
+        rig.tab.button(MouseButton::Left, true, none(), now);
+        let scrolled = |rig: &Rig| {
+            let mut screen = Snapshot::default();
+            rig.tab.session().snapshot(&mut screen);
+            screen.scrolled_back
+        };
+        // Above the grid: a line back at once, and another each 50 ms.
+        rig.tab.pointer_moved(1.0, 0.0, none(), now);
+        assert_eq!(scrolled(&rig), 1);
+        assert_eq!(rig.tab.drag_tick(now + ms(10)), Some(now + ms(50)));
+        assert_eq!(scrolled(&rig), 1);
+        assert_eq!(rig.tab.drag_tick(now + ms(50)), Some(now + ms(100)));
+        assert_eq!(scrolled(&rig), 2);
+        // Let go: no more.
+        rig.tab
+            .button(MouseButton::Left, false, none(), now + ms(60));
+        assert_eq!(rig.tab.drag_tick(now + ms(200)), None);
+        assert_eq!(scrolled(&rig), 2);
+        // The selection reaches the top of the view, scrolled as it is.
+        let mut screen = Snapshot::default();
+        rig.tab.session().snapshot(&mut screen);
+        assert!(screen.cells[0].flags.contains(CellFlags::SELECTED));
+        let first: String = screen.cells[..screen.cols]
+            .iter()
+            .map(|cell| cell.c)
+            .collect();
+        assert!(
+            selected(&rig.tab).starts_with(first.trim_end()),
+            "{}",
+            selected(&rig.tab)
+        );
+    }
+
+    #[test]
+    fn a_program_that_asked_gets_the_mouse() {
+        let file = record_file("mouse");
+        let script = format!(
+            r"printf '\033[?1002h\033[?1006h'; stty raw -echo; printf ready; exec cat > '{}'",
+            file.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("ready");
+        let now = Instant::now();
+        to(&mut rig, 2, 3, Left, none(), now);
+        rig.tab.button(MouseButton::Left, true, none(), now);
+        // Within the cell: nothing to say.
+        to(&mut rig, 2, 3, Right, none(), now);
+        to(&mut rig, 2, 5, Left, none(), now);
+        rig.tab.button(MouseButton::Left, false, none(), now);
+        // No button held: nothing to tell a program that asked for drags only.
+        to(&mut rig, 2, 7, Left, none(), now);
+        // A line a report.
+        let line = f64::from(rig.tab.geometry().cell.1);
+        rig.tab.wheel(WheelDelta::Pixels(2.0 * line), none());
+        let wheel = "\u{1b}[<64;8;3M";
+        let expected = format!("\u{1b}[<0;4;3M\u{1b}[<32;6;3M\u{1b}[<0;6;3m{wheel}{wheel}");
+        let held = recorded(&file, expected.len());
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(String::from_utf8_lossy(&held), expected);
+        assert_eq!(selected(&rig.tab), "");
+    }
+
+    #[test]
+    fn shift_or_option_keeps_the_mouse_for_selecting() {
+        let file = record_file("mouse-kept");
+        let script = format!(
+            r"printf '\033[?1002h\033[?1006hhello world'; stty raw -echo; exec cat > '{}'",
+            file.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("hello world");
+        let now = Instant::now();
+        for mods in [Mods::SHIFT, Mods::ALT] {
+            to(&mut rig, 0, 0, Left, mods, now);
+            rig.tab.button(MouseButton::Left, true, mods, now);
+            to(&mut rig, 0, 4, Right, mods, now);
+            rig.tab.button(MouseButton::Left, false, mods, now);
+            assert_eq!(selected(&rig.tab), "hello\n", "{mods:?}");
+        }
+        // A moment for anything sent to arrive.
+        std::thread::sleep(ms(200));
+        let held = std::fs::read(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(String::from_utf8_lossy(&held), "", "the program was told");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_history_or_sends_arrows() {
+        let mut main = rig("seq 1 100; exec sleep 30", SIZE);
+        main.shows("100");
+        let line = f64::from(main.tab.geometry().cell.1);
+        main.tab.wheel(WheelDelta::Pixels(3.0 * line), none());
+        let mut screen = Snapshot::default();
+        main.tab.session().snapshot(&mut screen);
+        assert_eq!(screen.scrolled_back, 3);
+
+        // On the alternate screen, the wheel is the arrow keys.
+        let file = record_file("wheel-arrows");
+        let script = format!(
+            r"printf '\033[?1049h\033[?1007hready'; stty raw -echo; exec cat > '{}'",
+            file.display()
+        );
+        let mut alternate = rig(&script, SIZE);
+        alternate.shows("ready");
+        alternate.tab.wheel(WheelDelta::Pixels(2.0 * line), none());
+        alternate.tab.wheel(WheelDelta::Pixels(-line), none());
+        let held = recorded(&file, 9);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(String::from_utf8_lossy(&held), "\u{1b}[A\u{1b}[A\u{1b}[B");
+    }
+
+    #[test]
+    fn the_pointer_is_a_beam_over_text_and_an_arrow_for_programs() {
+        let mut rig = rig(
+            r"printf ready; read line; printf '\033[?1000h'; read line",
+            SIZE,
+        );
+        rig.shows("ready");
+        assert_eq!(rig.tab.pointer(), Pointer::Text);
+        rig.type_in("\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rig.tab.pointer() != Pointer::Arrow {
+            assert!(
+                Instant::now() < deadline,
+                "the program's mouse mode never came"
+            );
+            std::thread::sleep(ms(10));
+        }
     }
 
     #[test]

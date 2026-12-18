@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use objc2::rc::Retained;
 
-use crate::config::{Config, Rgb};
+use crate::config::{Colors, Config, Rgb};
 use crate::session::Snapshot;
 use font::{Fonts, Metrics};
 use frame::{Frame, Look};
@@ -61,6 +61,7 @@ pub struct Renderer {
     cursor: Rgb,
     cursor_text: Rgb,
     selection: Rgb,
+    selection_text: Rgb,
 }
 
 // SAFETY: what a renderer keeps between calls may be used from any thread, one at a
@@ -90,6 +91,7 @@ impl Renderer {
             cursor: config.colors.cursor,
             cursor_text: config.colors.cursor_text,
             selection: config.colors.selection,
+            selection_text: selection_text(&config.colors),
         };
         Ok((renderer, warning))
     }
@@ -165,6 +167,7 @@ impl Renderer {
             cursor: self.cursor,
             cursor_text: self.cursor_text,
             selection: self.selection,
+            selection_text: self.selection_text,
             cursor_shown: view.cursor_shown,
             focused: view.focused,
         };
@@ -202,6 +205,17 @@ fn settle(cache: &mut GlyphCache, snapshot: &Snapshot, look: &Look, frame: &mut 
     built + 1
 }
 
+/// The color of selected text whose own would not stand out: whichever of the
+/// theme's foreground and background stands out more against the selection's.
+fn selection_text(colors: &Colors) -> Rgb {
+    let against = |color| frame::contrast(color, colors.selection);
+    if against(colors.foreground) >= against(colors.background) {
+        colors.foreground
+    } else {
+        colors.background
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::glyphs::{GlyphSource, Style};
@@ -226,6 +240,18 @@ mod tests {
         replay_snapshot(b"abcdefghijklmnopqrstuvwxyz", 40, 2, 0, &palette, cursor)
     }
 
+    #[test]
+    fn the_text_of_a_selection_is_whichever_stands_out_more() {
+        let theme = Colors::default();
+        assert_eq!(selection_text(&theme), theme.foreground);
+        // A theme whose foreground is the selection's color takes its background.
+        let light = Colors {
+            selection: theme.foreground,
+            ..theme.clone()
+        };
+        assert_eq!(selection_text(&light), theme.background);
+    }
+
     fn look(cache: &GlyphCache) -> Look {
         let colors = Colors::default();
         Look {
@@ -234,6 +260,7 @@ mod tests {
             cursor: colors.cursor,
             cursor_text: colors.cursor_text,
             selection: colors.selection,
+            selection_text: selection_text(&colors),
             cursor_shown: false,
             focused: true,
         }
