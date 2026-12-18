@@ -237,6 +237,106 @@ the protocol (revision 0.4) describes, with these choices where it leaves room:
 
 What a tab shows for a status, and when a finished task counts as seen, is for the app.
 
+## How it looks
+
+Checked on 2026-12-18 with pictures that the renderer drew without a window. `termy-probe
+png` asks the same code that will draw the window (frame builder, glyph cache, shaders) for
+the picture of the screen as it is at that moment:
+
+```sh
+termy-probe start --socket S --cols 100 --rows 30 [--config FILE] [--scale 2] -- PROGRAM
+termy-probe wait-idle --quiet 500
+termy-probe png shot.png          # prints WIDTHxHEIGHT
+termy-probe status                # cursor_row, cursor_col, cursor_visible
+```
+
+`--config` takes a config file as the app will read it, and `--scale 2` draws as a Retina
+display does. Without them the picture is the default look (Fira Code Light 14, Termy Dark)
+at one pixel a point, which is what the 3440 x 1440 display of this machine shows.
+
+### The look page
+
+`tests/fixtures/look.txt` is one screen of 100 x 30 that holds what a terminal has to draw:
+the sixteen colors as text and as backgrounds, the 256 colors, a truecolor gradient, every
+attribute and underline kind, a box in each line style (light, heavy, double, rounded,
+dashed, and the four mixed) with junctions, diagonals, the block elements and shades,
+Powerline arrows, accented and combining letters, CJK, Hangul, half and full width forms,
+Greek, Cyrillic, Hebrew, Arabic, emoji, symbols, and Nerd Font icons beside their names.
+
+```sh
+termy-probe start --socket S --cols 100 --rows 30 -- /bin/sh -c 'cat tests/fixtures/look.txt; sleep 600'
+```
+
+`the_look_page_draws_as_expected` (in `tests/render.rs`) checks by pixel what does not
+depend on a font: each background is its color, the 256 colors and the gradient have their
+values, every box is closed (nothing leaks out of any of its quarters), a dashed edge has
+the number of gaps the rules give, a full block fills its cell, a half block ends on the
+row the rules give, and a Powerline arrow meets the band beside it without a seam.
+
+The page was then read by eye with the default config at scale 1 (924 x 560 pixels) and
+scale 2 (1848 x 1090), whole and in enlarged parts. Seen at both sizes: letters sharp and
+evenly spaced; one baseline across the main font, the icon font and the system's fonts for
+CJK and symbols; bold, italic and bold italic distinct (Fira Code has no italic, so the
+upright letters are slanted); the five underline kinds distinct, below the baseline, in
+their own color where one is set; boxes closed at every corner and junction; dashes with
+visible gaps (one pixel at scale 1); blocks, shades and the two staircases without seams;
+accents on their letters; wide characters centered in their two cells; emoji in color
+inside their two cells; icons whole.
+
+### Programs
+
+At 120 x 36 (1104 x 668 pixels at scale 1), started as the sections above describe, with
+nothing asked of either agent:
+
+| Screen | Checked in the picture |
+|---|---|
+| zsh after `ls` (eza with icons) | prompt colors; an icon in its color before each name; bold and underlined names; the block cursor after the prompt |
+| zsh after `git status` | the red file names; the highlighter's green command and underlined path |
+| zsh with `cargo t` typed | the suggestion (`est --all-features`) in bright black after the cursor, which sits on the first suggested letter |
+| Claude Code: the trust question | the rule across all 120 cells; bold headings; the mark beside the choice; the dim last line |
+| Claude Code idle, fullscreen and classic | the logo's block elements form one closed shape; the two rules of the input run the full width; cursor shown by the program at the input and drawn there |
+| Codex: its update question | a band of one even color eleven rows high; the chosen line in blue; cursor hidden by the program and not drawn |
+| Codex: the composer | the rounded box closed at its corners; the composer's band one even color across three rows; the link underlined; cursor shown and drawn at the input |
+
+Where the cursor is and whether the program hid it was read from `termy-probe status`
+(`cursor_visible`) and compared with the picture.
+
+No picture showed a defect in the renderer. One picture had solid lines where dashes
+belong: it came from a probe built during a test of the tests (a deliberately broken
+build), not from Termy; a probe built from the sources draws the gaps every time.
+
+### Frame time
+
+`a_full_ultrawide_frame_is_built_and_drawn_in_time` (ignored by default) draws the largest
+screen this machine has: 379 x 78 cells (3435 x 1424 pixels), a letter in every cell, in
+sixteen colors on four backgrounds. After three frames to warm up it times 200 frames from
+the snapshot to the GPU having drawn them, and fails when the median is over 4 ms.
+
+```sh
+cargo test --release --all-features --test render -- --ignored --nocapture a_full_ultrawide_frame
+```
+
+On the M1 Max, over five runs: the frame is built and its commands encoded in 1.5 to
+1.6 ms (worst frame 1.9 ms); with the GPU's work the median is 2.0 to 2.4 ms and the worst
+frame 2.7 to 3.1 ms. The budget is 4 ms. Taking the snapshot from a session and presenting
+the frame in a window are not in these numbers; the app's own measurements add them.
+
+### Seen and left as it is
+
+- Hebrew and Arabic are drawn letter by letter from left to right, unjoined: Termy neither
+  reorders nor shapes text.
+- No ligatures: `->`, `=>`, `!=` are drawn sign by sign, as decided for this version.
+- An emoji made of several (a family joined by zero-width joiners), a skin tone, and a flag
+  are drawn as their parts, one cell pair each. A keycap and an emoji chosen with a
+  variation selector are drawn whole.
+- Text in color 0 ("black", `#26282b`) is barely visible on the background, as in most dark
+  palettes; programs dim text with bright black (`#787d84`), which reads well.
+- `⏺` (Claude Code's mark before an answer) is not in Fira Code. It comes from a system
+  font and is a little larger than `●`.
+- Fira Code Light is thin at one pixel a point. `font.thicken = true` draws all text a
+  little heavier (about 8% more ink on the look page); `font.style = "Regular"` is the
+  larger step.
+
 ## Not handled
 
 - `CSI ? 2031 h` (tell the program when the colour scheme changes): ignored. Claude Code
@@ -250,8 +350,11 @@ What a tab shows for a status, and when a finished task counts as seen, is for t
 
 ## Notes for later plans
 
-- Renderer: fallback for Nerd Font private-use characters; truecolor everywhere; both
-  agents hide and show the cursor on every frame.
+- Drawing: both agents hide and show the cursor on every frame. Codex wraps every frame in
+  a synchronized update; Claude Code wraps only some (while two letters were typed, four of
+  its five hides came outside one). A snapshot is taken between batches of output, never
+  inside one, but a frame of Claude Code's can span two batches: the app has to be watched
+  for a cursor that blinks off while an agent redraws.
 - App: send focus reports when a program asked for them (both agents do); report mouse
   movement only when the cell changes (both turn on 1003); send key releases when keyboard
   protocol flag 2 is set (Codex); the kitty keyboard flags are per screen.

@@ -8,6 +8,8 @@ pub mod metal;
 pub mod png;
 pub mod sprite;
 
+use objc2::rc::Retained;
+
 use crate::config::{Config, Rgb};
 use crate::session::Snapshot;
 use font::{Fonts, Metrics};
@@ -15,7 +17,7 @@ use frame::{Frame, Look};
 use glyphs::GlyphCache;
 use metal::Gpu;
 
-pub use metal::Image;
+pub use metal::{CommandBuffer, Device, Image, Texture};
 pub use png::write_png;
 
 /// What a window adds to what a screen shows.
@@ -81,9 +83,39 @@ impl Renderer {
         frame::frame_size(cols, rows, &self.metrics(), self.padding)
     }
 
+    /// The GPU that draws. A window's layer is given it, and then hands out the
+    /// textures that [`Renderer::draw`] draws into.
+    pub fn device(&self) -> &Device {
+        self.gpu.device()
+    }
+
     /// The picture of a screen. `Err` says in a sentence why there is none: the
     /// screen is larger than a picture can be, or the GPU did not draw.
     pub fn image(&mut self, snapshot: &Snapshot, view: View) -> Result<Image, String> {
+        self.prepare(snapshot, view);
+        self.gpu.render(&self.frame)
+    }
+
+    /// Commands that draw a screen into `target`: a texture of [`Renderer::device`]
+    /// that can be drawn into, with a byte each of blue, green, red and alpha a
+    /// pixel (`BGRA8Unorm`). The screen is drawn from the top left corner; what
+    /// does not fit is cut off, and what it leaves free has the background's color.
+    ///
+    /// The commands are to be committed or dropped before anything else is drawn:
+    /// see [`Gpu::encode`]. `None` when `target` is no such texture, or the GPU
+    /// takes no commands.
+    pub fn draw(
+        &mut self,
+        snapshot: &Snapshot,
+        view: View,
+        target: &Texture,
+    ) -> Option<Retained<CommandBuffer>> {
+        self.prepare(snapshot, view);
+        self.gpu.encode(&self.frame, target)
+    }
+
+    /// Builds the frame of a screen and gives the GPU the glyphs it needs.
+    fn prepare(&mut self, snapshot: &Snapshot, view: View) {
         let look = Look {
             metrics: self.metrics(),
             padding: self.padding,
@@ -96,7 +128,6 @@ impl Renderer {
         settle(&mut self.cache, snapshot, &look, &mut self.frame);
         let uploads = self.cache.take_uploads();
         self.gpu.upload(self.cache.atlas_sizes(), &uploads);
-        self.gpu.render(&self.frame)
     }
 }
 

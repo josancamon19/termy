@@ -1,7 +1,18 @@
 //! Whole pictures: what a program wrote goes in, pixels come out.
 
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::io::Write;
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2_metal::{
+    MTLCommandBuffer, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+};
 use termy::config::{Colors, Config, CursorConfig, CursorStyle, Rgb};
-use termy::render::{Image, Renderer, View};
+use termy::render::{CommandBuffer, Image, Renderer, Texture, View};
 use termy::session::palette::Palette;
 use termy::session::{CellFlags, Snapshot, replay_snapshot};
 
@@ -261,4 +272,359 @@ fn a_screen_too_large_for_a_picture_is_an_error() {
     // The renderer is as good as before.
     let image = renderer.image(&shot(b"hello"), NO_CURSOR).unwrap();
     assert_eq!(image.width, 204);
+}
+
+/// The look page on its screen of 100 by 30: `cat tests/fixtures/look.txt` shows it.
+fn look_page() -> Snapshot {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/look.txt");
+    replay(&std::fs::read(path).unwrap(), 100, 30, CursorStyle::Block)
+}
+
+/// Where the pixels of a cell begin.
+fn corner(row: u32, col: u32) -> (u32, u32) {
+    (PADDING.0 + col * CELL.0, PADDING.1 + row * CELL.1)
+}
+
+/// The pixel in the middle of a cell.
+fn middle(row: u32, col: u32) -> (u32, u32) {
+    let (left, top) = corner(row, col);
+    (left + CELL.0 / 2, top + CELL.1 / 2)
+}
+
+/// The pixels reached from `from` over pixels of its color, inside the rectangle from
+/// `within.0` to `within.1`, the latter not included. `None` when they reach the edge
+/// of the rectangle: nothing closes them in.
+fn enclosed(
+    image: &Image,
+    from: (u32, u32),
+    within: ((u32, u32), (u32, u32)),
+) -> Option<HashSet<(u32, u32)>> {
+    let color = image.pixel(from.0, from.1);
+    let ((left, top), (right, bottom)) = within;
+    let mut reached = HashSet::from([from]);
+    let mut ahead = vec![from];
+    while let Some((x, y)) = ahead.pop() {
+        if x == left || y == top || x + 1 == right || y + 1 == bottom {
+            return None;
+        }
+        for next in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if image.pixel(next.0, next.1) == color && reached.insert(next) {
+                ahead.push(next);
+            }
+        }
+    }
+    Some(reached)
+}
+
+/// How many stretches of `color` there are among `pixels`.
+fn stretches(pixels: &[Rgb], color: Rgb) -> usize {
+    let starts = |i: usize| pixels[i] == color && (i == 0 || pixels[i - 1] != color);
+    (0..pixels.len()).filter(|&i| starts(i)).count()
+}
+
+#[test]
+fn the_look_page_draws_as_expected() {
+    let page = look_page();
+    assert_eq!((page.cols, page.rows), (100, 30));
+    let mut renderer = renderer();
+    let metrics = renderer.metrics();
+    let image = renderer.image(&page, NO_CURSOR).unwrap();
+    let colors = Colors::default();
+    let (background, foreground) = (colors.background, colors.foreground);
+    let is = |row: u32, col: u32, color: Rgb| cell(&image, row, col).iter().all(|&p| p == color);
+
+    // Row 3: the sixteen colors as backgrounds, four cells each.
+    let sixteen = [
+        colors.black,
+        colors.red,
+        colors.green,
+        colors.yellow,
+        colors.blue,
+        colors.magenta,
+        colors.cyan,
+        colors.white,
+        colors.bright_black,
+        colors.bright_red,
+        colors.bright_green,
+        colors.bright_yellow,
+        colors.bright_blue,
+        colors.bright_magenta,
+        colors.bright_cyan,
+        colors.bright_white,
+    ];
+    for (index, &color) in sixteen.iter().enumerate() {
+        for col in index as u32 * 4..index as u32 * 4 + 4 {
+            assert!(is(3, col, color), "color {index}, column {col}");
+        }
+    }
+    assert!(is(3, 64, background));
+    // Rows 4 to 6: the cube of 216 colors, 72 a row, and after the first row the 24
+    // grays. The colors are xterm's.
+    let level = |step: u32| if step == 0 { 0 } else { (55 + 40 * step) as u8 };
+    for index in 16..232u32 {
+        let n = index - 16;
+        let color = Rgb::new(level(n / 36), level(n / 6 % 6), level(n % 6));
+        assert!(is(4 + n / 72, n % 72, color), "color {index}");
+    }
+    for index in 232..256u32 {
+        let gray = (8 + 10 * (index - 232)) as u8;
+        let color = Rgb::new(gray, gray, gray);
+        assert!(is(4, 74 + index - 232, color), "color {index}");
+    }
+    // Row 7: from red over green to blue, a color a cell.
+    for (col, color) in [
+        (0, Rgb::new(255, 0, 0)),
+        (49, Rgb::new(3, 252, 0)),
+        (50, Rgb::new(0, 252, 3)),
+        (99, Rgb::new(0, 0, 255)),
+    ] {
+        assert!(is(7, col, color), "column {col}");
+    }
+
+    // Rows 12 to 16: boxes of every kind of line, each cut in four by a cross. Every
+    // quarter is closed in: no line stops short of the one it meets.
+    for (left, width, first) in [
+        (0, 9, '┌'),
+        (12, 9, '┏'),
+        (24, 9, '╔'),
+        (36, 9, '╭'),
+        (60, 7, '┍'),
+        (69, 7, '╒'),
+        (78, 7, '╓'),
+        (87, 7, '┎'),
+    ] {
+        assert_eq!(page.cell(12, left as usize).c, first);
+        let within = (corner(12, left), corner(17, left + width));
+        let far = left + width / 2 + 1;
+        let quarters = [(13, left + 1), (13, far), (15, left + 1), (15, far)];
+        for (index, &(row, col)) in quarters.iter().enumerate() {
+            let from = middle(row, col);
+            assert_eq!(image.pixel(from.0, from.1), background);
+            let Some(room) = enclosed(&image, from, within) else {
+                panic!("the {first} box is open at quarter {index}");
+            };
+            // The cells of the quarter, and of no other.
+            assert!(room.contains(&middle(row, col + width / 2 - 2)), "{first}");
+            for (other, &(row, col)) in quarters.iter().enumerate() {
+                let reached = room.contains(&middle(row, col));
+                assert_eq!(
+                    reached,
+                    other == index,
+                    "the {first} box, {index} and {other}"
+                );
+            }
+        }
+    }
+    // The dashed box: two dashes a cell, the first joined to what comes before it.
+    assert_eq!((page.cell(12, 48).c, page.cell(12, 49).c), ('┌', '╌'));
+    assert_eq!((page.cell(13, 48).c, page.cell(12, 52).c), ('╎', '┬'));
+    let line = (
+        (metrics.cell_width - metrics.stroke) / 2,
+        (metrics.cell_height - metrics.stroke) / 2,
+    );
+    let (from, to) = (corner(12, 48), corner(12, 52));
+    let along: Vec<Rgb> = (from.0 + line.0..=to.0 + line.0)
+        .map(|x| image.pixel(x, from.1 + line.1))
+        .collect();
+    assert_eq!(stretches(&along, background), 6, "{along:?}");
+    assert_eq!(stretches(&along, foreground), 7, "{along:?}");
+    let to = corner(14, 48);
+    let down: Vec<Rgb> = (from.1 + line.1..=to.1 + line.1)
+        .map(|y| image.pixel(from.0 + line.0, y))
+        .collect();
+    assert_eq!(stretches(&down, background), 2, "{down:?}");
+    assert_eq!(stretches(&down, foreground), 3, "{down:?}");
+
+    // Row 19: a full block is the text color and nothing else; a lower half block is
+    // the background above the middle the block elements share, the text color below.
+    assert_eq!((page.cell(19, 0).c, page.cell(19, 2).c), ('█', '▄'));
+    assert!(is(19, 0, foreground));
+    let half = cell(&image, 19, 2);
+    let middle_row = ((4 * CELL.1 + 4) / 8) as usize;
+    for (y, row) in half.chunks(CELL.0 as usize).enumerate() {
+        let expected = if y < middle_row {
+            background
+        } else {
+            foreground
+        };
+        assert!(row.iter().all(|&pixel| pixel == expected), "row {y}");
+    }
+    // Row 20: a Powerline arrow is flat against the band it ends and comes to a
+    // point on the band that follows.
+    assert_eq!(page.cell(20, 6).c, '\u{e0b0}');
+    let arrow = cell(&image, 20, 6);
+    let (width, height) = (CELL.0 as usize, CELL.1 as usize);
+    let rows: Vec<&[Rgb]> = arrow.chunks(width).collect();
+    // Its flat side, but for the two corners, where the slopes begin.
+    assert!(rows[1..height - 1].iter().all(|row| row[0] == colors.blue));
+    // The middle row is the arrow's up to its point.
+    let across = rows[height / 2];
+    assert!(
+        across[..width - 1]
+            .iter()
+            .all(|&pixel| pixel == colors.blue)
+    );
+    // And the corners on the far side are the next band's.
+    assert_eq!(rows[0][width - 1], colors.green);
+    assert_eq!(rows[height - 1][width - 1], colors.green);
+    // Every pixel is one of the two colors or between them: no third color, no seam.
+    let between = |pixel: Rgb| {
+        let inside = |p: u8, a: u8, b: u8| p >= a.min(b) && p <= a.max(b);
+        inside(pixel.r, colors.blue.r, colors.green.r)
+            && inside(pixel.g, colors.blue.g, colors.green.g)
+            && inside(pixel.b, colors.blue.b, colors.green.b)
+    };
+    assert!(arrow.iter().all(|&pixel| between(pixel)), "{arrow:?}");
+    assert!(is(20, 7, colors.green));
+}
+
+/// A texture of the renderer's GPU to draw into, as a window hands them out.
+fn texture(renderer: &Renderer, size: (u32, u32), format: MTLPixelFormat) -> Retained<Texture> {
+    // SAFETY: the format is one there is, and the size one a texture can have.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format,
+            size.0 as usize,
+            size.1 as usize,
+            false,
+        )
+    };
+    descriptor.setUsage(MTLTextureUsage::RenderTarget);
+    descriptor.setStorageMode(MTLStorageMode::Shared);
+    renderer
+        .device()
+        .newTextureWithDescriptor(&descriptor)
+        .unwrap()
+}
+
+/// Sends commands to the GPU and waits until it has done them.
+fn run(commands: &CommandBuffer) {
+    commands.commit();
+    // SAFETY: the commands are committed, so the wait ends.
+    unsafe { commands.waitUntilCompleted() };
+}
+
+/// What a texture of four bytes a pixel holds, row after row.
+fn bytes_of(texture: &Texture) -> Vec<u8> {
+    let (width, height) = (texture.width(), texture.height());
+    let mut bytes = vec![0u8; width * height * 4];
+    let all = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width,
+            height,
+            depth: 1,
+        },
+    };
+    // SAFETY: the texture has four bytes a pixel in memory the CPU reads, and
+    // `bytes` has room for all its `height` rows of `width * 4` bytes.
+    unsafe {
+        texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::from(bytes.as_mut_slice()).cast::<c_void>(),
+            width * 4,
+            all,
+            0,
+        );
+    }
+    bytes
+}
+
+#[test]
+fn a_screen_drawn_into_a_texture_is_the_picture_of_it() {
+    let mut renderer = renderer();
+    let screen = shot("into \x1b[44m a \x1b[0m window\r\n┌─┐ 中 😀\r\n$ ".as_bytes());
+    let size = renderer.size_for(20, 4);
+    let target = texture(&renderer, size, MTLPixelFormat::BGRA8Unorm);
+    let commands = renderer.draw(&screen, View::default(), &target);
+    run(&commands.expect("commands that draw the screen"));
+    let image = renderer.image(&screen, View::default()).unwrap();
+    assert_eq!((image.width, image.height), size);
+    assert!(
+        bytes_of(&target) == image.bgra,
+        "not the picture of the screen"
+    );
+
+    // Another view of it, into the same texture: without the cursor.
+    let commands = renderer.draw(&screen, NO_CURSOR, &target);
+    run(&commands.expect("commands that draw the screen"));
+    let without = renderer.image(&screen, NO_CURSOR).unwrap();
+    assert!(without.bgra != image.bgra);
+    assert!(
+        bytes_of(&target) == without.bgra,
+        "not the picture without the cursor"
+    );
+
+    // Commands that are never sent hold up nothing.
+    drop(renderer.draw(&screen, View::default(), &target));
+    assert!(
+        bytes_of(&target) == without.bgra,
+        "drawn without being sent"
+    );
+    assert!(renderer.image(&screen, View::default()).unwrap() == image);
+
+    // A texture of another kind is not drawn into.
+    let gray = texture(&renderer, size, MTLPixelFormat::R8Unorm);
+    assert!(renderer.draw(&screen, View::default(), &gray).is_none());
+}
+
+#[test]
+#[ignore = "a measurement: run it in release mode, by itself"]
+fn a_full_ultrawide_frame_is_built_and_drawn_in_time() {
+    // A display of 3440 by 1440 pixels in cells of 9 by 18 with the default space
+    // around them: every cell a letter in one of sixteen colors, on one of four
+    // backgrounds that change every third cell.
+    let (cols, rows) = (379u16, 78u16);
+    let mut bytes = Vec::new();
+    for at in 0..u32::from(cols) * u32::from(rows) {
+        let n = at % u32::from(cols) + at / u32::from(cols) * 7;
+        let color = if n % 16 < 8 { 30 + n % 16 } else { 82 + n % 16 };
+        let background = [49, 40, 44, 100][(n / 3 % 4) as usize];
+        let letter = char::from(b'a' + (n % 26) as u8);
+        write!(bytes, "\x1b[{color};{background}m{letter}").unwrap();
+    }
+    let palette = Palette::from_config(&Colors::default());
+    let screen = replay_snapshot(&bytes, cols, rows, 0, &palette, CursorConfig::default());
+    assert!(screen.cells.iter().all(|cell| cell.c.is_ascii_lowercase()));
+    let colors: HashSet<Rgb> = screen.cells.iter().map(|cell| cell.fg).collect();
+    let backgrounds: HashSet<Rgb> = screen.cells.iter().map(|cell| cell.bg).collect();
+    assert_eq!((colors.len(), backgrounds.len()), (16, 4));
+
+    let (mut renderer, _) = Renderer::new(&Config::default(), 1.0).unwrap();
+    let size = renderer.size_for(cols.into(), rows.into());
+    let target = texture(&renderer, size, MTLPixelFormat::BGRA8Unorm);
+    // How long until the commands were made, and until the GPU had done them.
+    let mut frame = || {
+        let start = Instant::now();
+        let commands = renderer.draw(&screen, View::default(), &target);
+        let made = start.elapsed();
+        run(&commands.expect("commands that draw the screen"));
+        (made, start.elapsed())
+    };
+    for _ in 0..3 {
+        frame();
+    }
+    let (mut made, mut drawn): (Vec<Duration>, Vec<Duration>) = (0..200).map(|_| frame()).unzip();
+    made.sort();
+    drawn.sort();
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    let (median, worst) = (drawn[drawn.len() / 2], drawn[drawn.len() - 1]);
+    let said = format!(
+        "a frame of {cols} by {rows} cells, {} by {} pixels: built and encoded in {:.2} ms \
+         (worst {:.2}); with the GPU's work, median {:.2} ms, worst {:.2} ms\n",
+        size.0,
+        size.1,
+        ms(made[made.len() / 2]),
+        ms(made[made.len() - 1]),
+        ms(median),
+        ms(worst)
+    );
+    std::io::stderr().write_all(said.as_bytes()).unwrap();
+    // The budget is for building and encoding; the GPU's own work is held to it too.
+    assert!(median <= Duration::from_millis(4), "{said}");
+    // What was timed is the picture of the screen.
+    let image = renderer.image(&screen, View::default()).unwrap();
+    assert!(
+        bytes_of(&target) == image.bgra,
+        "not the picture of the screen"
+    );
 }

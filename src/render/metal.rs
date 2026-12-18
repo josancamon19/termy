@@ -28,7 +28,8 @@ use crate::config::Rgb;
 pub type Texture = ProtocolObject<dyn MTLTexture>;
 /// Commands for the GPU.
 pub type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
-type Device = ProtocolObject<dyn MTLDevice>;
+/// A GPU.
+pub type Device = ProtocolObject<dyn MTLDevice>;
 type Buffer = ProtocolObject<dyn MTLBuffer>;
 type Pipeline = ProtocolObject<dyn MTLRenderPipelineState>;
 
@@ -314,6 +315,12 @@ impl Gpu {
             self.last = Some(commands.clone());
             Some(commands)
         })
+    }
+
+    /// The GPU that draws: a window's layer is given it, and hands out textures of
+    /// it to draw into.
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 
     /// Draws `frame` into a picture of its size, at least one pixel each way, and

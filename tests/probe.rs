@@ -344,6 +344,21 @@ fn status_and_modes_say_what_the_session_says() {
 }
 
 #[test]
+fn status_says_whether_the_program_hid_the_cursor() {
+    let (sock, server) = serve("printf 'shown'; sleep 1; printf '\\033[?25lhidden'; sleep 5");
+    let visible = |sock: &Path| {
+        let status: serde_json::Value =
+            serde_json::from_str(&ok(request(sock, &Request::Status).unwrap())).unwrap();
+        status["cursor_visible"].as_bool()
+    };
+    wait(&sock, "shown");
+    assert_eq!(visible(&sock), Some(true));
+    wait(&sock, "hidden");
+    assert_eq!(visible(&sock), Some(false));
+    stop(&sock, server);
+}
+
+#[test]
 fn status_after_exit_and_wait_idle() {
     let (sock, server) = serve("printf bye; exit 4");
     ok(request(

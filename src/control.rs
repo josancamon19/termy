@@ -369,6 +369,7 @@ impl Server {
                     "exit_code": exit_code,
                     "cursor_row": cursor.row,
                     "cursor_col": cursor.col,
+                    "cursor_visible": cursor.visible,
                 });
                 Ok(status.to_string())
             }
