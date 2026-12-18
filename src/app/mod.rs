@@ -3,6 +3,7 @@
 
 #[cfg(feature = "automation")]
 mod automation;
+mod keymap;
 mod renderers;
 mod start;
 mod tab;
@@ -21,19 +22,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use termy::config::{self, Config, KeysConfig, OptionAsAlt};
-use termy::input::bindings::Bindings;
+use termy::input::{Action, Bindings, Mods};
 use termy::platform::{self, Layer, Pasteboard};
 use termy::session::{EventSink, Mailbox};
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::ModifiersKeyState;
 use winit::platform::macos::{
     ActivationPolicy, EventLoopBuilderExtMacOS, OptionAsAlt as AltKeys, WindowAttributesExtMacOS,
 };
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
+use self::keymap::{KeyParts, key_input};
 use self::renderers::Renderers;
 use self::start::{Command, Started};
 use self::tab::{Frame, REFRESH, Tab};
@@ -158,6 +162,8 @@ pub fn run() -> ExitCode {
         first_frame: false,
         wrote: false,
         first_output: false,
+        mods: Mods::empty(),
+        option_held: (false, false),
         code: 0,
         #[cfg(feature = "automation")]
         socket: args.automation.socket.clone(),
@@ -188,6 +194,9 @@ struct App {
     first_output: bool,
     /// The program wrote something.
     wrote: bool,
+    /// The modifiers held, and whether the left and the right Option are.
+    mods: Mods,
+    option_held: (bool, bool),
     /// What the app exits with.
     code: u8,
     /// The automation socket, removed when the app ends.
@@ -329,6 +338,36 @@ impl App {
         event_loop.exit();
     }
 
+    /// Does what a shortcut's action asks of the app.
+    fn perform(&mut self, action: Action) -> Result<(), String> {
+        Err(format!("not yet: {}", action.name()))
+    }
+
+    /// Whether Option acts as Alt for the Option key held, as the config says.
+    fn option_is_alt(&self) -> bool {
+        let (left, right) = self.option_held;
+        match self.config.keys.option_as_alt {
+            OptionAsAlt::None => false,
+            OptionAsAlt::Left => left,
+            OptionAsAlt::Right => right,
+            // As winit has it: either Option, whichever side it is reported on.
+            OptionAsAlt::Both => self.mods.contains(Mods::ALT) || left || right,
+        }
+    }
+
+    /// Keeps the modifiers held.
+    fn modifiers(&mut self, modifiers: &Modifiers) {
+        let state = modifiers.state();
+        let mut mods = Mods::empty();
+        mods.set(Mods::SHIFT, state.shift_key());
+        mods.set(Mods::CTRL, state.control_key());
+        mods.set(Mods::ALT, state.alt_key());
+        mods.set(Mods::SUPER, state.super_key());
+        self.mods = mods;
+        let held = |side| side == ModifiersKeyState::Pressed;
+        self.option_held = (held(modifiers.lalt_state()), held(modifiers.ralt_state()));
+    }
+
     /// Says the steps of the start a frame completes.
     fn said_drawn(&mut self) {
         if !self.first_frame {
@@ -344,16 +383,43 @@ impl App {
     /// Answers a request from the automation socket.
     #[cfg(feature = "automation")]
     fn automate(&mut self, call: automation::Call) {
-        let reply = match self.tabs.first_mut() {
-            Some(open) => {
-                // SAFETY: the view of a window that is open, on the main thread.
-                let background = view_of(&open.window)
-                    .and_then(|view| unsafe { platform::window_background(view) });
-                automation::answer(&open.window, &mut open.tab, background, &call.request)
+        use termy::control::Request;
+        let reply = match &call.request {
+            Request::Key { chords } => automation::Reply::Done(self.press(chords)),
+            Request::Action { name } => {
+                let action = Action::named(name).ok_or(format!("there is no action \"{name}\""));
+                automation::Reply::Done(
+                    action
+                        .and_then(|action| self.perform(action))
+                        .map(|()| String::new()),
+                )
             }
-            None => automation::Reply::Done(Err("there is no window yet".into())),
+            request => match self.tabs.first_mut() {
+                Some(open) => {
+                    // SAFETY: the view of a window that is open, on the main thread.
+                    let background = view_of(&open.window)
+                        .and_then(|view| unsafe { platform::window_background(view) });
+                    automation::answer(&open.window, &mut open.tab, background, request)
+                }
+                None => automation::Reply::Done(Err("there is no window yet".into())),
+            },
         };
         let _ = call.reply.send(reply);
+    }
+
+    /// Presses keys named like shortcuts, as a US keyboard would, so that shortcuts
+    /// apply.
+    #[cfg(feature = "automation")]
+    fn press(&mut self, chords: &[String]) -> Result<String, String> {
+        for chord in chords {
+            let (mods, key) = termy::input::parse_chord(chord)?;
+            let input = termy::input::KeyInput::press(key, mods);
+            let open = self.tabs.first_mut().ok_or("there is no window yet")?;
+            if let Some(action) = open.tab.key(input) {
+                self.perform(action)?;
+            }
+        }
+        Ok(String::new())
     }
 
     /// After the event loop: every program left is hung up, and nothing is waited
@@ -400,11 +466,48 @@ impl ApplicationHandler<UserEvent> for App {
             self.close(event_loop, id);
             return;
         }
+        if let WindowEvent::ModifiersChanged(modifiers) = &event {
+            self.modifiers(modifiers);
+            return;
+        }
         let hidden = self.hidden;
+        let (mods, option_is_alt) = (self.mods, self.option_is_alt());
         let Some(open) = self.tabs.get_mut(&id) else {
             return;
         };
         match event {
+            // Keys held down when the window got the keyboard were not pressed here.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let unmodified = event.key_without_modifiers();
+                let parts = KeyParts {
+                    logical: &event.logical_key,
+                    unmodified: &unmodified,
+                    text: event.text.as_deref(),
+                    location: event.location,
+                    physical: event.physical_key,
+                    pressed: event.state == ElementState::Pressed,
+                    repeat: event.repeat,
+                    option_is_alt,
+                };
+                let action = key_input(&parts, mods).and_then(|input| open.tab.key(input));
+                if let Some(action) = action {
+                    // A shortcut the app has nothing for yet does nothing.
+                    let _ = self.perform(action);
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => open.tab.text_typed(&text),
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                open.tab.composing(&text);
+                let (left, top, width, height) = open.tab.cursor_rect();
+                open.window.set_ime_cursor_area(
+                    PhysicalPosition::new(left, top),
+                    PhysicalSize::new(width, height),
+                );
+            }
             WindowEvent::Resized(size) => {
                 let scale = open.window.scale_factor();
                 open.tab.resized((size.width, size.height), scale);

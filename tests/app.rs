@@ -508,3 +508,165 @@ fn an_argument_that_is_not_one_is_said() {
     assert!(version.stderr.is_empty());
     assert!(!folder.exists(), "the arguments were not read alone");
 }
+
+/// A program that shows each byte it is sent, as `cat -v` writes it.
+const SHOWN: [&str; 3] = ["/bin/sh", "-c", "stty raw -echo; printf ready; exec cat -v"];
+
+/// A key event made as macOS makes one, given to the window: down, or up.
+fn ns_key(code: u16, chars: &str, plain: &str, mods: &str, up: bool, repeat: bool) -> Request {
+    Request::NsKey {
+        code,
+        chars: chars.into(),
+        plain: plain.into(),
+        mods: mods.into(),
+        up,
+        repeat,
+    }
+}
+
+/// A key pressed and let go. `code` is the Mac's virtual key code.
+fn tap(app: &App, code: u16, chars: &str, plain: &str, mods: &str) {
+    for up in [false, true] {
+        app.ok(&ns_key(code, chars, plain, mods, up, false));
+    }
+}
+
+/// The Mac's virtual key codes the tests type with.
+mod code {
+    pub const A: u16 = 0;
+    pub const S: u16 = 1;
+    pub const G: u16 = 5;
+    pub const Z: u16 = 6;
+    pub const X: u16 = 7;
+    pub const C: u16 = 8;
+    pub const V: u16 = 9;
+    pub const RETURN: u16 = 36;
+    pub const L: u16 = 37;
+    pub const BACKSPACE: u16 = 51;
+    pub const LEFT: u16 = 123;
+    pub const RIGHT: u16 = 124;
+}
+
+const LEFT: &str = "\u{f702}";
+const RIGHT: &str = "\u{f703}";
+
+#[test]
+fn typed_keys_reach_the_program() {
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    tap(&app, code::L, "l", "l", "");
+    tap(&app, code::S, "s", "s", "");
+    tap(&app, code::RETURN, "\r", "\r", "");
+    app.wait(r"^readyls\^M$");
+}
+
+#[test]
+fn control_and_option_do_what_they_do_on_a_mac() {
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    tap(&app, code::C, "\u{3}", "c", "ctrl");
+    tap(&app, code::V, "\u{16}", "v", "ctrl");
+    // Option types a character of its own.
+    tap(&app, code::G, "©", "g", "alt");
+    tap(&app, code::A, "A", "A", "shift");
+    // In a UTF-8 locale `cat -v` shows © as it is.
+    app.wait(r"^ready\^C\^V©A$");
+}
+
+#[test]
+fn editing_shortcuts_send_what_readline_wants() {
+    // `cat -vet` also shows where a line feed was, as `$`.
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "stty raw -echo; printf ready; exec cat -vet",
+        ],
+    );
+    app.wait("ready");
+    tap(&app, code::LEFT, LEFT, LEFT, "alt");
+    tap(&app, code::RIGHT, RIGHT, RIGHT, "alt");
+    tap(&app, code::LEFT, LEFT, LEFT, "cmd");
+    tap(&app, code::RIGHT, RIGHT, RIGHT, "cmd");
+    tap(&app, code::BACKSPACE, "\u{7f}", "\u{7f}", "alt");
+    tap(&app, code::BACKSPACE, "\u{7f}", "\u{7f}", "cmd");
+    tap(&app, code::RETURN, "\r", "\r", "shift");
+    app.wait(r"^ready\^\[b\^\[f\^A\^E\^\[\^\?\^U\$$");
+}
+
+#[test]
+fn the_keyboard_protocol_is_spoken_when_asked() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[>1u'; stty raw -echo; printf ready; exec cat -v",
+        ],
+    );
+    app.wait("ready");
+    tap(&app, code::RETURN, "\r", "\r", "shift");
+    app.wait(r"^ready\^\[\[13;2u$");
+
+    // Key releases too.
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[>3u'; stty raw -echo; printf ready; exec cat -v",
+        ],
+    );
+    app.wait("ready");
+    tap(&app, code::A, "a", "a", "");
+    app.wait(r"^readya\^\[\[97;1:3u$");
+}
+
+#[test]
+fn a_held_key_repeats() {
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    app.ok(&ns_key(code::A, "a", "a", "", false, false));
+    for _ in 0..3 {
+        app.ok(&ns_key(code::A, "a", "a", "", false, true));
+    }
+    app.ok(&ns_key(code::A, "a", "a", "", true, false));
+    app.wait("^readyaaaa$");
+}
+
+#[test]
+fn a_shortcut_from_the_config_wins() {
+    let config = "[keys.bindings]\n\"ctrl+shift+x\" = { send = \"hi\" }\n\"cmd+left\" = \"none\"\n";
+    let app = App::start(Some(config), &SHOWN);
+    app.wait("ready");
+    tap(&app, code::X, "\u{18}", "X", "ctrl+shift");
+    // No longer a shortcut: Cmd+Left goes to the program as the encoder has it,
+    // which is not at all without the keyboard protocol.
+    tap(&app, code::LEFT, LEFT, LEFT, "cmd");
+    tap(&app, code::Z, "z", "z", "");
+    app.wait("^readyhiz$");
+}
+
+#[test]
+fn keys_named_on_the_socket_go_through_the_shortcuts() {
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    app.ok(&Request::Key {
+        chords: vec!["cmd+left".into(), "ctrl+c".into(), "a".into()],
+    });
+    app.wait(r"^ready\^A\^Ca$");
+    let unknown = app.ask(&Request::Action { name: "fly".into() });
+    assert!(!unknown.ok && unknown.output.contains("fly"), "{unknown:?}");
+}
+
+#[test]
+fn option_can_be_alt() {
+    let app = App::start(Some("[keys]\noption_as_alt = \"both\"\n"), &SHOWN);
+    app.wait("ready");
+    // As the keyboard has it: Option+G types ©, which winit takes back for Alt.
+    tap(&app, code::G, "©", "g", "alt");
+    // With Shift too: Alt with the shifted character.
+    tap(&app, 18, "⁄", "!", "shift+alt");
+    app.wait(r"^ready\^\[g\^\[!$");
+}

@@ -11,9 +11,13 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use objc2::msg_send;
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
+use objc2_foundation::{NSPoint, NSString};
 use serde_json::{Value, json};
 use termy::config::Rgb;
 use termy::control::{EventLog, Listener, Request, answer_session};
+use termy::input::{Mods, parse_mods};
 use termy::render::write_png;
 use termy::session::{EventSink, Mailbox, Session, SessionEvent};
 use winit::dpi::PhysicalSize;
@@ -154,14 +158,81 @@ pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: 
         }
         // The socket's thread ends the app once the answer is on its way.
         Request::Kill => Reply::Done(Ok(String::new())),
-        Request::Key { .. }
-        | Request::Paste { .. }
+        Request::NsKey {
+            code,
+            chars,
+            plain,
+            mods,
+            up,
+            repeat,
+        } => Reply::Done(send_key(window, *code, chars, plain, mods, *up, *repeat)),
+        // Answered where the app's actions are.
+        Request::Key { .. } | Request::Action { .. } => Reply::Done(Err("not here".into())),
+        Request::Paste { .. }
         | Request::Mouse { .. }
-        | Request::NsKey { .. }
-        | Request::Action { .. }
         | Request::Clipboard { .. }
         | Request::Wheel { .. } => Reply::Done(Err("not yet".into())),
     }
+}
+
+/// Makes a key event as macOS makes one and gives it to the window's view, which
+/// takes it as it takes the keyboard's: winit, the key table, the shortcuts and the
+/// encoder all have their say.
+fn send_key(
+    window: &Window,
+    code: u16,
+    chars: &str,
+    plain: &str,
+    mods: &str,
+    up: bool,
+    repeat: bool,
+) -> Result<String, String> {
+    let mods = parse_mods(mods)?;
+    let view = super::view_of(window).ok_or("the window has no view")?;
+    let mut flags = NSEventModifierFlags::empty();
+    for (held, flag) in [
+        (Mods::SHIFT, NSEventModifierFlags::NSEventModifierFlagShift),
+        (Mods::CTRL, NSEventModifierFlags::NSEventModifierFlagControl),
+        (Mods::ALT, NSEventModifierFlags::NSEventModifierFlagOption),
+        (
+            Mods::SUPER,
+            NSEventModifierFlags::NSEventModifierFlagCommand,
+        ),
+    ] {
+        if mods.contains(held) {
+            flags |= flag;
+        }
+    }
+    let kind = if up {
+        NSEventType::KeyUp
+    } else {
+        NSEventType::KeyDown
+    };
+    // SAFETY: the view of a window that is open, on the main thread; the event is
+    // made of plain values and given to the view as AppKit gives it one.
+    unsafe {
+        let view: &NSView = view.cast::<NSView>().as_ref();
+        let number = view.window().map_or(0, |window| window.windowNumber());
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            number,
+            None,
+            &NSString::from_str(chars),
+            &NSString::from_str(plain),
+            repeat,
+            code,
+        )
+        .ok_or("AppKit made no such key event")?;
+        if up {
+            let _: () = msg_send![view, keyUp: &*event];
+        } else {
+            let _: () = msg_send![view, keyDown: &*event];
+        }
+    }
+    Ok(String::new())
 }
 
 fn window_json(window: &Window, tab: &Tab, background: Option<Rgb>) -> Value {

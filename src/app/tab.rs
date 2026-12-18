@@ -1,17 +1,21 @@
 //! One window's terminal: its session, what it is drawn with, and when it is drawn.
 //! No winit type is named here, so all of it can be tested without a window.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use termy::config::Config;
-use termy::input::bindings::Bindings;
+use termy::input::{Action, Bindings, Key, KeyAction, KeyInput, encode_key};
 use termy::platform::Layer;
 use termy::pty::PtySize;
 use termy::render::{Geometry, Image, Renderer, View};
-use termy::session::{Mailbox, Session, Snapshot};
+use termy::session::snapshot::{Cell, CellFlags, Underline};
+use termy::session::{Mailbox, Scroll, Session, Snapshot, ViewPoint};
+use unicode_width::UnicodeWidthChar;
 
 use super::renderers::Renderers;
 
@@ -54,7 +58,7 @@ pub struct Tab {
     mailbox: Arc<Mailbox>,
     renderers: Rc<Renderers>,
     renderer: Rc<RefCell<Renderer>>,
-    _bindings: Rc<Bindings>,
+    bindings: Rc<Bindings>,
     _config: Rc<Config>,
     layer: Layer,
     /// The screen as it was last drawn.
@@ -74,6 +78,10 @@ pub struct Tab {
     /// The titles the program set: the window's, and the tab's.
     title: Option<String>,
     tab_title: Option<String>,
+    /// What an input method is putting together.
+    composing: Option<String>,
+    /// Keys held down that a shortcut took: their letting go is the shortcut's too.
+    taken: HashSet<Key>,
 }
 
 impl Tab {
@@ -97,7 +105,7 @@ impl Tab {
             mailbox,
             renderers,
             renderer,
-            _bindings: bindings,
+            bindings,
             _config: config,
             layer,
             snapshot: Snapshot::default(),
@@ -112,6 +120,8 @@ impl Tab {
             frames: 0,
             title: None,
             tab_title: None,
+            composing: None,
+            taken: HashSet::new(),
         };
         tab.fit();
         Ok(tab)
@@ -165,14 +175,17 @@ impl Tab {
         };
         let view = self.view();
         let mut renderer = self.renderer.borrow_mut();
-        let Some(commands) = renderer.draw(&self.snapshot, view, &drawable.texture()) else {
+        let Some(commands) = renderer.draw(&self.shown(), view, &drawable.texture()) else {
+            drop(renderer);
             self.wanted = false;
             return Frame::Nothing;
         };
         drawable.present(&commands);
         // Characters drawn for the first time can be left out for want of time: the
         // next frame draws them.
-        self.wanted = renderer.unfinished();
+        let unfinished = renderer.unfinished();
+        drop(renderer);
+        self.wanted = unfinished;
         self.last = Some(now);
         self.frames += 1;
         Frame::Drawn
@@ -216,6 +229,76 @@ impl Tab {
         self.refresh = interval;
     }
 
+    /// A key: a shortcut wins, and what it sends is written here; a shortcut's
+    /// action that is not the tab's to do is given back. Any other key goes to the
+    /// program as the program asked for keys, and the view goes back to the bottom.
+    pub fn key(&mut self, input: KeyInput) -> Option<Action> {
+        if input.action == KeyAction::Release {
+            if self.taken.remove(&input.key) {
+                return None;
+            }
+        } else if let Some(action) = self.bindings.get(input.mods, input.key).cloned() {
+            self.taken.insert(input.key);
+            return match action {
+                Action::Send(bytes) => {
+                    self.type_in(bytes);
+                    None
+                }
+                action => Some(action),
+            };
+        }
+        let bytes = encode_key(&input, self.session.modes().keys)?;
+        self.type_in(bytes);
+        None
+    }
+
+    /// Writes what was typed, and goes back to the bottom to show what it does.
+    fn type_in(&mut self, bytes: Vec<u8>) {
+        self.session.write(bytes);
+        self.session.scroll(Scroll::Bottom);
+        if self.snapshot.scrolled_back > 0 {
+            self.wanted = true;
+        }
+    }
+
+    /// Text an input method put together: it goes to the program as it is.
+    pub fn text_typed(&mut self, text: &str) {
+        self.type_in(text.as_bytes().to_vec());
+    }
+
+    /// What an input method is putting together: it is shown at the cursor,
+    /// underlined, and typed when it is done. Empty ends it.
+    pub fn composing(&mut self, text: &str) {
+        self.composing = Some(text.to_owned()).filter(|text| !text.is_empty());
+        self.wanted = true;
+    }
+
+    /// Where the input method's window goes: the cursor's cell, in pixels from the
+    /// top left of the drawing area (left, top, width, height).
+    pub fn cursor_rect(&self) -> (u32, u32, u32, u32) {
+        let at = self
+            .shown()
+            .cursor
+            .map_or(ViewPoint { row: 0, col: 0 }, |cursor| ViewPoint {
+                row: cursor.row,
+                col: cursor.col,
+            });
+        self.geometry().cell_rect(at)
+    }
+
+    /// The screen as the window shows it: the snapshot, with what is being composed
+    /// over it.
+    fn shown(&self) -> Cow<'_, Snapshot> {
+        match &self.composing {
+            Some(text) => {
+                let mut shown = self.snapshot.clone();
+                compose(&mut shown, text);
+                Cow::Owned(shown)
+            }
+            None => Cow::Borrowed(&self.snapshot),
+        }
+    }
+
     /// How the screen is drawn: the cursor full while the window has the keyboard.
     fn view(&self) -> View {
         View {
@@ -250,7 +333,7 @@ impl Tab {
             self.wanted = true;
         }
         let view = self.view();
-        self.renderer.borrow_mut().image(&self.snapshot, view)
+        self.renderer.borrow_mut().image(&self.shown(), view)
     }
 
     /// The program's grid: columns and rows.
@@ -314,6 +397,47 @@ pub fn clean_title(tab_title: Option<&str>, title: Option<&str>) -> String {
         .map(clean)
         .find(|title| !title.trim().is_empty())
         .unwrap_or_else(|| "termy".into())
+}
+
+/// Writes `text` into the cells from the cursor, underlined, in the colors of the
+/// screen, and puts the cursor after it. What does not fit the line is left out; with
+/// no cursor shown there is nowhere to put it.
+fn compose(screen: &mut Snapshot, text: &str) {
+    let Some(mut cursor) = screen.cursor else {
+        return;
+    };
+    let mut col = cursor.col;
+    for c in text.chars() {
+        let width = c.width().unwrap_or(0);
+        let at = cursor.row * screen.cols + col;
+        if width == 0 || col + width > screen.cols || at + width > screen.cells.len() {
+            continue;
+        }
+        let cell = Cell {
+            c,
+            fg: screen.foreground,
+            bg: screen.background,
+            flags: if width == 2 {
+                CellFlags::WIDE
+            } else {
+                CellFlags::empty()
+            },
+            underline: Underline::Single,
+            underline_color: None,
+            cluster: 0,
+        };
+        screen.cells[at] = cell;
+        if width == 2 {
+            screen.cells[at + 1] = Cell {
+                c: ' ',
+                flags: CellFlags::WIDE_SPACER,
+                ..cell
+            };
+        }
+        col += width;
+    }
+    cursor.col = col.min(screen.cols.saturating_sub(1));
+    screen.cursor = Some(cursor);
 }
 
 /// Whether `c` sets the direction text is laid out in: a title could show other
@@ -578,6 +702,165 @@ mod tests {
         while !changes.close {
             changes = rig.news();
         }
+    }
+
+    /// A file that a program writes what it reads into.
+    fn record_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("termy-test-{name}-{}", std::process::id()))
+    }
+
+    /// Waits until `file` holds `bytes` bytes, and a moment more for any that would
+    /// follow, and says what it holds.
+    fn recorded(file: &std::path::Path, bytes: usize) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read(file).unwrap_or_default().len() < bytes && Instant::now() < deadline {
+            std::thread::sleep(ms(10));
+        }
+        std::thread::sleep(ms(100));
+        std::fs::read(file).unwrap_or_default()
+    }
+
+    #[test]
+    fn no_key_is_sent_twice_or_lost() {
+        let file = record_file("keys");
+        let script = format!(
+            "stty raw -echo; printf ready; exec cat > '{}'",
+            file.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("ready");
+        let bindings = Bindings::new(&config().keys).unwrap();
+        let mode = rig.tab.session().modes().keys;
+        let mut expected = Vec::new();
+        for row in super::super::keymap::tests::table() {
+            let Some(input) = row.expected else {
+                continue;
+            };
+            let shortcut = Some(&input)
+                .filter(|input| input.action != termy::input::KeyAction::Release)
+                .and_then(|input| bindings.get(input.mods, input.key));
+            let (sends, returned) = match shortcut {
+                Some(Action::Send(bytes)) => (Some(bytes.clone()), None),
+                Some(action) => (None, Some(action.clone())),
+                None => (termy::input::encode_key(&input, mode), None),
+            };
+            expected.extend(sends.unwrap_or_default());
+            assert_eq!(rig.tab.key(input), returned, "{}", row.name);
+        }
+        assert!(!expected.is_empty());
+        let held = recorded(&file, expected.len());
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            String::from_utf8_lossy(&held),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+
+    #[test]
+    fn composed_text_is_typed_once() {
+        let file = record_file("composed");
+        let script = format!(
+            "stty raw -echo; printf ready; exec cat > '{}'",
+            file.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("ready");
+        let (cols, rows) = rig.tab.grid();
+        let config = config();
+        let (mut renderer, _) = Renderer::new(&config, 1.0).unwrap();
+        let unfocused = View {
+            cursor_shown: true,
+            focused: false,
+        };
+        let mut picture_of = |bytes: &str| {
+            let palette = termy::session::palette::Palette::from_config(&config.colors);
+            let screen = termy::session::replay_snapshot(
+                bytes.as_bytes(),
+                cols,
+                rows,
+                0,
+                &palette,
+                config.cursor,
+            );
+            renderer.image(&screen, unfocused).unwrap().bgra
+        };
+
+        // The accent waits, underlined, where it will be typed.
+        rig.tab.composing("´");
+        let shown = rig.tab.picture().unwrap().bgra;
+        assert!(
+            shown == picture_of("ready\u{1b}[4m´\u{1b}[24m"),
+            "not shown at the cursor"
+        );
+        let (left, top, width, height) = rig.tab.cursor_rect();
+        let geometry = rig.tab.geometry();
+        assert_eq!(
+            (left, top, width, height),
+            (
+                geometry.padding.0 + 6 * geometry.cell.0,
+                geometry.padding.1,
+                geometry.cell.0,
+                geometry.cell.1
+            )
+        );
+        // Done: typed once, and no longer shown.
+        rig.tab.text_typed("é");
+        rig.tab.composing("");
+        assert!(
+            rig.tab.picture().unwrap().bgra == picture_of("ready"),
+            "still shown"
+        );
+        let held = recorded(&file, "é".len());
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(String::from_utf8_lossy(&held), "é");
+    }
+
+    #[test]
+    fn a_shortcut_takes_its_key_up_too() {
+        // Key releases are reported (keyboard protocol flags 1 and 2).
+        let file = record_file("key-up");
+        let script = format!(
+            r"printf '\033[>3u'; stty raw -echo; printf ready; exec cat > '{}'",
+            file.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("ready");
+        let cmd_v = |action| KeyInput {
+            action,
+            ..KeyInput::press(Key::Char('v'), termy::input::Mods::SUPER)
+        };
+        assert_eq!(rig.tab.key(cmd_v(KeyAction::Press)), Some(Action::Paste));
+        assert_eq!(rig.tab.key(cmd_v(KeyAction::Release)), None);
+        // A key no shortcut took is let go as the protocol says.
+        let a = |action| KeyInput {
+            action,
+            ..KeyInput::press(Key::Char('a'), termy::input::Mods::empty())
+        };
+        rig.tab.key(a(KeyAction::Press));
+        rig.tab.key(a(KeyAction::Release));
+        let held = recorded(&file, "a\u{1b}[97;1:3u".len());
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(String::from_utf8_lossy(&held), "a\u{1b}[97;1:3u");
+    }
+
+    #[test]
+    fn typing_returns_to_the_bottom() {
+        let mut rig = rig("seq 1 200; stty raw -echo; exec cat > /dev/null", SIZE);
+        rig.shows("200");
+        rig.tab.session().scroll(termy::session::Scroll::Lines(10));
+        let mut now = Instant::now();
+        assert_eq!(rig.tab.frame(now), Frame::Drawn);
+        assert_eq!(rig.tab.scrolled_back(), 10);
+        let key = |c| KeyInput::press(termy::input::Key::Char(c), termy::input::Mods::empty());
+        assert_eq!(rig.tab.key(key('a')), None);
+        now += Duration::from_secs(1);
+        assert_eq!(rig.tab.frame(now), Frame::Drawn);
+        assert_eq!(rig.tab.scrolled_back(), 0);
+        // At the bottom already, a key that the program shows nothing for asks for
+        // no frame.
+        rig.tab.key(key('b'));
+        now += Duration::from_secs(1);
+        assert_eq!(rig.tab.frame(now), Frame::Nothing);
     }
 
     #[test]
