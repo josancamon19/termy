@@ -1,3 +1,1206 @@
 //! One terminal session: a program on a pseudo-terminal and the screen it draws on.
+//!
+//! A session owns the terminal engine and two threads. The reader takes the program's
+//! output, feeds the engine and the [`osc_tap`], answers the program's queries and reports
+//! what happened as [`SessionEvent`]s. The writer ([`PtyWriter`]) delivers input. This is
+//! the only module that names engine types in its API.
 
 pub mod osc_tap;
+pub mod palette;
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event, EventListener, VoidListener, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as EngineConfig, Osc52, TermMode};
+use alacritty_terminal::vte::ansi::{self, Processor};
+
+use self::osc_tap::{OscTap, TapEvent};
+use self::palette::Palette;
+use crate::input::keys::{KeyMode, KittyFlags};
+use crate::input::mouse::MouseMode;
+use crate::pty::{self, Pty, PtySize, PtyWriter, SpawnOptions};
+
+/// Output is read and parsed this much at a time. The engine is locked for one such
+/// piece, so this bounds how long drawing can wait for parsing.
+const BATCH: usize = 64 * 1024;
+
+/// The engine allocates every cell of the screen, so sizes are kept within what a
+/// display can show: the smallest type on the largest display is well inside this.
+const MAX_COLS: u16 = 2000;
+const MAX_ROWS: u16 = 1000;
+
+/// How long dropping a session waits for its program to be gone.
+const DROP_WAIT: Duration = Duration::from_millis(200);
+
+/// How long a dropped session's program keeps its terminal after the hang-up.
+const CLOSING_GRACE: Duration = Duration::from_secs(1);
+
+/// What a session reports to its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// The screen changed and should be drawn again.
+    Wake,
+    /// The window title the program set; `None` for "back to the default".
+    Title(Option<String>),
+    /// A short title for the tab. Empty means the program took it back.
+    TabTitle(String),
+    /// The directory the shell says it is in.
+    WorkingDirectory(String),
+    /// The program rang the bell. A burst of bells is reported once.
+    Bell,
+    /// The program asked for the user's attention, with a message if it gave one.
+    Attention(Option<String>),
+    /// The program wants this text on the clipboard.
+    ClipboardStore(String),
+    /// The program changed whether the cursor blinks.
+    CursorBlinkingChange,
+    /// The program has exited with this code. All of its output is on the screen.
+    Exited(i32),
+}
+
+/// Where a session sends its events.
+///
+/// `send` is called from the session's own threads, sometimes while the engine is
+/// locked. It must hand the event over and return: never wait, never lock the engine.
+pub trait EventSink: Send + Sync + 'static {
+    fn send(&self, event: SessionEvent);
+}
+
+impl EventSink for mpsc::Sender<SessionEvent> {
+    fn send(&self, event: SessionEvent) {
+        // The receiver being gone only means nobody is listening any more.
+        let _ = mpsc::Sender::send(self, event);
+    }
+}
+
+/// How to start a session.
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    pub spawn: SpawnOptions,
+    /// Lines of scrollback to keep.
+    pub scrollback: usize,
+    pub palette: Palette,
+    /// How many of the most recent output bytes to keep for [`Session::take_raw`];
+    /// 0 keeps none.
+    pub capture_raw: usize,
+}
+
+/// The modes the running program has set, as the input encoders need them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modes {
+    pub alt_screen: bool,
+    pub bracketed_paste: bool,
+    pub focus_events: bool,
+    /// On the alternate screen, the scroll wheel sends arrow keys.
+    pub alternate_scroll: bool,
+    pub show_cursor: bool,
+    pub keys: KeyMode,
+    pub mouse: MouseMode,
+}
+
+/// Where the cursor is on the screen, counted from the top left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub row: usize,
+    pub col: usize,
+    pub visible: bool,
+}
+
+/// The engine, shared between the session's reader and whoever draws the screen.
+pub type SharedTerm = Arc<FairMutex<Term<Listener>>>;
+
+/// Receives what the engine reports while it parses output. It is part of the API
+/// only because [`SharedTerm`] has to name it.
+pub struct Listener {
+    sink: Arc<dyn EventSink>,
+    outbox: Arc<Outbox>,
+}
+
+/// What parsing left for the reader to act on once a piece of output is parsed.
+#[derive(Default)]
+struct Outbox {
+    /// Answers to the program's queries, in the order the queries arrived. Programs
+    /// send a color query followed by a device query and take "the device answered
+    /// first" to mean that colors are not supported.
+    replies: Mutex<Vec<Reply>>,
+    bell: AtomicBool,
+}
+
+enum Reply {
+    Text(String),
+    Color(usize, Arc<dyn Fn(ansi::Rgb) -> String + Sync + Send>),
+    PixelSize(Arc<dyn Fn(WindowSize) -> String + Sync + Send>),
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let reply = |reply| lock(&self.outbox.replies).push(reply);
+        match event {
+            Event::PtyWrite(text) => reply(Reply::Text(text)),
+            Event::ColorRequest(index, format) => reply(Reply::Color(index, format)),
+            Event::TextAreaSizeRequest(format) => reply(Reply::PixelSize(format)),
+            Event::Title(title) => {
+                let title = clean(&title);
+                let title = (!title.is_empty()).then_some(title);
+                self.sink.send(SessionEvent::Title(title));
+            }
+            Event::ResetTitle => self.sink.send(SessionEvent::Title(None)),
+            // Random bytes ring the bell every few hundred bytes. The reader reports
+            // it once per piece of output.
+            Event::Bell => self.outbox.bell.store(true, Ordering::Relaxed),
+            // The Mac has one clipboard; a program that addresses the "primary
+            // selection" of other systems means it.
+            Event::ClipboardStore(_, text) => self.sink.send(SessionEvent::ClipboardStore(text)),
+            Event::CursorBlinkingChange => self.sink.send(SessionEvent::CursorBlinkingChange),
+            // Reading the clipboard is refused by the engine's configuration; the rest
+            // is about the engine's own event loop, which Termy does not use.
+            Event::ClipboardLoad(..)
+            | Event::MouseCursorDirty
+            | Event::Wakeup
+            | Event::Exit
+            | Event::ChildExit(_) => {}
+        }
+    }
+}
+
+/// State the session's owner and its reader thread both use.
+struct Shared {
+    size: Mutex<PtySize>,
+    palette: Mutex<Palette>,
+    capture: Mutex<Capture>,
+    /// The program's exit code, once it has exited and has been collected. The program
+    /// is only collected with this locked, so whoever holds the lock and finds `None`
+    /// knows the process still exists under its number.
+    exit: Mutex<Option<i32>>,
+    /// The session is being dropped.
+    closing: AtomicBool,
+    /// A pipe that wakes the reader: the end it watches, and the end written to.
+    wake: (OwnedFd, OwnedFd),
+}
+
+/// Set by the reader thread when it ends, however it ends.
+#[derive(Default)]
+struct Finished {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Finished {
+    /// Waits for the reader to end; `false` if it has not within `limit`.
+    fn wait(&self, limit: Duration) -> bool {
+        let done = lock(&self.done);
+        let (done, _) = self
+            .changed
+            .wait_timeout_while(done, limit, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        *done
+    }
+}
+
+struct MarkFinished(Arc<Finished>);
+
+impl Drop for MarkFinished {
+    fn drop(&mut self) {
+        *lock(&self.0.done) = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// A program running on a terminal of its own.
+pub struct Session {
+    term: SharedTerm,
+    shared: Arc<Shared>,
+    master: Arc<OwnedFd>,
+    writer: PtyWriter,
+    pid: u32,
+    reader: Option<JoinHandle<()>>,
+    finished: Arc<Finished>,
+}
+
+impl Session {
+    /// Starts the program. Events go to `sink` from then on, ending with
+    /// [`SessionEvent::Exited`].
+    pub fn spawn(mut opts: SessionOptions, sink: Arc<dyn EventSink>) -> io::Result<Session> {
+        opts.spawn.size = clamped(opts.spawn.size);
+        let size = opts.spawn.size;
+
+        let outbox = Arc::new(Outbox::default());
+        let listener = Listener {
+            sink: Arc::clone(&sink),
+            outbox: Arc::clone(&outbox),
+        };
+        let engine = Term::new(
+            engine_config(opts.scrollback),
+            &GridSize::of(size),
+            listener,
+        );
+        let term: SharedTerm = Arc::new(FairMutex::new(engine));
+        let shared = Arc::new(Shared {
+            size: Mutex::new(size),
+            palette: Mutex::new(opts.palette),
+            capture: Mutex::new(Capture::new(opts.capture_raw)),
+            exit: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            wake: pty::pipe()?,
+        });
+
+        // The reader thread exists before the program does: if either cannot be
+        // started, nothing is left running without the other.
+        let finished = Arc::new(Finished::default());
+        let mark = MarkFinished(Arc::clone(&finished));
+        let (hand_over, handed) = mpsc::channel::<Reader>();
+        let reader = thread::Builder::new()
+            .name("termy-reader".into())
+            .spawn(move || {
+                let _mark = mark;
+                if let Ok(reader) = handed.recv() {
+                    reader.run();
+                }
+            })?;
+
+        let Pty { master, child } = Pty::spawn(&opts.spawn)?;
+        let pid = child.id();
+        let writer = PtyWriter::new(Arc::clone(&master));
+        let _ = hand_over.send(Reader {
+            term: Arc::clone(&term),
+            shared: Arc::clone(&shared),
+            outbox,
+            sink,
+            master: Arc::clone(&master),
+            writer: writer.clone(),
+            child,
+            parser: Processor::new(),
+            tap: OscTap::default(),
+        });
+
+        Ok(Session {
+            term,
+            shared,
+            master,
+            writer,
+            pid,
+            reader: Some(reader),
+            finished,
+        })
+    }
+
+    /// Sends input to the program. Returns at once; does nothing once it has exited.
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        self.writer.write(bytes);
+    }
+
+    /// Changes the size of the screen and tells the program. The size is kept between
+    /// 2x1 and 2000x1000 cells; a size equal to the current one does nothing.
+    pub fn resize(&self, size: PtySize) {
+        let size = clamped(size);
+        // The engine first, and the program only while the engine is still locked:
+        // what the program draws for the new size must find the engine at that size.
+        let mut engine = self.term.lock();
+        let mut current = lock(&self.shared.size);
+        if *current == size {
+            return;
+        }
+        engine.resize(GridSize::of(size));
+        *current = size;
+        drop(current);
+        if let Err(error) = pty::resize(self.master.as_fd(), size) {
+            // Expected once the program has exited.
+            log::debug!("cannot tell the program its new size: {error}");
+        }
+    }
+
+    pub fn size(&self) -> PtySize {
+        *lock(&self.shared.size)
+    }
+
+    pub fn modes(&self) -> Modes {
+        modes_of(*self.term.lock().mode())
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        let engine = self.term.lock();
+        let point = engine.grid().cursor.point;
+        Cursor {
+            row: usize::try_from(point.line.0).unwrap_or(0),
+            col: point.column.0,
+            visible: engine.mode().contains(TermMode::SHOW_CURSOR),
+        }
+    }
+
+    /// The screen as text: its rows joined by `\n`, each without trailing spaces. Rows
+    /// that are empty at the bottom are kept, a tab shows as the columns it spans, and
+    /// scrolling back does not change the answer.
+    pub fn screen_text(&self) -> String {
+        rows_text(&self.term.lock(), false)
+    }
+
+    /// The scrollback followed by the screen, as [`Session::screen_text`] gives it.
+    pub fn history_text(&self) -> String {
+        rows_text(&self.term.lock(), true)
+    }
+
+    /// Replaces the colors reported to programs that ask. Colors a program has set
+    /// for itself stay as it set them.
+    pub fn set_palette(&self, palette: Palette) {
+        *lock(&self.shared.palette) = palette;
+    }
+
+    /// Takes the captured output: the most recent bytes since the last call, as many
+    /// as [`SessionOptions::capture_raw`] allows.
+    pub fn take_raw(&self) -> Vec<u8> {
+        lock(&self.shared.capture).take()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The program's exit code, once it has exited.
+    pub fn exit_code(&self) -> Option<i32> {
+        *lock(&self.shared.exit)
+    }
+
+    pub fn term(&self) -> &SharedTerm {
+        &self.term
+    }
+}
+
+impl Drop for Session {
+    /// Hangs up on the program, as closing a terminal window does, and waits up to
+    /// 200 ms for it to go. A program that takes longer, or ignores the hang-up, is
+    /// seen out in the background: after a second its terminal is taken away.
+    ///
+    /// Events already under way still arrive while this runs; the program's exit can
+    /// be among them.
+    fn drop(&mut self) {
+        self.shared.closing.store(true, Ordering::Release);
+        {
+            // With the lock held the program cannot be collected, so a process number
+            // found uncollected here cannot have passed to some other process.
+            let exit = lock(&self.shared.exit);
+            if exit.is_none() {
+                pty::hangup(self.pid);
+            }
+        }
+        let wake = self.shared.wake.1.as_raw_fd();
+        unsafe { libc::write(wake, [0u8].as_ptr().cast(), 1) };
+
+        if self.finished.wait(DROP_WAIT) {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+}
+
+/// The session's reader thread: everything that happens to the program's output.
+struct Reader {
+    term: SharedTerm,
+    shared: Arc<Shared>,
+    outbox: Arc<Outbox>,
+    sink: Arc<dyn EventSink>,
+    master: Arc<OwnedFd>,
+    writer: PtyWriter,
+    child: Child,
+    parser: Processor,
+    tap: OscTap,
+}
+
+enum Waited {
+    /// The program wrote something, or closed its side of the terminal.
+    Output,
+    /// The time ran out, or the wait was interrupted.
+    Nothing,
+    /// The session is being dropped.
+    Stop,
+}
+
+impl Reader {
+    fn run(mut self) {
+        let mut buffer = vec![0u8; BATCH];
+        loop {
+            if self.shared.closing.load(Ordering::Acquire) {
+                return self.close(&mut buffer);
+            }
+            // A synchronized update that has run out of time is shown as it stands,
+            // also when the program is still writing.
+            let deadline = self.parser.sync_timeout().sync_timeout();
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.end_synchronized_update();
+                continue;
+            }
+            let timeout =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            match self.wait(timeout) {
+                Waited::Stop => return self.close(&mut buffer),
+                Waited::Nothing => {}
+                Waited::Output => {
+                    // Nothing is locked while reading: a read can find the output it
+                    // was promised gone (the program flushed it) and wait for more.
+                    let (filled, ended) = read_available(self.master.as_raw_fd(), &mut buffer);
+                    self.process(&buffer[..filled]);
+                    if ended {
+                        return self.finish();
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait(&self, timeout: Option<Duration>) -> Waited {
+        let watch = |fd: RawFd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [
+            watch(self.master.as_raw_fd()),
+            watch(self.shared.wake.0.as_raw_fd()),
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout.map_or(-1, millis)) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                // Nothing to wait with. Reading still works; it waits by itself.
+                log::error!("cannot wait for the program's output: {error}");
+                return Waited::Output;
+            }
+            return Waited::Nothing;
+        }
+        if fds[1].revents != 0 {
+            Waited::Stop
+        } else if fds[0].revents != 0 {
+            Waited::Output
+        } else {
+            Waited::Nothing
+        }
+    }
+
+    /// Runs one piece of output through the tap and the engine, answers the queries
+    /// in it and reports what it caused.
+    fn process(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut found = Vec::new();
+        self.tap.feed(bytes, &mut found);
+        lock(&self.shared.capture).push(bytes);
+        {
+            let mut engine = self.term.lock();
+            self.parser.advance(&mut *engine, bytes);
+            // Still locked: an answer must describe the engine as the query found it.
+            self.answer(&engine);
+        }
+        for event in found {
+            self.sink.send(match event {
+                TapEvent::Attention(message) => SessionEvent::Attention(message),
+                TapEvent::TabTitle(title) => SessionEvent::TabTitle(title),
+                TapEvent::WorkingDirectory(path) => SessionEvent::WorkingDirectory(path),
+            });
+        }
+        self.ring();
+        // Nothing to draw when all of it went into a synchronized update still open.
+        if bytes.len() > self.parser.sync_bytes_count() {
+            self.sink.send(SessionEvent::Wake);
+        }
+    }
+
+    fn end_synchronized_update(&mut self) {
+        {
+            let mut engine = self.term.lock();
+            self.parser.stop_sync(&mut *engine);
+            self.answer(&engine);
+        }
+        self.ring();
+        self.sink.send(SessionEvent::Wake);
+    }
+
+    fn ring(&self) {
+        if self.outbox.bell.swap(false, Ordering::Relaxed) {
+            self.sink.send(SessionEvent::Bell);
+        }
+    }
+
+    /// Sends the answers that parsing queued, in order and in one piece.
+    fn answer(&self, engine: &Term<Listener>) {
+        let replies = std::mem::take(&mut *lock(&self.outbox.replies));
+        if replies.is_empty() {
+            return;
+        }
+        let mut answer = String::new();
+        for reply in replies {
+            match reply {
+                Reply::Text(text) => answer.push_str(&text),
+                Reply::Color(index, format) => {
+                    // A color the program set for itself, else the configured one.
+                    let set = (index < palette::COUNT).then(|| engine.colors()[index]);
+                    let color = set.flatten().unwrap_or_else(|| {
+                        let color = lock(&self.shared.palette).get(index);
+                        ansi::Rgb {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                        }
+                    });
+                    answer.push_str(&format(color));
+                }
+                Reply::PixelSize(format) => {
+                    answer.push_str(&format(window_size(*lock(&self.shared.size))));
+                }
+            }
+        }
+        self.writer.write(answer.into_bytes());
+    }
+
+    /// The program closed its side of the terminal: it has exited or is about to.
+    fn finish(mut self) {
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            self.end_synchronized_update();
+        }
+        let code = collect(&mut self.child, &self.shared);
+        self.sink.send(SessionEvent::Exited(code));
+    }
+
+    /// The session is being dropped and has hung up on the program: see it out
+    /// without showing or reporting anything more.
+    fn close(self, buffer: &mut [u8]) {
+        let Reader {
+            term,
+            shared,
+            outbox,
+            sink,
+            master,
+            writer,
+            mut child,
+            parser,
+            tap,
+        } = self;
+        // The writer's thread ends, and lets go of the terminal, once nobody can
+        // write any more.
+        drop((term, outbox, sink, writer, parser, tap));
+
+        // Keep reading while the program winds down: it cannot finish exiting while
+        // its terminal holds output nobody has read. A program that ignores the
+        // hang-up loses its terminal when the time is up, which ends it the next
+        // time it reads from it.
+        let deadline = Instant::now() + CLOSING_GRACE;
+        let fd = master.as_raw_fd();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !is_readable(fd, left) {
+                break;
+            }
+            let (_, ended) = read_available(fd, buffer);
+            if ended {
+                break;
+            }
+        }
+        drop(master);
+        collect(&mut child, &shared);
+    }
+}
+
+/// Waits for the program to exit and returns its exit code, leaving it in `shared`.
+///
+/// Call this only when the terminal has been read to its end or closed: a program
+/// cannot finish exiting while its terminal holds output nobody has read.
+fn collect(child: &mut Child, shared: &Shared) -> i32 {
+    // Wait without collecting, then collect with the lock held: see `Shared::exit`.
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let options = libc::WEXITED | libc::WNOWAIT;
+    while unsafe { libc::waitid(libc::P_PID, child.id(), info.as_mut_ptr(), options) } == -1
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
+    let mut exit = lock(&shared.exit);
+    let code = match child.wait() {
+        Ok(status) => pty::exit_code(status),
+        Err(error) => {
+            log::error!("cannot collect the program's exit status: {error}");
+            -1
+        }
+    };
+    *exit = Some(code);
+    code
+}
+
+/// Reads what the terminal has ready, up to a buffer full. The flag says that the
+/// program's side is closed: there will never be more.
+fn read_available(fd: RawFd, buffer: &mut [u8]) -> (usize, bool) {
+    let mut filled = 0;
+    loop {
+        let space = &mut buffer[filled..];
+        let read = unsafe { libc::read(fd, space.as_mut_ptr().cast(), space.len()) };
+        match read {
+            1.. => filled += read as usize,
+            0 => return (filled, true),
+            _ => match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return (filled, false),
+                // Usually EIO: nothing holds the program's side any more.
+                _ => return (filled, true),
+            },
+        }
+        if filled == buffer.len() || !is_readable(fd, Duration::ZERO) {
+            return (filled, false);
+        }
+    }
+}
+
+/// Whether `fd` has something to read, or has been closed at the other end, within
+/// `limit`.
+fn is_readable(fd: RawFd, limit: Duration) -> bool {
+    let mut fds = [libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    unsafe { libc::poll(fds.as_mut_ptr(), 1, millis(limit)) > 0 }
+}
+
+/// A duration as `poll` takes it: whole milliseconds, rounded up so that a wait never
+/// ends before the time it was given.
+fn millis(duration: Duration) -> libc::c_int {
+    libc::c_int::try_from(duration.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX)
+}
+
+/// Locks a mutex whose holders never leave it half-updated, so a panic elsewhere is
+/// no reason to stop using it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The most recent bytes of output, for saving a session to replay it later.
+struct Capture {
+    limit: usize,
+    bytes: VecDeque<u8>,
+}
+
+impl Capture {
+    fn new(limit: usize) -> Capture {
+        Capture {
+            limit,
+            bytes: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let bytes = &bytes[bytes.len().saturating_sub(self.limit)..];
+        let excess = (self.bytes.len() + bytes.len()).saturating_sub(self.limit);
+        self.bytes.drain(..excess);
+        self.bytes.extend(bytes);
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes).into()
+    }
+}
+
+/// The engine's idea of a size: just columns and rows.
+struct GridSize {
+    cols: usize,
+    rows: usize,
+}
+
+impl GridSize {
+    fn of(size: PtySize) -> GridSize {
+        GridSize {
+            cols: size.cols.into(),
+            rows: size.rows.into(),
+        }
+    }
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+fn clamped(size: PtySize) -> PtySize {
+    PtySize {
+        cols: size.cols.clamp(2, MAX_COLS),
+        rows: size.rows.clamp(1, MAX_ROWS),
+        ..size
+    }
+}
+
+/// The size as the engine's reply formatter takes it. The formatter multiplies cells
+/// by pixels in 16 bits, so the pixels are held to what fits.
+fn window_size(size: PtySize) -> WindowSize {
+    WindowSize {
+        num_lines: size.rows,
+        num_cols: size.cols,
+        cell_width: size.cell_width.min(u16::MAX / size.cols.max(1)),
+        cell_height: size.cell_height.min(u16::MAX / size.rows.max(1)),
+    }
+}
+
+fn engine_config(scrollback: usize) -> EngineConfig {
+    EngineConfig {
+        scrolling_history: scrollback,
+        kitty_keyboard: true,
+        // Programs may put text on the clipboard but never read it.
+        osc52: Osc52::OnlyCopy,
+        ..EngineConfig::default()
+    }
+}
+
+fn modes_of(mode: TermMode) -> Modes {
+    let has = |flag| mode.contains(flag);
+    let mut kitty = KittyFlags::empty();
+    kitty.set(
+        KittyFlags::DISAMBIGUATE,
+        has(TermMode::DISAMBIGUATE_ESC_CODES),
+    );
+    kitty.set(KittyFlags::REPORT_EVENTS, has(TermMode::REPORT_EVENT_TYPES));
+    kitty.set(
+        KittyFlags::REPORT_ALTERNATES,
+        has(TermMode::REPORT_ALTERNATE_KEYS),
+    );
+    kitty.set(
+        KittyFlags::REPORT_ALL,
+        has(TermMode::REPORT_ALL_KEYS_AS_ESC),
+    );
+    kitty.set(
+        KittyFlags::REPORT_TEXT,
+        has(TermMode::REPORT_ASSOCIATED_TEXT),
+    );
+    Modes {
+        alt_screen: has(TermMode::ALT_SCREEN),
+        bracketed_paste: has(TermMode::BRACKETED_PASTE),
+        focus_events: has(TermMode::FOCUS_IN_OUT),
+        alternate_scroll: has(TermMode::ALTERNATE_SCROLL),
+        show_cursor: has(TermMode::SHOW_CURSOR),
+        keys: KeyMode {
+            app_cursor: has(TermMode::APP_CURSOR),
+            app_keypad: has(TermMode::APP_KEYPAD),
+            kitty,
+        },
+        // The engine keeps one of its three mouse modes at a time; each of the
+        // stronger ones includes what the weaker ones report.
+        mouse: MouseMode {
+            click: mode.intersects(TermMode::MOUSE_MODE),
+            drag: mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+            motion: has(TermMode::MOUSE_MOTION),
+            sgr: has(TermMode::SGR_MOUSE),
+            utf8: has(TermMode::UTF8_MOUSE),
+        },
+    }
+}
+
+/// A title without control characters: it is shown outside the terminal.
+fn clean(title: &str) -> String {
+    title
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+/// The rows of the screen, and of the scrollback above it if asked, as text.
+fn rows_text<T>(engine: &Term<T>, with_history: bool) -> String {
+    let grid = engine.grid();
+    let first = if with_history {
+        grid.topmost_line().0
+    } else {
+        0
+    };
+    let mut text = String::new();
+    for line in first..=grid.bottommost_line().0 {
+        if line != first {
+            text.push('\n');
+        }
+        let row_start = text.len();
+        let row = &grid[Line(line)];
+        for column in 0..grid.columns() {
+            let cell = &row[Column(column)];
+            // The second half of a wide character, and the gap left before one that
+            // did not fit at the end of a row, hold no text of their own.
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            // The engine remembers a tab in the cell where it started; on the
+            // screen it is the blank columns up to the next stop.
+            text.push(if cell.c == '\t' { ' ' } else { cell.c });
+            text.extend(cell.zerowidth().into_iter().flatten());
+        }
+        text.truncate(row_start + text[row_start..].trim_end_matches(' ').len());
+    }
+    text
+}
+
+/// What the screen and scrollback hold after `bytes`, without a program or a
+/// pseudo-terminal: for checking recorded output against the engine.
+pub fn replay(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> String {
+    let size = clamped(PtySize {
+        cols,
+        rows,
+        cell_width: 0,
+        cell_height: 0,
+    });
+    let mut engine = Term::new(engine_config(scrollback), &GridSize::of(size), VoidListener);
+    let mut parser: Processor = Processor::new();
+    parser.advance(&mut engine, bytes);
+    // What a synchronized update still holds would be shown when its time ran out.
+    parser.stop_sync(&mut engine);
+    rows_text(&engine, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_plain_and_wrapped_text() {
+        assert_eq!(replay(b"hi\r\nthere", 10, 3, 0), "hi\nthere\n");
+        assert_eq!(replay(b"abcdefgh", 4, 2, 0), "abcd\nefgh");
+    }
+
+    #[test]
+    fn replay_scrollback_and_wide_chars() {
+        assert_eq!(replay(b"1\r\n2\r\n3\r\n4", 5, 2, 100), "1\n2\n3\n4");
+        assert_eq!(replay("a\u{4e2d}b".as_bytes(), 10, 1, 0), "a\u{4e2d}b");
+        assert_eq!(replay("e\u{301}x".as_bytes(), 10, 1, 0), "e\u{301}x");
+    }
+
+    #[test]
+    fn replay_alt_screen_is_what_is_visible() {
+        assert_eq!(replay(b"main\x1b[?1049h\x1b[Halt", 10, 1, 0), "alt");
+    }
+
+    #[test]
+    fn replay_keeps_only_as_much_scrollback_as_asked() {
+        assert_eq!(replay(b"1\r\n2\r\n3\r\n4", 5, 2, 1), "2\n3\n4");
+        assert_eq!(replay(b"1\r\n2\r\n3\r\n4", 5, 2, 0), "3\n4");
+    }
+
+    #[test]
+    fn replay_shows_tabs_as_the_columns_they_span() {
+        assert_eq!(replay(b"a\tb", 20, 1, 0), "a       b");
+        assert_eq!(replay(b"\tx\t", 20, 1, 0), "        x");
+    }
+
+    #[test]
+    fn replay_shows_what_an_unfinished_synchronized_update_holds() {
+        assert_eq!(replay(b"a\x1b[?2026hb", 10, 1, 0), "ab");
+    }
+
+    #[test]
+    fn replay_keeps_inner_and_leading_spaces() {
+        assert_eq!(replay(b"  a  b  \r\n\r\n c", 10, 3, 0), "  a  b\n\n c");
+    }
+
+    #[test]
+    fn replay_wide_character_that_does_not_fit_wraps_whole() {
+        // The last column cannot hold half of a wide character; it stays empty.
+        assert_eq!(replay("abc\u{4e2d}".as_bytes(), 4, 2, 0), "abc\n\u{4e2d}");
+    }
+
+    #[test]
+    fn sizes_are_clamped_to_what_the_engine_can_hold() {
+        let size = |cols, rows| PtySize {
+            cols,
+            rows,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        assert_eq!(clamped(size(0, 0)), size(2, 1));
+        assert_eq!(clamped(size(80, 24)), size(80, 24));
+        assert_eq!(clamped(size(u16::MAX, u16::MAX)), size(MAX_COLS, MAX_ROWS));
+        assert_eq!(replay(b"abc", 0, 0, 0), "c");
+    }
+
+    #[test]
+    fn mouse_modes_imply_the_weaker_ones() {
+        let mouse = |mode| modes_of(mode).mouse;
+        let click = mouse(TermMode::MOUSE_REPORT_CLICK);
+        assert!(click.click && !click.drag && !click.motion);
+        let drag = mouse(TermMode::MOUSE_DRAG);
+        assert!(drag.click && drag.drag && !drag.motion);
+        let motion = mouse(TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE);
+        assert!(motion.click && motion.drag && motion.motion && motion.sgr && !motion.utf8);
+        assert!(mouse(TermMode::UTF8_MOUSE).utf8);
+        assert!(!mouse(TermMode::SGR_MOUSE).any());
+    }
+
+    #[test]
+    fn modes_are_read_from_the_engine() {
+        assert_eq!(modes_of(TermMode::empty()), Modes::default());
+        let all = modes_of(
+            TermMode::ALT_SCREEN
+                | TermMode::BRACKETED_PASTE
+                | TermMode::FOCUS_IN_OUT
+                | TermMode::ALTERNATE_SCROLL
+                | TermMode::SHOW_CURSOR
+                | TermMode::APP_CURSOR
+                | TermMode::APP_KEYPAD,
+        );
+        assert!(all.alt_screen && all.bracketed_paste && all.focus_events);
+        assert!(all.alternate_scroll && all.show_cursor);
+        assert!(all.keys.app_cursor && all.keys.app_keypad);
+        assert_eq!(all.keys.kitty, KittyFlags::empty());
+        // A fresh terminal shows its cursor, wraps lines and scrolls the alternate screen.
+        let fresh = modes_of(TermMode::default());
+        assert!(fresh.show_cursor && fresh.alternate_scroll && !fresh.alt_screen);
+    }
+
+    #[test]
+    fn keyboard_flags_are_carried_over_one_by_one() {
+        let kitty = |mode| modes_of(mode).keys.kitty;
+        assert_eq!(
+            kitty(TermMode::DISAMBIGUATE_ESC_CODES),
+            KittyFlags::DISAMBIGUATE
+        );
+        assert_eq!(
+            kitty(TermMode::REPORT_EVENT_TYPES),
+            KittyFlags::REPORT_EVENTS
+        );
+        assert_eq!(
+            kitty(TermMode::REPORT_ALTERNATE_KEYS),
+            KittyFlags::REPORT_ALTERNATES
+        );
+        assert_eq!(
+            kitty(TermMode::REPORT_ALL_KEYS_AS_ESC),
+            KittyFlags::REPORT_ALL
+        );
+        assert_eq!(
+            kitty(TermMode::REPORT_ASSOCIATED_TEXT),
+            KittyFlags::REPORT_TEXT
+        );
+        assert_eq!(kitty(TermMode::KITTY_KEYBOARD_PROTOCOL), KittyFlags::all());
+    }
+
+    #[test]
+    fn capture_keeps_the_most_recent_bytes() {
+        let mut capture = Capture::new(10);
+        capture.push(b"abcdefgh");
+        capture.push(b"ijklmnop");
+        assert_eq!(capture.take(), b"ghijklmnop");
+        assert!(capture.take().is_empty());
+        capture.push(b"0123456789abcdefghij");
+        capture.push(b"k");
+        assert_eq!(capture.take(), b"bcdefghijk");
+
+        let mut off = Capture::new(0);
+        off.push(b"abc");
+        assert!(off.take().is_empty());
+    }
+
+    fn write(end: &OwnedFd, bytes: &[u8]) {
+        let written = unsafe { libc::write(end.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written, bytes.len() as isize);
+    }
+
+    /// A reader that takes its output from a pipe in place of a terminal, to set up
+    /// moments that a real terminal only produces by chance.
+    struct Rig {
+        reader: Reader,
+        term: SharedTerm,
+        events: mpsc::Receiver<SessionEvent>,
+    }
+
+    /// `output` is the end of the pipe to read from; the program is a shell running
+    /// `script`, which the reader collects when the pipe ends.
+    fn rig(output: OwnedFd, script: &str) -> Rig {
+        let size = PtySize {
+            cols: 20,
+            rows: 2,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let (sender, events) = mpsc::channel();
+        let sink: Arc<dyn EventSink> = Arc::new(sender);
+        let outbox = Arc::new(Outbox::default());
+        let listener = Listener {
+            sink: Arc::clone(&sink),
+            outbox: Arc::clone(&outbox),
+        };
+        let engine = Term::new(engine_config(10), &GridSize::of(size), listener);
+        let term: SharedTerm = Arc::new(FairMutex::new(engine));
+        let colors = crate::config::Config::default().colors;
+        let shared = Arc::new(Shared {
+            size: Mutex::new(size),
+            palette: Mutex::new(Palette::from_config(&colors)),
+            capture: Mutex::new(Capture::new(0)),
+            exit: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            wake: pty::pipe().unwrap(),
+        });
+        let (_answers, answer_end) = pty::pipe().unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .spawn()
+            .unwrap();
+        let reader = Reader {
+            term: Arc::clone(&term),
+            shared,
+            outbox,
+            sink,
+            master: Arc::new(output),
+            writer: PtyWriter::new(Arc::new(answer_end)),
+            child,
+            parser: Processor::new(),
+            tap: OscTap::default(),
+        };
+        Rig {
+            reader,
+            term,
+            events,
+        }
+    }
+
+    #[test]
+    fn output_that_comes_together_with_the_end_is_shown_before_the_exit_is_reported() {
+        let (output, program_end) = pty::pipe().unwrap();
+        write(&program_end, b"last words");
+        drop(program_end);
+        let rig = rig(output, "exit 7");
+        rig.reader.run();
+        assert_eq!(rows_text(&rig.term.lock(), false), "last words\n");
+        assert_eq!(
+            rig.events.try_iter().collect::<Vec<_>>(),
+            [SessionEvent::Wake, SessionEvent::Exited(7)]
+        );
+    }
+
+    #[test]
+    fn a_synchronized_update_left_open_at_the_end_is_shown() {
+        let (output, program_end) = pty::pipe().unwrap();
+        write(&program_end, b"\x1b[?2026hheld back");
+        drop(program_end);
+        let rig = rig(output, "exit 0");
+        rig.reader.run();
+        assert_eq!(rows_text(&rig.term.lock(), false), "held back\n");
+        let events: Vec<_> = rig.events.try_iter().collect();
+        assert_eq!(events.last(), Some(&SessionEvent::Exited(0)), "{events:?}");
+        assert_eq!(events[events.len() - 2], SessionEvent::Wake, "{events:?}");
+    }
+
+    #[test]
+    fn nothing_is_redrawn_for_output_a_synchronized_update_holds_back() {
+        let (output, program_end) = pty::pipe().unwrap();
+        let mut rig = rig(output, "exit 0");
+        rig.reader.process(b"\x1b[?2026h");
+        let _ = rig.events.try_iter().count();
+        rig.reader.process(b"held back");
+        assert_eq!(rig.events.try_iter().next(), None);
+        assert_eq!(rows_text(&rig.term.lock(), false), "\n");
+        rig.reader.process(b"\x1b[?2026l");
+        assert_eq!(
+            rig.events.try_iter().collect::<Vec<_>>(),
+            [SessionEvent::Wake]
+        );
+        assert_eq!(rows_text(&rig.term.lock(), false), "held back\n");
+        drop(program_end);
+        rig.reader.run();
+    }
+
+    #[test]
+    fn reading_returns_what_is_ready_without_waiting_for_more() {
+        let (read_end, write_end) = pty::pipe().unwrap();
+        let mut buffer = [0u8; 8];
+        write(&write_end, b"abc");
+        assert_eq!(
+            read_available(read_end.as_raw_fd(), &mut buffer),
+            (3, false)
+        );
+        assert_eq!(&buffer[..3], b"abc");
+        // More than fits is left for the next call.
+        write(&write_end, b"0123456789");
+        assert_eq!(
+            read_available(read_end.as_raw_fd(), &mut buffer),
+            (8, false)
+        );
+        assert_eq!(&buffer, b"01234567");
+        assert_eq!(
+            read_available(read_end.as_raw_fd(), &mut buffer),
+            (2, false)
+        );
+    }
+
+    #[test]
+    fn reading_reports_the_end_together_with_the_last_bytes() {
+        let (read_end, write_end) = pty::pipe().unwrap();
+        let mut buffer = [0u8; 8];
+        write(&write_end, b"last");
+        drop(write_end);
+        assert_eq!(read_available(read_end.as_raw_fd(), &mut buffer), (4, true));
+        assert_eq!(&buffer[..4], b"last");
+        assert_eq!(read_available(read_end.as_raw_fd(), &mut buffer), (0, true));
+    }
+
+    #[test]
+    fn readiness_is_checked_within_the_time_given() {
+        let (read_end, write_end) = pty::pipe().unwrap();
+        let fd = read_end.as_raw_fd();
+        assert!(!is_readable(fd, Duration::ZERO));
+        let started = Instant::now();
+        assert!(!is_readable(fd, Duration::from_millis(30)));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        write(&write_end, b"x");
+        assert!(is_readable(fd, Duration::ZERO));
+        // The other end going away counts: there is an end to read.
+        let (read_end, write_end) = pty::pipe().unwrap();
+        drop(write_end);
+        assert!(is_readable(read_end.as_raw_fd(), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn waits_are_rounded_up_to_whole_milliseconds() {
+        assert_eq!(millis(Duration::ZERO), 0);
+        assert_eq!(millis(Duration::from_micros(1)), 1);
+        assert_eq!(millis(Duration::from_micros(1000)), 1);
+        assert_eq!(millis(Duration::from_micros(1001)), 2);
+        assert_eq!(millis(Duration::from_secs(u64::MAX)), libc::c_int::MAX);
+    }
+
+    #[test]
+    fn titles_lose_control_characters() {
+        assert_eq!(clean("a\u{9b}b\u{7f}c\u{1b}d"), "abcd");
+        assert_eq!(clean("caf\u{e9} \u{2713}"), "caf\u{e9} \u{2713}");
+    }
+
+    #[test]
+    fn pixel_sizes_never_overflow_what_the_engine_multiplies() {
+        let size = PtySize {
+            cols: 2000,
+            rows: 1000,
+            cell_width: 500,
+            cell_height: 900,
+        };
+        let window = window_size(size);
+        assert_eq!((window.num_cols, window.num_lines), (2000, 1000));
+        assert!(window.num_cols.checked_mul(window.cell_width).is_some());
+        assert!(window.num_lines.checked_mul(window.cell_height).is_some());
+        let usual = window_size(PtySize {
+            cols: 80,
+            rows: 24,
+            cell_width: 9,
+            cell_height: 18,
+        });
+        assert_eq!((usual.cell_width, usual.cell_height), (9, 18));
+    }
+}

@@ -251,6 +251,25 @@ pub fn resize(master: BorrowedFd<'_>, size: PtySize) -> io::Result<()> {
     Ok(())
 }
 
+/// A pipe whose two ends are close-on-exec: the end to read from, then the end to write to.
+///
+/// macOS cannot make one in a single step, so this takes its turn with program starts:
+/// a program started between the two steps would inherit both ends for good.
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut ends: [c_int; 2] = [-1; 2];
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let ends = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    for end in [&ends.0, &ends.1] {
+        if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(ends)
+}
+
 /// Sends SIGHUP to the program and everything else in its process group: what a
 /// terminal does when its window closes.
 pub fn hangup(pid: u32) {
@@ -937,6 +956,19 @@ mod tests {
         let (master, slave) = open_pty(sh_opts("").size).unwrap();
         assert!(close_on_exec(master.as_fd()) && close_on_exec(slave.as_fd()));
         assert!(close_on_exec(sh("exit 0").master.as_fd()));
+    }
+
+    #[test]
+    fn pipe_ends_are_close_on_exec_and_connected() {
+        let (read_end, write_end) = pipe().unwrap();
+        for end in [&read_end, &write_end] {
+            let flags = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags != -1 && flags & libc::FD_CLOEXEC != 0);
+        }
+        write_all(write_end.as_fd(), b"x").unwrap();
+        let mut byte = [0u8; 1];
+        let read = unsafe { libc::read(read_end.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        assert_eq!((read, byte), (1, *b"x"));
     }
 
     const MASTER_FLAGS: c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
