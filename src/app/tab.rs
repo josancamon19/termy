@@ -22,6 +22,7 @@ use termy::session::{Mailbox, Scroll, SelectionKind, Session, Side, Snapshot, Vi
 use unicode_width::UnicodeWidthChar;
 
 use super::renderers::Renderers;
+use super::trace;
 
 /// The time between frames when the display's is not known: 60 a second.
 pub const REFRESH: Duration = Duration::from_micros(16_667);
@@ -110,6 +111,9 @@ pub struct Tab {
     cursor_on: bool,
     /// When a blinking cursor shows or hides next.
     blink_at: Option<Instant>,
+    /// When keys are traced: when the key not yet on screen was pressed, and whether
+    /// the program wrote since.
+    traced_key: Option<(Instant, bool)>,
 }
 
 /// The pointer and its buttons.
@@ -185,6 +189,7 @@ impl Tab {
             },
             cursor_on: true,
             blink_at: None,
+            traced_key: None,
         };
         tab.fit();
         Ok(tab)
@@ -196,6 +201,9 @@ impl Tab {
         let mail = self.mailbox.take();
         if mail.redraw || mail.blinking_changed {
             self.wanted = true;
+        }
+        if let Some((_, wrote)) = &mut self.traced_key {
+            *wrote |= mail.redraw;
         }
         let mut retitled = false;
         if let Some(title) = mail.title {
@@ -233,9 +241,11 @@ impl Tab {
             return Frame::Nothing;
         }
         // None to be had: the system is behind. The frame comes a little later.
+        let asked = Instant::now();
         let Some(drawable) = self.layer.next() else {
             return Frame::NotBefore(now + self.refresh);
         };
+        let waited = asked.elapsed();
         let view = self.view();
         let mut renderer = self.renderer.borrow_mut();
         let Some(commands) = renderer.draw(&self.shown(), view, &drawable.texture()) else {
@@ -244,6 +254,10 @@ impl Tab {
             return Frame::Nothing;
         };
         drawable.present(&commands);
+        if let Some((pressed, true)) = self.traced_key {
+            trace::key_shown(pressed.elapsed(), waited);
+            self.traced_key = None;
+        }
         // Characters drawn for the first time can be left out for want of time: the
         // next frame draws them.
         let unfinished = renderer.unfinished();
@@ -371,6 +385,9 @@ impl Tab {
     /// action that is not the tab's to do is given back. Any other key goes to the
     /// program as the program asked for keys, and the view goes back to the bottom.
     pub fn key(&mut self, input: KeyInput) -> Option<Action> {
+        if trace::keys() && input.action != KeyAction::Release && self.traced_key.is_none() {
+            self.traced_key = Some((Instant::now(), false));
+        }
         if input.action == KeyAction::Release {
             if self.taken.remove(&input.key) {
                 return None;

@@ -367,6 +367,73 @@ alone keeps every one, and a program can ask for one 65,535 times in nine bytes.
   keyboard protocol, which Termy speaks.
 - `OSC 9 ; 4` (progress): not mapped to anything.
 
+## In the window
+
+The `termy` app, built with the `automation` feature, was started hidden (`--hidden`: an
+accessory app that is never activated and whose window is never shown) from the environment
+an app opened from the Dock has, with the user's zsh files run through the scratch wrapper
+that keeps history in a scratch file, and with a config path and a pasteboard of its own
+(`TERMY_CONFIG`, `--pasteboard`). It was driven with `termy-probe` over its socket: keys were
+real `NSEvent`s given to the window's view (`ns-key`), so that winit, the key table, the
+shortcuts and the encoder all ran; the mouse and the wheel went through the window's own
+handling (`mouse`, `wheel`); pictures are what the window's renderer draws (`png`).
+Versions: zsh 5.9 with oh-my-zsh, Claude Code 2.1.353, Codex 0.178.0.
+
+### What was checked
+
+- The shell: the prompt, `ls`, `git status`, `ls /dev/fd` and half a command with its
+  suggestion, typed key by key, with the colors of the syntax highlighting, the underlined
+  path and eza's icons. `ls /dev/fd` lists 0, 1, 2 and the descriptor `ls` reads with:
+  nothing of the app (its socket, Metal, AppKit) reaches the shell. A selection across the
+  prompt and the output keeps each color that stands out against the selection's, and the
+  text copied is the text selected.
+- Claude Code, both renderers: the idle screen, letters typed and deleted, Shift+Enter for a
+  second line, a click and the wheel in the full-screen renderer, Cmd+K (nothing, on the
+  alternate screen), a selection with Shift (the program has the mouse), and Ctrl+C twice to
+  leave, after which every mode was the shell's again. The modes were the probe's: the
+  alternate screen, mouse 1000, 1002, 1003 and 1006, keyboard protocol flags 5, bracketed
+  paste and focus reports; the classic renderer the main screen and no mouse.
+- Codex: its update question skipped with Esc, the composer on its shaded band, two lines
+  with Shift+Enter, a selection with Shift, and Ctrl+C to leave. Modes: keyboard protocol
+  flags 7 (with key releases), the mouse, the alternate screen.
+- The cursor while Claude Code redraws: sampled eight times in the 16 ms after each of 30
+  keys, it was never hidden (240 samples), and every picture after typing shows it.
+- Shown, once: three times for two seconds with `--inactive`. The window was visible and drew
+  (two frames each), the app did not become the active one (the front app stayed the same),
+  and it ended cleanly.
+- What belongs to the user: the history file kept its size and date, and a marker typed in
+  the shell reached the scratch history only; the general pasteboard's change count was the
+  same before and after the app's 30 tests; the config folder in the home folder was not
+  made. Nothing was asked of either agent.
+
+Nothing in these checks needed a change in Termy.
+
+### Times
+
+`cargo test --release --all-features --test app -- --ignored --nocapture in_time`, three
+runs on the M1 Max:
+
+| | Median | Worst | Budget (median) |
+|---|---|---|---|
+| First frame, from `main` (`TERMY_TRACE_STARTUP=1`, ten starts) | 111 to 116 ms | 130 to 136 ms | 150 ms |
+| A key to the frame that shows it (`TERMY_TRACE_KEYS=1`, 200 keys into `cat`) | 0.31 ms | 6 to 13 ms | 5 ms |
+| ... of which waiting for a texture to draw into | 0.02 ms | 0.1 to 2.3 ms | |
+
+The first start after a build took 316 ms. A key is timed from its event in the app to the
+commit of the frame that shows what it did; the display's own scan-out is not in it.
+
+### Seen and left as it is
+
+- Blue text on a yellow background (eza's colors for devices) has a contrast of 1.3 to 1 in
+  Termy Dark: Termy draws the colors a program asks for.
+- oh-my-zsh says it is time to update, and Codex offers 0.179.0: neither was updated.
+
+### For the hands-on list
+
+What a test cannot make: the feel of typing; accents and dead keys (an input method gives
+nothing for key events made by hand); the trackpad and the pointer's shape; live resizing;
+full screen; the weight of the text on the 1x display; Cmd+keys meeting the menu first.
+
 ## Notes for later plans
 
 - Drawing: both agents hide and show the cursor on every frame. Codex wraps every frame in

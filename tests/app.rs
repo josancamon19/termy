@@ -1087,3 +1087,92 @@ fn plan_four_actions_do_nothing_yet() {
         (&false.into(), &false.into())
     );
 }
+
+/// The middle value, and the largest.
+fn median_and_worst(mut times: Vec<f64>) -> (f64, f64) {
+    times.sort_by(f64::total_cmp);
+    let middle = times.len() / 2;
+    let median = if times.len() % 2 == 0 {
+        (times[middle - 1] + times[middle]) / 2.0
+    } else {
+        times[middle]
+    };
+    (median, times[times.len() - 1])
+}
+
+#[test]
+#[ignore = "a measurement: cargo test --release --all-features --test app -- --ignored --nocapture in_time"]
+fn the_first_frame_comes_in_time() {
+    let mut times = Vec::new();
+    for _ in 0..10 {
+        let app = App::start_with(
+            None,
+            &[("TERMY_TRACE_STARTUP", "1")],
+            &["/bin/sh", "-c", "sleep 30"],
+        );
+        let said = app.wait_for_stderr("] first frame");
+        let line = said
+            .lines()
+            .find(|line| line.ends_with("] first frame"))
+            .unwrap();
+        let ms: f64 = line
+            .trim_start_matches('[')
+            .split(" ms]")
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        times.push(ms);
+    }
+    let (median, worst) = median_and_worst(times);
+    eprintln!("first frame after main: median {median:.1} ms, worst {worst:.1} ms, over 10 starts");
+    assert!(median <= 150.0, "the first frame came after {median:.1} ms");
+}
+
+#[test]
+#[ignore = "a measurement: cargo test --release --all-features --test app -- --ignored --nocapture in_time"]
+fn a_key_is_on_screen_in_time() {
+    let app = App::start_with(
+        None,
+        &[("TERMY_TRACE_KEYS", "1")],
+        &["/bin/sh", "-c", "printf ready; exec cat"],
+    );
+    app.wait("ready");
+    for _ in 0..200 {
+        tap(&app, code::A, "a", "a", "");
+        // Time for the frame that shows it, so that each key has its own.
+        thread::sleep(Duration::from_millis(15));
+    }
+    let deadline = Instant::now() + PATIENCE;
+    let lines = loop {
+        let said = app.stderr();
+        let lines: Vec<String> = said
+            .lines()
+            .filter(|line| line.starts_with("[key] "))
+            .map(str::to_owned)
+            .collect();
+        if lines.len() >= 200 || Instant::now() >= deadline {
+            break lines;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(lines.len(), 200, "keys traced: {}", lines.len());
+    // `[key] 1.234 ms, 0.012 ms waiting for a drawable`
+    let number = |text: &str| text.trim().parse::<f64>().unwrap();
+    let (mut totals, mut waits) = (Vec::new(), Vec::new());
+    for line in &lines {
+        let rest = line.trim_start_matches("[key] ");
+        let (total, rest) = rest.split_once(" ms, ").unwrap();
+        let (wait, _) = rest.split_once(" ms").unwrap();
+        totals.push(number(total));
+        waits.push(number(wait));
+    }
+    let (median, worst) = median_and_worst(totals);
+    let (wait_median, wait_worst) = median_and_worst(waits);
+    eprintln!(
+        "key to frame on screen: median {median:.2} ms, worst {worst:.2} ms; waiting for a \
+         drawable: median {wait_median:.2} ms, worst {wait_worst:.2} ms; over 200 keys"
+    );
+    assert!(median <= 5.0, "a key took {median:.2} ms to be shown");
+}
