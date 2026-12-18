@@ -1178,6 +1178,31 @@ mod tests {
         assert_eq!(written, bytes.len() as isize);
     }
 
+    /// Waits until nothing holds the other end of a pipe any more. Dropping it is
+    /// not always enough: a program being started anywhere in this process holds a
+    /// copy of every descriptor until it has become that program.
+    fn wait_for_the_end(end: &OwnedFd) {
+        let mut fds = [libc::pollfd {
+            fd: end.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let started = Instant::now();
+        loop {
+            // SAFETY: `fds` is one descriptor to ask about, as the count says.
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, 10) };
+            if fds[0].revents & libc::POLLHUP != 0 {
+                return;
+            }
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_secs(10),
+                "the other end is still held"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// A reader that takes its output from a pipe in place of a terminal, to set up
     /// moments that a real terminal only produces by chance.
     struct Rig {
@@ -1314,6 +1339,7 @@ mod tests {
         let mut buffer = [0u8; 8];
         write(&write_end, b"last");
         drop(write_end);
+        wait_for_the_end(&read_end);
         assert_eq!(read_available(read_end.as_raw_fd(), &mut buffer), (4, true));
         assert_eq!(&buffer[..4], b"last");
         assert_eq!(read_available(read_end.as_raw_fd(), &mut buffer), (0, true));
