@@ -8,6 +8,8 @@ pub mod metal;
 pub mod png;
 pub mod sprite;
 
+use std::time::Duration;
+
 use objc2::rc::Retained;
 
 use crate::config::{Config, Rgb};
@@ -19,6 +21,13 @@ use metal::Gpu;
 
 pub use metal::{CommandBuffer, Device, Image, Texture};
 pub use png::write_png;
+
+/// How long a frame drawn for a window takes at most over the pictures of
+/// characters it has not drawn before: see [`Renderer::draw`]. A screen of a
+/// few hundred different characters is made in less, so most are whole in their
+/// first frame; a frame that takes this long as well as its usual time still
+/// comes a hundred times a second.
+pub const NEW_PICTURES: Duration = Duration::from_millis(8);
 
 /// What a window adds to what a screen shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +101,7 @@ impl Renderer {
     /// The picture of a screen. `Err` says in a sentence why there is none: the
     /// screen is larger than a picture can be, or the GPU did not draw.
     pub fn image(&mut self, snapshot: &Snapshot, view: View) -> Result<Image, String> {
-        self.prepare(snapshot, view);
+        self.prepare(snapshot, view, None);
         self.gpu.render(&self.frame)
     }
 
@@ -104,18 +113,32 @@ impl Renderer {
     /// The commands are to be committed or dropped before anything else is drawn:
     /// see [`Gpu::encode`]. `None` when `target` is no such texture, or the GPU
     /// takes no commands.
+    ///
+    /// A character that was not drawn before has its picture made first, and a
+    /// program can print every character there is: past [`NEW_PICTURES`] of
+    /// that, the frame leaves out the characters whose pictures are not made yet,
+    /// and [`Renderer::unfinished`] says so. A window draws again then, and so
+    /// stays as quick to answer as it was.
     pub fn draw(
         &mut self,
         snapshot: &Snapshot,
         view: View,
         target: &Texture,
     ) -> Option<Retained<CommandBuffer>> {
-        self.prepare(snapshot, view);
+        self.prepare(snapshot, view, Some(NEW_PICTURES));
         self.gpu.encode(&self.frame, target)
     }
 
-    /// Builds the frame of a screen and gives the GPU the glyphs it needs.
-    fn prepare(&mut self, snapshot: &Snapshot, view: View) {
+    /// Whether the screen drawn last was drawn without some of its characters for
+    /// want of time: drawn again, it shows more of them, and in the end all.
+    /// [`Renderer::image`] takes the time there is and leaves none out.
+    pub fn unfinished(&self) -> bool {
+        self.cache.left_out()
+    }
+
+    /// Builds the frame of a screen and gives the GPU the glyphs it needs. `time`
+    /// is that of [`GlyphCache::give`].
+    fn prepare(&mut self, snapshot: &Snapshot, view: View, time: Option<Duration>) {
         let look = Look {
             metrics: self.metrics(),
             padding: self.padding,
@@ -125,6 +148,7 @@ impl Renderer {
             cursor_shown: view.cursor_shown,
             focused: view.focused,
         };
+        self.cache.give(time);
         settle(&mut self.cache, snapshot, &look, &mut self.frame);
         let uploads = self.cache.take_uploads();
         self.gpu.upload(self.cache.atlas_sizes(), &uploads);

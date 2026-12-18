@@ -123,6 +123,18 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
     let covered = cursor
         .filter(|cursor| look.focused && cursor.style == CursorStyle::Block)
         .map(|cursor| (cursor.row, cursor.col));
+    // The color of the cursor, and of the text on a block.
+    let (cursor_color, on_cursor) = cursor.map_or((look.cursor, look.cursor_text), |at| {
+        let own = snapshot.cursor_color.unwrap_or(look.cursor);
+        let index = at.row.saturating_mul(snapshot.cols).saturating_add(at.col);
+        match snapshot.cells.get(index) {
+            // A cursor of the color its cell is drawn in would not be seen, as on
+            // inverse video with the colors a config has by default: there it has
+            // the color of the cell's text, and the text on it that of the cell.
+            Some(cell) if colors(cell, look.selection).1 == own => colors(cell, look.selection),
+            _ => (own, look.cursor_text),
+        }
+    });
 
     let lines = snapshot.cells.chunks(snapshot.cols).take(snapshot.rows);
     for (row, line) in lines.enumerate() {
@@ -162,7 +174,7 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
             }
 
             let text = match covered {
-                Some(at) if at == (row, col) => rgba(look.cursor_text),
+                Some(at) if at == (row, col) => rgba(on_cursor),
                 _ => rgba(text),
             };
             let x = left(col);
@@ -215,7 +227,7 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
     }
 
     let Some(cursor) = cursor else { return };
-    let color = rgba(snapshot.cursor_color.unwrap_or(look.cursor));
+    let color = rgba(cursor_color);
     let (x, y) = (left(cursor.col), top(cursor.row));
     let (width, height) = (cursor.cells * cell_width, cell_height);
     if !look.focused {
@@ -1235,6 +1247,82 @@ mod tests {
                 [rect(4, 22 - thickness as i16, width, thickness, color)]
             );
         }
+    }
+
+    #[test]
+    fn a_cursor_of_the_color_behind_it_takes_the_color_of_the_text() {
+        // With the colors a config has by default the cursor is as light as the
+        // text, and so is a cell in inverse video behind its text: a cursor of
+        // that color would not be seen on it.
+        let look = Look {
+            cursor: FG,
+            cursor_text: BG,
+            ..look()
+        };
+        let (light, dark) = ([210, 210, 210, 255], [10, 10, 10, 255]);
+        let mut s = screen(80, 24);
+        put(&mut s, 0, 0, 'a').flags = CellFlags::INVERSE;
+        s.cursor = cursor(0, 0, CursorStyle::Block);
+        let (frame, _) = built(&s, &look);
+        assert_eq!(
+            frame.under,
+            [rect(4, 2, 10, 20, FG), rect(4, 2, 10, 20, BG)],
+            "a block of the text's color"
+        );
+        assert_eq!(frame.glyphs[0].color, light, "and on it, of the cell's");
+
+        // The other shapes leave the text as it was.
+        s.cursor = cursor(0, 0, CursorStyle::Beam);
+        let (frame, _) = built(&s, &look);
+        assert_eq!(frame.over, [rect(4, 2, 2, 20, BG)]);
+        assert_eq!(frame.glyphs[0].color, dark);
+        s.cursor = cursor(0, 0, CursorStyle::Underline);
+        assert_eq!(built(&s, &look).0.over, [rect(4, 20, 10, 2, BG)]);
+        let unfocused = Look {
+            focused: false,
+            ..look
+        };
+        let outline = built(&s, &unfocused).0.over;
+        assert_eq!(outline.len(), 4);
+        assert!(outline.iter().all(|line| line.color == dark));
+
+        // It is the color the cell is drawn in that counts: a selected cell is
+        // drawn in the selection's, and a wide character is where it begins.
+        s.cursor = cursor(0, 0, CursorStyle::Block);
+        s.cells[0].flags |= CellFlags::SELECTED;
+        let own = [
+            rect(4, 2, 10, 20, Rgb::new(0, 0, 99)),
+            rect(4, 2, 10, 20, FG),
+        ];
+        assert_eq!(built(&s, &look).0.under, own);
+        let selected = Look {
+            cursor: Rgb::new(0, 0, 99),
+            ..look
+        };
+        let (frame, _) = built(&s, &selected);
+        assert_eq!(frame.under[1], rect(4, 2, 10, 20, BG));
+        assert_eq!(frame.glyphs[0].color, [0, 0, 99, 255]);
+        let mut s = screen(80, 24);
+        put(&mut s, 0, 3, '中').flags = CellFlags::WIDE | CellFlags::INVERSE;
+        put(&mut s, 0, 4, ' ').flags = CellFlags::WIDE_SPACER;
+        s.cursor = cursor(0, 4, CursorStyle::Block);
+        let (frame, _) = built(&s, &look);
+        assert_eq!(frame.under.last(), Some(&rect(34, 2, 20, 20, BG)));
+        assert_eq!(frame.glyphs[0].color, light);
+
+        // A color the program gave the cursor is treated the same.
+        let mut s = screen(80, 24);
+        put(&mut s, 0, 0, 'a').bg = RED;
+        s.cursor = cursor(0, 0, CursorStyle::Block);
+        s.cursor_color = Some(RED);
+        let (frame, _) = built(&s, &look);
+        assert_eq!(frame.under[1], rect(4, 2, 10, 20, FG));
+        assert_eq!(frame.glyphs[0].color, [90, 0, 0, 255]);
+        // Everywhere else the cursor has its own colors.
+        s.cursor_color = None;
+        let (frame, _) = built(&s, &look);
+        assert_eq!(frame.under[1], rect(4, 2, 10, 20, FG));
+        assert_eq!(frame.glyphs[0].color, dark);
     }
 
     #[test]

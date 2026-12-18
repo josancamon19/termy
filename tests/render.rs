@@ -110,6 +110,41 @@ fn colors_and_the_cursor_are_drawn() {
 }
 
 #[test]
+fn the_cursor_shows_on_inverse_video() {
+    // With the default colors the cursor is the color of the text, which is what
+    // a cell in inverse video has behind its character.
+    let mut renderer = renderer();
+    let colors = Colors::default();
+    assert_eq!(colors.cursor, colors.foreground);
+    let count = |cell: &[Rgb], color: Rgb| cell.iter().filter(|&&pixel| pixel == color).count();
+    for (style, least) in [
+        (CursorStyle::Block, 80),
+        (CursorStyle::Beam, 20),
+        (CursorStyle::Underline, 14),
+    ] {
+        let screen = replay(b"\x1b[7mX\x1b[0m\r", 20, 4, style);
+        // Without the cursor only the middle of the letter's strokes is as dark
+        // as the background.
+        let hidden = renderer.image(&screen, NO_CURSOR).unwrap();
+        let letter = count(&cell(&hidden, 0, 0), colors.background);
+        assert!(letter < 10, "{style:?}: {letter}");
+        let shown = renderer.image(&screen, View::default()).unwrap();
+        let dark = count(&cell(&shown, 0, 0), colors.background);
+        assert!(dark >= least, "{style:?}: {dark} pixels of the cursor");
+    }
+    // The outline of a window without the keyboard, too.
+    let screen = shot(b"\x1b[7mX\x1b[0m\r");
+    let unfocused = View {
+        cursor_shown: true,
+        focused: false,
+    };
+    let outline = renderer.image(&screen, unfocused).unwrap();
+    let outline = cell(&outline, 0, 0);
+    assert_eq!(outline[0], colors.background);
+    assert_eq!(outline[outline.len() - 1], colors.background);
+}
+
+#[test]
 fn a_window_without_the_keyboard_shows_the_cursor_as_an_outline() {
     let mut renderer = renderer();
     let colors = Colors::default();
@@ -479,6 +514,25 @@ fn the_look_page_draws_as_expected() {
 }
 
 /// A texture of the renderer's GPU to draw into, as a window hands them out.
+/// Draws a screen as a window does: again while the renderer says that it left
+/// something out for want of time. Says how many frames that took.
+fn draw_whole(
+    renderer: &mut Renderer,
+    screen: &Snapshot,
+    view: View,
+    target: &Texture,
+) -> (Option<Retained<CommandBuffer>>, usize) {
+    let mut frames = 1;
+    loop {
+        let commands = renderer.draw(screen, view, target);
+        if !renderer.unfinished() {
+            return (commands, frames);
+        }
+        frames += 1;
+        assert!(frames < 10_000, "a frame that is never finished");
+    }
+}
+
 fn texture(renderer: &Renderer, size: (u32, u32), format: MTLPixelFormat) -> Retained<Texture> {
     // SAFETY: the format is one there is, and the size one a texture can have.
     let descriptor = unsafe {
@@ -535,8 +589,9 @@ fn a_screen_drawn_into_a_texture_is_the_picture_of_it() {
     let screen = shot("into \x1b[44m a \x1b[0m window\r\n┌─┐ 中 😀\r\n$ ".as_bytes());
     let size = renderer.size_for(20, 4);
     let target = texture(&renderer, size, MTLPixelFormat::BGRA8Unorm);
-    let commands = renderer.draw(&screen, View::default(), &target);
+    let (commands, _) = draw_whole(&mut renderer, &screen, View::default(), &target);
     run(&commands.expect("commands that draw the screen"));
+    assert!(!renderer.unfinished());
     let image = renderer.image(&screen, View::default()).unwrap();
     assert_eq!((image.width, image.height), size);
     assert!(
@@ -565,6 +620,66 @@ fn a_screen_drawn_into_a_texture_is_the_picture_of_it() {
     // A texture of another kind is not drawn into.
     let gray = texture(&renderer, size, MTLPixelFormat::R8Unorm);
     assert!(renderer.draw(&screen, View::default(), &gray).is_none());
+}
+
+#[test]
+fn a_screen_no_font_can_draw_is_drawn_a_little_at_a_time() {
+    // A window of 120 by 36 cells full of characters nobody has assigned, and which
+    // no other test here prints: asking the system's fonts about all of them takes
+    // some hundred times what a frame may take.
+    let text: String = ('\u{e8000}'..).take(120 * 36).collect();
+    let palette = Palette::from_config(&Colors::default());
+    let screen = replay_snapshot(
+        text.as_bytes(),
+        120,
+        36,
+        0,
+        &palette,
+        CursorConfig::default(),
+    );
+    let mut renderer = renderer();
+    let target = texture(
+        &renderer,
+        renderer.size_for(120, 36),
+        MTLPixelFormat::BGRA8Unorm,
+    );
+    // Every frame comes in a time a person does not notice, with room for a
+    // machine that is busy running other tests.
+    let in_time = Duration::from_millis(250);
+    let frame = |renderer: &mut Renderer| {
+        let start = Instant::now();
+        let commands = renderer.draw(&screen, NO_CURSOR, &target);
+        let took = start.elapsed();
+        assert!(commands.is_some());
+        assert!(took < in_time, "a frame took {took:?}");
+        renderer.unfinished()
+    };
+    assert!(frame(&mut renderer), "all of it in one frame");
+    let mut frames = 1;
+    while frame(&mut renderer) {
+        frames += 1;
+        assert!(frames < 10_000, "never finished");
+    }
+    assert!(frames > 2, "{frames}");
+    // Now the renderer knows the screen: nothing is left to do but draw it.
+    assert!(!frame(&mut renderer));
+
+    // A picture is always whole, however long it takes: here, of 512 more such
+    // characters and three letters after them, several times what a frame may take.
+    let text: String = ('\u{ea000}'..'\u{ea200}').chain("abc".chars()).collect();
+    let screen = replay_snapshot(
+        text.as_bytes(),
+        120,
+        36,
+        0,
+        &palette,
+        CursorConfig::default(),
+    );
+    let image = renderer.image(&screen, NO_CURSOR).unwrap();
+    assert!(!renderer.unfinished());
+    let (commands, _) = draw_whole(&mut renderer, &screen, NO_CURSOR, &target);
+    run(&commands.unwrap());
+    assert!(bytes_of(&target) == image.bgra);
 }
 
 #[test]

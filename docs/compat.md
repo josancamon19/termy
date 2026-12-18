@@ -321,6 +321,23 @@ On the M1 Max, over five runs: the frame is built and its commands encoded in 1.
 frame 2.7 to 3.1 ms. The budget is 4 ms. Taking the snapshot from a session and presenting
 the frame in a window are not in these numbers; the app's own measurements add them.
 
+### Characters drawn for the first time
+
+A character that was not drawn before has its picture made first, and a program can print
+every character there is. Measured on the M1 Max, 2,160 different characters on one screen:
+62 ms for Chinese ones (29 µs each), 270 ms for ones no font has (125 µs each, nearly all of
+it the system looking for a font).
+
+A frame drawn for a window spends at most 8 ms on such pictures, shows the screen without
+the ones not made yet, and says so (`Renderer::unfinished`); the window draws again. The
+2,160 characters no font has took 33 frames, the longest 9.9 ms; a later frame of the same
+screen took 0.2 ms. What has no picture is remembered for as long as a screen shows it,
+however much that is. A picture taken with `termy-probe png` waits for all of them.
+
+A cell keeps 15 characters on top of its own (accents, joiners, variation selectors), which
+is as many as the screen shows; more are dropped before the engine stores them. The engine
+alone keeps every one, and a program can ask for one 65,535 times in nine bytes.
+
 ### Seen and left as it is
 
 - Hebrew and Arabic are drawn letter by letter from left to right, unjoined: Termy neither
@@ -336,6 +353,8 @@ the frame in a window are not in these numbers; the app's own measurements add t
 - Fira Code Light is thin at one pixel a point. `font.thicken = true` draws all text a
   little heavier (about 8% more ink on the look page); `font.style = "Regular"` is the
   larger step.
+- A cursor whose color is the one its cell is drawn in (the default cursor on inverse
+  video) takes the color of the cell's text instead, so that it shows.
 
 ## Not handled
 

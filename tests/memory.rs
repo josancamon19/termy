@@ -155,6 +155,85 @@ fn a_window_title_that_never_ends_is_not_kept() {
     assert_rose_less(rose, 8 * MIB);
 }
 
+/// A letter with an accent on it, then a hundred requests to repeat the character
+/// before them 65,535 times each: 903 bytes for six and a half million accents on
+/// the one letter.
+fn accents_repeated() -> Vec<u8> {
+    let mut stream = "e\u{301}".as_bytes().to_vec();
+    for _ in 0..100 {
+        stream.extend_from_slice(b"\x1b[65535b");
+    }
+    stream
+}
+
+#[test]
+fn a_cell_does_not_keep_every_combining_character() {
+    // The engine adds a character that has no width to the cell before the cursor,
+    // however many that cell has: here, a letter and four million accents.
+    let turn = turn();
+    let mut stream = b"e".to_vec();
+    for _ in 0..4_000_000 {
+        stream.extend_from_slice("\u{301}".as_bytes());
+    }
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    // What any engine sets aside at its start is a little over two of them.
+    assert_rose_less(rose, 4 * MIB);
+}
+
+#[test]
+fn repeating_a_combining_character_does_not_fill_a_cell() {
+    let turn = turn();
+    let stream = accents_repeated();
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    assert_rose_less(rose, 4 * MIB);
+}
+
+#[test]
+fn combining_characters_inside_a_synchronized_update_are_counted_too() {
+    // The engine sets such output aside and takes all of it in at the end of the update.
+    let turn = turn();
+    let mut stream = b"\x1b[?2026h".to_vec();
+    stream.extend(accents_repeated());
+    stream.extend_from_slice(b"\x1b[?2026l");
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    assert_rose_less(rose, 4 * MIB);
+    // And one that is never ended: its time runs out instead.
+    let mut stream = b"\x1b[?2026h".to_vec();
+    stream.extend(accents_repeated());
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    assert_rose_less(rose, 4 * MIB);
+}
+
+/// Runs a shell script in a session of its own until the screen shows `DONE`.
+fn run_until_done(script: &str) {
+    let (events, _received) = mpsc::channel();
+    let options = SessionOptions {
+        spawn: SpawnOptions {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: Vec::new(),
+            unset: Vec::new(),
+            size: PtySize {
+                cols: 80,
+                rows: 24,
+                cell_width: 9,
+                cell_height: 18,
+            },
+        },
+        scrollback: 0,
+        palette: Palette::from_config(&Config::default().colors),
+        cursor: Config::default().cursor,
+        capture_raw: 0,
+    };
+    let session = Session::spawn(options, Arc::new(events)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !session.screen_text().contains("DONE") {
+        assert!(Instant::now() < deadline, "the program never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn answers_nobody_reads_do_not_pile_up() {
     let turn = turn();
@@ -162,36 +241,19 @@ fn answers_nobody_reads_do_not_pile_up() {
     // mode the terminal keeps what it is sent for the program rather than discard it.
     let script =
         "stty raw -echo; yes \"$(printf '\\033[c')\" | head -c 12000000; printf DONE; sleep 5";
-    let rose = rise(&turn, || {
-        let (events, _received) = mpsc::channel();
-        let options = SessionOptions {
-            spawn: SpawnOptions {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-                cwd: None,
-                env: Vec::new(),
-                unset: Vec::new(),
-                size: PtySize {
-                    cols: 80,
-                    rows: 24,
-                    cell_width: 9,
-                    cell_height: 18,
-                },
-            },
-            scrollback: 0,
-            palette: Palette::from_config(&Config::default().colors),
-            cursor: Config::default().cursor,
-            capture_raw: 0,
-        };
-        let session = Session::spawn(options, Arc::new(events)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !session.screen_text().contains("DONE") {
-            assert!(
-                Instant::now() < deadline,
-                "the program never finished asking"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    });
+    let rose = rise(&turn, || run_until_done(script));
+    assert_rose_less(rose, 10 * MIB);
+}
+
+#[test]
+fn a_program_cannot_fill_a_cell_in_an_update_it_leaves_open() {
+    let turn = turn();
+    // A letter with an accent and a hundred requests to repeat the accent 65,535
+    // times, in an update the program does not end: the session ends it when it
+    // has been open too long, which is another way into the engine.
+    let script = "printf '\\033[?2026he\\314\\201'; i=0; \
+                  while [ $i -lt 100 ]; do printf '\\033[65535b'; i=$((i+1)); done; \
+                  sleep 1; printf DONE; sleep 5";
+    let rose = rise(&turn, || run_until_done(script));
     assert_rose_less(rose, 10 * MIB);
 }

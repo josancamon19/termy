@@ -1,6 +1,7 @@
 //! Glyph pictures, drawn once and kept in two atlases.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use super::atlas::Atlas;
 use super::font::{Bitmap, Fonts, Metrics};
@@ -53,8 +54,10 @@ pub struct Upload {
     pub data: Vec<u8>,
 }
 
-/// How many characters and clusters are remembered as having nothing to draw, at
-/// most. A program can print every character there is.
+/// How many characters and clusters are remembered as having nothing to draw before
+/// any is forgotten: a program can print every character there is. What the last
+/// frame asked for is not forgotten, however much it is: see
+/// [`GlyphCache::begin_frame`].
 pub const MAX_BLANKS: usize = 16_384;
 /// How many pictures are remembered at most: small ones would fit an atlas by the
 /// million.
@@ -70,12 +73,30 @@ pub struct GlyphCache {
     /// No atlas grows larger than this.
     largest: u32,
     pictures: HashMap<Key, Glyph>,
-    /// What has nothing to draw.
-    blanks: HashSet<Key>,
+    /// What has nothing to draw, each with the frame that last asked for it.
+    blanks: HashMap<Key, u32>,
+    /// How many of them are remembered before any is forgotten.
+    blank_room: usize,
+    /// How many of them the frame being built has asked for.
+    blanks_asked: usize,
+    /// Counts the frames.
+    frame: u32,
     /// How many pictures are remembered at most.
     limit: usize,
     uploads: Vec<Upload>,
     started_over: bool,
+    /// How many times a picture had to be made, or found not to exist.
+    made: usize,
+    /// How long a frame has for that: see [`GlyphCache::give`].
+    time: Option<Duration>,
+    /// When that time is over for the frame being built.
+    until: Option<Instant>,
+    /// The frame being built has had a picture made for it.
+    begun: bool,
+    /// The frame being built went without a picture for want of time.
+    left_out: bool,
+    /// What time it is: the system's clock, except in tests.
+    clock: fn() -> Instant,
 }
 
 /// What a picture is of. `cells` and `room` are zero where they change nothing.
@@ -110,10 +131,19 @@ impl GlyphCache {
             colors: Atlas::new(colors),
             largest,
             pictures: HashMap::new(),
-            blanks: HashSet::new(),
+            blanks: HashMap::new(),
+            blank_room: MAX_BLANKS,
+            blanks_asked: 0,
+            frame: 0,
             limit: MAX_GLYPHS,
             uploads: Vec::new(),
             started_over: false,
+            made: 0,
+            time: None,
+            until: None,
+            begun: false,
+            left_out: false,
+            clock: Instant::now,
         }
     }
 
@@ -126,8 +156,63 @@ impl GlyphCache {
         (self.masks.size(), self.colors.size())
     }
 
+    /// Gives the frame about to be built `time` for the pictures that have to be
+    /// made first, and those that have to be found not to exist: `None` is as long
+    /// as they take. A program can print every character there is, and asking the
+    /// system which font has one takes some ten thousand times as long as looking
+    /// up the answer.
+    ///
+    /// When its time is over the frame goes without the pictures not made yet,
+    /// and [`GlyphCache::left_out`] says so; they are not remembered as having
+    /// nothing to draw, so the next frame goes on where this one stopped. A frame
+    /// has one picture made whatever time it is, so that drawing a screen again
+    /// and again ends with all of it drawn.
+    pub fn give(&mut self, time: Option<Duration>) {
+        self.time = time;
+        self.until = self.end();
+        self.begun = false;
+        self.left_out = false;
+    }
+
+    /// When a frame that begins now has had its time: never, if that is more time
+    /// than the clock counts.
+    fn end(&self) -> Option<Instant> {
+        (self.clock)().checked_add(self.time?)
+    }
+
+    /// Whether the frame went without a picture for want of time since the time
+    /// was given: it is to be built again.
+    pub fn left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Whether the frame has time to have one more picture made. Once it has not,
+    /// it has not for the rest of the frame.
+    fn in_time(&mut self) -> bool {
+        if !self.left_out {
+            let over = |until: Instant| (self.clock)() >= until;
+            self.left_out = self.begun && self.until.is_some_and(over);
+            self.begun = true;
+        }
+        !self.left_out
+    }
+
+    /// Begins a frame: every glyph asked for until the next call belongs to it.
+    ///
+    /// What has nothing to draw is remembered as long as frames ask for it: a screen
+    /// full of characters no font has is looked up frame after frame, and the fonts
+    /// are asked about it once. The rest is forgotten when there are `MAX_BLANKS`
+    /// of them and twice what the last frame asked for, so there are never more
+    /// than `MAX_BLANKS` and three times what a frame asks for.
     pub fn begin_frame(&mut self) {
         self.started_over = false;
+        let room = self.blank_room.max(self.blanks_asked.saturating_mul(2));
+        if self.blanks.len() >= room {
+            let last = self.frame;
+            self.blanks.retain(|_, asked| *asked == last);
+        }
+        self.frame = self.frame.wrapping_add(1);
+        self.blanks_asked = 0;
     }
 
     /// Whether the atlases were emptied since the frame began: glyphs handed out
@@ -147,12 +232,23 @@ impl GlyphCache {
         self.blanks.len()
     }
 
+    /// How many times a picture had to be made, or found not to exist.
+    #[cfg(test)]
+    fn made(&self) -> usize {
+        self.made
+    }
+
     /// What is remembered for a key: a glyph, nothing to draw, or no answer yet.
-    fn known(&self, key: &Key) -> Option<Option<Glyph>> {
-        match self.pictures.get(key) {
-            Some(glyph) => Some(Some(*glyph)),
-            None => self.blanks.contains(key).then_some(None),
+    fn known(&mut self, key: &Key) -> Option<Option<Glyph>> {
+        if let Some(glyph) = self.pictures.get(key) {
+            return Some(Some(*glyph));
         }
+        let asked = self.blanks.get_mut(key)?;
+        if *asked != self.frame {
+            *asked = self.frame;
+            self.blanks_asked += 1;
+        }
+        Some(None)
     }
 
     fn atlas(&mut self, color: bool) -> &mut Atlas {
@@ -169,10 +265,8 @@ impl GlyphCache {
         let fits = |bitmap: &Bitmap| bitmap.width <= largest && bitmap.height <= largest;
         let Some(bitmap) = bitmap.filter(fits) else {
             // Nothing to draw, now or ever.
-            if self.blanks.len() >= MAX_BLANKS {
-                self.blanks.clear();
-            }
-            self.blanks.insert(key);
+            self.blanks.insert(key, self.frame);
+            self.blanks_asked += 1;
             return None;
         };
         let (width, height, color) = (bitmap.width, bitmap.height, bitmap.color);
@@ -196,6 +290,9 @@ impl GlyphCache {
             self.pictures.clear();
             self.uploads.clear();
             self.started_over = true;
+            // Everything the frame shows has to be made again: it has its time
+            // again, or it would show a part of what the frame before it showed.
+            self.until = self.end();
             place = self.atlas(color).place(width, height);
         }
         let (x, y) = place?;
@@ -259,6 +356,10 @@ impl GlyphSource for GlyphCache {
             if let Some(known) = self.known(&key) {
                 return known;
             }
+            if !self.in_time() {
+                return None;
+            }
+            self.made += 1;
             let m = self.fonts.metrics();
             let mask = sprite::sprite(c, m.cell_width, m.cell_height, m.stroke);
             let bitmap = mask.map(|data| Bitmap {
@@ -297,6 +398,10 @@ impl GlyphSource for GlyphCache {
         if let Some(known) = self.known(&exact) {
             return known;
         }
+        if !self.in_time() {
+            return None;
+        }
+        self.made += 1;
         let mut one = [0; 4];
         let text: &str = match cluster {
             Some(cluster) => cluster,
@@ -313,6 +418,9 @@ impl GlyphSource for GlyphCache {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
     use super::*;
     use crate::config::FontConfig;
 
@@ -750,20 +858,197 @@ mod tests {
     #[test]
     fn what_cannot_be_drawn_is_not_remembered_without_limit() {
         let mut cache = cache();
+        cache.blank_room = 64;
         cache.begin_frame();
         let letter = cache.glyph('a', None, PLAIN, 1, 1).unwrap();
-        // 20,480 characters nobody has assigned: no font draws any of them.
-        for c in '\u{e1000}'..='\u{e5fff}' {
-            assert_eq!(cache.glyph(c, None, PLAIN, 1, 1), None);
-        }
-        assert!(
-            cache.blanks() > 0 && cache.blanks() <= MAX_BLANKS,
-            "{}",
-            cache.blanks()
-        );
+        // Characters nobody has assigned, so no font draws any of them: frame
+        // after frame of them, and never the same ones.
+        let mut never_the_same = '\u{e1000}'..;
+        let mut frames = |cache: &mut GlyphCache, each: usize, most: usize| {
+            for _ in 0..40 {
+                cache.begin_frame();
+                for c in never_the_same.by_ref().take(each) {
+                    assert_eq!(cache.glyph(c, None, PLAIN, 1, 1), None);
+                }
+                let blanks = cache.blanks();
+                assert!(blanks >= each && blanks <= most, "{blanks}");
+            }
+        };
+        // Small frames: no more than the room there is.
+        frames(&mut cache, 16, 64);
+        // Frames larger than that: no more than three of them.
+        frames(&mut cache, 100, 300);
+        // And small ones again: the large ones are forgotten.
+        frames(&mut cache, 16, 300);
+        assert!(cache.blanks() <= 64, "{}", cache.blanks());
         assert!(!cache.started_over(), "pictures are not thrown away for it");
         assert_eq!(cache.glyph('a', None, PLAIN, 1, 1), Some(letter));
         assert_eq!(cache.take_uploads().len(), 1);
+    }
+
+    #[test]
+    fn what_a_frame_no_longer_asks_for_is_forgotten_first() {
+        let mut cache = cache();
+        cache.blank_room = 4;
+        let ask = |cache: &mut GlyphCache, chars: &[char]| {
+            cache.begin_frame();
+            for &c in chars {
+                assert_eq!(cache.glyph(c, None, PLAIN, 1, 1), None);
+            }
+            cache.made()
+        };
+        let [a, b, c, d, e] = [
+            '\u{e1000}',
+            '\u{e1001}',
+            '\u{e1002}',
+            '\u{e1003}',
+            '\u{e1004}',
+        ];
+        assert_eq!(ask(&mut cache, &[a, b]), 2);
+        assert_eq!(ask(&mut cache, &[c, d, e]), 5);
+        // More than there is room for, but not twice what the last frame asked
+        // for: nothing is forgotten.
+        assert_eq!(ask(&mut cache, &[c, d, e]), 5);
+        assert_eq!(cache.blanks(), 5);
+        assert_eq!(ask(&mut cache, &[c]), 5);
+        assert_eq!(cache.blanks(), 5);
+        // Now it is: all goes that the last frame did not ask for.
+        assert_eq!(ask(&mut cache, &[c]), 5);
+        assert_eq!(cache.blanks(), 1);
+        assert_eq!(ask(&mut cache, &[a, c]), 6, "only `a` is asked about again");
+    }
+
+    #[test]
+    fn a_screen_is_asked_about_once_however_much_of_it_cannot_be_drawn() {
+        // More characters nobody has assigned than are remembered at least, as a
+        // screen full of them has: no font draws any of them.
+        let screen: Vec<char> = ('\u{e1000}'..).take(MAX_BLANKS + 4096).collect();
+        let mut cache = cache();
+        let draw = |cache: &mut GlyphCache| {
+            cache.begin_frame();
+            for &c in &screen {
+                assert_eq!(cache.glyph(c, None, PLAIN, 1, 1), None);
+            }
+        };
+        draw(&mut cache);
+        assert_eq!(cache.made(), screen.len());
+        for _ in 0..3 {
+            draw(&mut cache);
+        }
+        assert_eq!(
+            cache.made(),
+            screen.len(),
+            "no later frame asks the fonts again"
+        );
+    }
+
+    thread_local! {
+        /// How far ahead of its start the clock of this thread's test is.
+        static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// A clock that stands still until `pass` moves it.
+    fn clock() -> Instant {
+        static START: OnceLock<Instant> = OnceLock::new();
+        *START.get_or_init(Instant::now) + AHEAD.get()
+    }
+
+    fn pass(time: Duration) {
+        AHEAD.set(AHEAD.get() + time);
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+    /// No font has it.
+    const NOBODYS: char = '\u{e1000}';
+
+    #[test]
+    fn a_frame_makes_pictures_while_it_has_time() {
+        let mut cache = cache();
+        cache.clock = clock;
+        cache.give(Some(8 * MS));
+        cache.begin_frame();
+        assert!(cache.glyph('a', None, PLAIN, 1, 1).is_some());
+        pass(7 * MS);
+        assert!(cache.glyph('b', None, PLAIN, 1, 1).is_some());
+        assert!(!cache.left_out());
+        pass(MS);
+        // Its time is over: what is not made yet is left out, and not for good.
+        assert_eq!(cache.glyph('c', None, PLAIN, 1, 1), None);
+        assert_eq!(cache.glyph('─', None, PLAIN, 1, 1), None, "a sprite too");
+        assert_eq!(cache.glyph(NOBODYS, None, PLAIN, 1, 1), None);
+        assert!(cache.left_out());
+        assert_eq!((cache.made(), cache.blanks()), (2, 0));
+        assert!(
+            cache.glyph('a', None, PLAIN, 1, 1).is_some(),
+            "what is made already takes no time"
+        );
+
+        // The next frame has its own time.
+        cache.give(Some(8 * MS));
+        cache.begin_frame();
+        assert!(!cache.left_out());
+        assert!(cache.glyph('c', None, PLAIN, 1, 1).is_some());
+        assert!(cache.glyph('─', None, PLAIN, 1, 1).is_some());
+        assert_eq!(cache.glyph(NOBODYS, None, PLAIN, 1, 1), None);
+        assert_eq!(cache.blanks(), 1, "now it is known to have no picture");
+        assert!(!cache.left_out());
+    }
+
+    #[test]
+    fn a_frame_without_time_makes_one_picture() {
+        // Or drawing again and again would never end with everything drawn.
+        let mut cache = cache();
+        cache.clock = clock;
+        for frame in 1..=3 {
+            cache.give(Some(Duration::ZERO));
+            cache.begin_frame();
+            let drawn = ['a', 'b', 'c'].map(|c| cache.glyph(c, None, PLAIN, 1, 1).is_some());
+            assert_eq!(drawn, [true, frame >= 2, frame >= 3]);
+            assert_eq!(cache.made(), frame);
+            assert_eq!(cache.left_out(), frame < 3);
+        }
+    }
+
+    #[test]
+    fn a_frame_with_all_the_time_leaves_nothing_out() {
+        let hour = Duration::from_secs(3600);
+        // A cache that was given no time has all of it, and so has one given more
+        // than a clock counts.
+        for time in [None, Some(None), Some(Some(Duration::MAX))] {
+            let mut cache = cache();
+            cache.clock = clock;
+            if let Some(time) = time {
+                cache.give(time);
+            }
+            cache.begin_frame();
+            for c in 'a'..='e' {
+                pass(hour);
+                assert!(cache.glyph(c, None, PLAIN, 1, 1).is_some());
+            }
+            assert!(!cache.left_out());
+        }
+    }
+
+    #[test]
+    fn a_fresh_start_gives_the_frame_its_time_again() {
+        // Everything on the screen has to be made again: in what is left of its
+        // time the frame would show a part of what it showed before.
+        let mut cache = cache();
+        cache.clock = clock;
+        cache.limit = 2;
+        cache.give(Some(8 * MS));
+        cache.begin_frame();
+        cache.glyph('a', None, PLAIN, 1, 1).unwrap();
+        cache.glyph('b', None, PLAIN, 1, 1).unwrap();
+        pass(7 * MS);
+        cache.glyph('c', None, PLAIN, 1, 1).expect("a fresh start");
+        assert!(cache.started_over());
+        pass(7 * MS);
+        assert!(cache.glyph('a', None, PLAIN, 1, 1).is_some(), "made again");
+        assert!(!cache.left_out());
+        pass(MS);
+        assert_eq!(cache.glyph('b', None, PLAIN, 1, 1), None);
+        assert!(cache.left_out());
     }
 
     #[test]

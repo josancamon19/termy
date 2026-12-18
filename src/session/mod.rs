@@ -5,6 +5,7 @@
 //! what happened as [`SessionEvent`]s. The writer ([`PtyWriter`]) delivers input. This is
 //! the only module that names engine types in its API.
 
+mod guard;
 pub mod osc_tap;
 pub mod palette;
 pub mod snapshot;
@@ -29,6 +30,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as EngineConfig, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::{self, Processor};
 
+use self::guard::Guard;
 use self::osc_tap::{OscTap, TapEvent};
 use self::palette::Palette;
 pub use self::snapshot::{Cell, CellFlags, MAX_CLUSTER, ScreenCursor, Snapshot, Underline};
@@ -591,7 +593,7 @@ impl Reader {
     fn end_synchronized_update(&mut self) {
         {
             let mut engine = self.term.lock();
-            self.parser.stop_sync(&mut *engine);
+            self.parser.stop_sync(&mut Guard(&mut engine));
             self.answer(&engine);
         }
         self.ring();
@@ -974,14 +976,14 @@ fn give<T: EventListener>(
 ) {
     let mut given = 0;
     for (at, event) in found {
-        parser.advance(engine, &bytes[given..*at]);
+        parser.advance(&mut Guard(engine), &bytes[given..*at]);
         given = *at;
         match event {
             TapEvent::Withhold(until) => given = *until,
             event => reached(event),
         }
     }
-    parser.advance(engine, &bytes[given..]);
+    parser.advance(&mut Guard(engine), &bytes[given..]);
 }
 
 /// An engine that has been given `bytes` as a session's reader gives a program's
@@ -1006,7 +1008,7 @@ fn replayed(
     OscTap::default().feed(bytes, &mut found);
     give(&mut parser, &mut engine, bytes, &found, |_| {});
     // What a synchronized update still holds would be shown when its time ran out.
-    parser.stop_sync(&mut engine);
+    parser.stop_sync(&mut Guard(&mut engine));
     engine
 }
 
