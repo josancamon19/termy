@@ -41,6 +41,20 @@ pub fn parse_chord(spec: &str) -> Result<(Mods, Key), String> {
         .ok_or_else(|| format!("unknown key \"{key_name}\" in shortcut \"{spec}\""))
 }
 
+/// Parses modifiers by themselves, such as `"ctrl+shift"`. An empty string is none.
+pub fn parse_mods(spec: &str) -> Result<Mods, String> {
+    let mut mods = Mods::empty();
+    if spec.trim().is_empty() {
+        return Ok(mods);
+    }
+    for name in spec.split('+').map(str::trim) {
+        mods |= modifier(name).ok_or_else(|| {
+            format!("unknown modifier \"{name}\" in \"{spec}\" (use cmd, ctrl, alt or shift)")
+        })?;
+    }
+    Ok(mods)
+}
+
 fn modifier(name: &str) -> Option<Mods> {
     match name.to_ascii_lowercase().as_str() {
         "cmd" | "command" | "super" => Some(Mods::SUPER),
@@ -152,6 +166,21 @@ mod tests {
         for (spec, mods, key) in cases {
             assert_eq!(parse_chord(spec), Ok((*mods, *key)), "{spec}");
         }
+    }
+
+    #[test]
+    fn parses_modifiers_by_themselves() {
+        assert_eq!(parse_mods(""), Ok(Mods::empty()));
+        assert_eq!(parse_mods("  "), Ok(Mods::empty()));
+        assert_eq!(parse_mods("shift"), Ok(Mods::SHIFT));
+        assert_eq!(parse_mods("Ctrl+Option"), Ok(Mods::CTRL | Mods::ALT));
+        assert_eq!(
+            parse_mods("cmd + shift + alt + ctrl"),
+            Ok(Mods::SUPER | Mods::SHIFT | Mods::ALT | Mods::CTRL)
+        );
+        assert!(parse_mods("hyper").unwrap_err().contains("hyper"));
+        assert!(parse_mods("shift+a").unwrap_err().contains("\"a\""));
+        assert!(parse_mods("shift+").is_err());
     }
 
     #[test]

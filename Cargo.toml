@@ -10,6 +10,11 @@ default = []
 # The control socket used by the termy-probe dev tool.
 control = ["dep:serde_json", "dep:regex-lite"]
 
+[[bin]]
+name = "termy-probe"
+path = "src/bin/termy-probe.rs"
+required-features = ["control"]
+
 [dependencies]
 alacritty_terminal = "0.26"
 bitflags = "2"

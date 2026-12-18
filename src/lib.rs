@@ -4,6 +4,8 @@
 //! the terminal session and the input encoders.
 
 pub mod config;
+#[cfg(feature = "control")]
+pub mod control;
 pub mod input;
 pub mod pty;
 pub mod session;
