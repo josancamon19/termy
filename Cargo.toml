@@ -26,8 +26,25 @@ libc = "0.2"
 log = "0.4"
 memchr = "2"
 objc2 = "0.5"
-objc2-foundation = { version = "0.2", features = ["NSString", "NSError"] }
+objc2-app-kit = { version = "0.2", features = [
+    "NSColor",
+    "NSEvent",
+    "NSPasteboard",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "objc2-quartz-core",
+] }
+objc2-foundation = { version = "0.2", features = [
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSString",
+    "NSUserDefaults",
+    "NSValue",
+] }
 objc2-metal = { version = "0.2", features = ["all"] }
+objc2-quartz-core = { version = "0.2", features = ["CALayer", "CAMetalLayer", "objc2-metal"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 unicode-width = "0.2"
