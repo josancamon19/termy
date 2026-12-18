@@ -148,8 +148,8 @@ Modules (`src/`):
 - `config`: schema with defaults, loading with precise errors, file watching, the default
   config text written on first run.
 - `pty`: open the PTY, spawn the child with the right environment, resize, and the three
-  threads. Reads are parsed in chunks of at most 64 KB per lock hold. Supports recording the
-  raw stream to a file for replay tests.
+  threads. Reads are parsed in chunks of at most 64 KB per lock hold. The session can keep the
+  raw stream it received so the probe can save it for replay tests.
 - `session`: one terminal: `Term` behind a fair mutex, the event listener (query replies go
   straight to the writer; everything else is forwarded to the main thread), the "OSC tap", and
   helpers such as `screen_text()`. The only module that names engine types in its API.
@@ -337,7 +337,11 @@ copy_on_select = true
 
 [keys]
 option_as_alt = "none"    # none | left | right | both
-# bindings: "cmd+t" = "new_tab", "ctrl+shift+x" = { send = "\u001b[..." }, "cmd+k" = "none"
+
+[keys.bindings]           # added to (or overriding) the defaults in section 7
+# "cmd+t" = "new_tab"
+# "ctrl+shift+x" = { send = "\u001b[A" }
+# "cmd+k" = "none"        # removes a default
 
 [attention]
 tab_marker = true
