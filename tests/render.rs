@@ -12,9 +12,9 @@ use objc2_metal::{
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use termy::config::{Colors, Config, CursorConfig, CursorStyle, Rgb};
-use termy::render::{CommandBuffer, Image, Renderer, Texture, View};
+use termy::render::{CommandBuffer, Geometry, Image, Renderer, Texture, View};
 use termy::session::palette::Palette;
-use termy::session::{CellFlags, Snapshot, replay_snapshot};
+use termy::session::{CellFlags, Snapshot, ViewPoint, replay_snapshot};
 
 /// Menlo 14 at one pixel a point: cells of 9 by 17 pixels.
 const CELL: (u32, u32) = (9, 17);
@@ -213,6 +213,42 @@ fn a_screen_of_every_kind_of_cell_draws() {
     // A session is never narrower than two cells, but a snapshot can be.
     let image = renderer.image(&empty, View::default()).unwrap();
     assert_eq!(image.width, empty.cols as u32 * 9 + 24);
+}
+
+#[test]
+fn the_rect_of_a_cell_is_where_the_renderer_draws_it() {
+    let mut renderer = renderer();
+    let geometry = renderer.geometry();
+    assert_eq!(
+        geometry,
+        Geometry {
+            cell: CELL,
+            padding: PADDING
+        }
+    );
+    assert_eq!(renderer.size_for(20, 4), geometry.size_for(20, 4));
+
+    // One cell with a background of its own, and no cursor to share its color.
+    let red = Colors::default().red;
+    let snapshot = shot(b"\x1b[2;5H\x1b[41m \x1b[0m");
+    let image = renderer.image(&snapshot, NO_CURSOR).unwrap();
+    assert_eq!((image.width, image.height), geometry.size_for(20, 4));
+    let drawn: HashSet<(u32, u32)> = (0..image.height)
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| image.pixel(x, y) == red)
+        .collect();
+    let (left, top, width, height) = geometry.cell_rect(ViewPoint { row: 1, col: 4 });
+    let rect: HashSet<(u32, u32)> = (top..top + height)
+        .flat_map(|y| (left..left + width).map(move |x| (x, y)))
+        .collect();
+    assert_eq!((width, height), CELL);
+    assert_eq!(drawn, rect);
+    // And a point on that cell is found to be on it.
+    let middle = (f64::from(left) + 4.0, f64::from(top) + 8.0);
+    assert_eq!(
+        geometry.cell_at(middle.0, middle.1, 20, 4).0,
+        ViewPoint { row: 1, col: 4 }
+    );
 }
 
 #[test]

@@ -10,6 +10,7 @@ use crate::config::{CursorStyle, Rgb};
 use crate::session::{Cell, CellFlags, Snapshot, Underline};
 
 use super::font::Metrics;
+use super::geometry::Geometry;
 use super::glyphs::{GlyphSource, Style};
 
 /// A rectangle of one color. `x` and `y` are pixels from the frame's top left
@@ -81,17 +82,11 @@ pub struct Look {
 /// The size in pixels of a frame of `cols` by `rows` cells: at least one pixel each
 /// way.
 pub fn frame_size(cols: usize, rows: usize, metrics: &Metrics, padding: (u32, u32)) -> (u32, u32) {
-    let side = |cells: usize, size: u32, padding: u32| {
-        let cells = u64::try_from(cells).unwrap_or(u64::MAX);
-        let pixels = cells
-            .saturating_mul(size.into())
-            .saturating_add(2 * u64::from(padding));
-        u32::try_from(pixels).unwrap_or(u32::MAX).max(1)
+    let geometry = Geometry {
+        cell: (metrics.cell_width, metrics.cell_height),
+        padding,
     };
-    (
-        side(cols, metrics.cell_width, padding.0),
-        side(rows, metrics.cell_height, padding.1),
-    )
+    geometry.size_for(cols, rows)
 }
 
 /// Clears `frame` and fills it with what `snapshot` shows.

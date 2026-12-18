@@ -3,6 +3,7 @@
 pub mod atlas;
 pub mod font;
 pub mod frame;
+pub mod geometry;
 pub mod glyphs;
 pub mod metal;
 pub mod png;
@@ -19,6 +20,7 @@ use frame::{Frame, Look};
 use glyphs::GlyphCache;
 use metal::Gpu;
 
+pub use geometry::Geometry;
 pub use metal::{CommandBuffer, Device, Image, Texture};
 pub use png::write_png;
 
@@ -87,9 +89,18 @@ impl Renderer {
         self.cache.metrics()
     }
 
+    /// Where the cells are in what this renderer draws.
+    pub fn geometry(&self) -> Geometry {
+        let metrics = self.metrics();
+        Geometry {
+            cell: (metrics.cell_width, metrics.cell_height),
+            padding: self.padding,
+        }
+    }
+
     /// The size in pixels of the picture of `cols` by `rows` cells.
     pub fn size_for(&self, cols: usize, rows: usize) -> (u32, u32) {
-        frame::frame_size(cols, rows, &self.metrics(), self.padding)
+        self.geometry().size_for(cols, rows)
     }
 
     /// The GPU that draws. A window's layer is given it, and then hands out the

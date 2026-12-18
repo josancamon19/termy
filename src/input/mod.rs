@@ -3,15 +3,19 @@
 
 pub mod bindings;
 pub mod chord;
+pub mod click;
 pub mod keys;
 pub mod mouse;
 pub mod paste;
+pub mod wheel;
 
 pub use bindings::{Action, Bindings};
 pub use chord::{parse_chord, parse_mods};
+pub use click::Clicks;
 pub use keys::{Key, KeyAction, KeyInput, KeyMode, Keypad, KittyFlags, ModKey, encode_key};
 pub use mouse::{MouseButton, MouseInput, MouseKind, MouseMode, encode_mouse};
 pub use paste::{encode_paste, join_paths, quote_path};
+pub use wheel::{Wheel, WheelDelta};
 
 bitflags::bitflags! {
     /// Modifier keys held during an input event.
