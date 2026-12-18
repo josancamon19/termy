@@ -1,0 +1,441 @@
+//! The visible screen in Termy's own types, with every color resolved: what the
+//! renderer draws from.
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::EventListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use bitflags::bitflags;
+
+use super::palette::Palette;
+use crate::config::{CursorStyle, Rgb};
+
+/// The most characters one cell's cluster holds: its own and the ones that combine
+/// with it. A program can add such characters to one cell without end; these are
+/// more than any writing system stacks.
+pub const MAX_CLUSTER: usize = 16;
+
+bitflags! {
+    /// How a cell is drawn, apart from its colors and its underline.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct CellFlags: u16 {
+        const BOLD = 1;
+        const ITALIC = 1 << 1;
+        const DIM = 1 << 2;
+        /// Text and background colors change places.
+        const INVERSE = 1 << 3;
+        /// The character is there and is not shown.
+        const HIDDEN = 1 << 4;
+        const STRIKEOUT = 1 << 5;
+        /// The character takes this cell and the next one.
+        const WIDE = 1 << 6;
+        /// The second cell of a wide character.
+        const WIDE_SPACER = 1 << 7;
+        const SELECTED = 1 << 8;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+/// One cell of the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub c: char,
+    /// The colors the program asked for. [`CellFlags::INVERSE`], [`CellFlags::DIM`]
+    /// and [`CellFlags::HIDDEN`] are not applied to them.
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub flags: CellFlags,
+    pub underline: Underline,
+    /// `None`: the underline has the color of the text.
+    pub underline_color: Option<Rgb>,
+    /// 0, or 1 + the index in [`Snapshot::clusters`] of this cell's character together
+    /// with the characters that combine with it. See [`Snapshot::cluster`].
+    pub cluster: u32,
+}
+
+/// Where the cursor is and what it looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenCursor {
+    /// The row on screen, counted from the top.
+    pub row: usize,
+    pub col: usize,
+    pub style: CursorStyle,
+    pub blinking: bool,
+}
+
+/// What the screen shows at one moment.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    pub cols: usize,
+    pub rows: usize,
+    /// Row after row from the top, `rows * cols` cells.
+    pub cells: Vec<Cell>,
+    pub clusters: Vec<String>,
+    /// `None` when the program hid the cursor or scrolling back moved it off screen.
+    pub cursor: Option<ScreenCursor>,
+    /// The default colors as they are now: a program can change them.
+    pub foreground: Rgb,
+    pub background: Rgb,
+    /// The cursor's color, if the program set one.
+    pub cursor_color: Option<Rgb>,
+}
+
+impl Snapshot {
+    /// The cell at `row` and `col`, both counted from 0.
+    ///
+    /// # Panics
+    ///
+    /// When there is no such cell.
+    pub fn cell(&self, row: usize, col: usize) -> &Cell {
+        assert!(col < self.cols, "column {col} of {}", self.cols);
+        &self.cells[row * self.cols + col]
+    }
+
+    /// The cell's character with the characters that combine with it, when it has any.
+    pub fn cluster(&self, cell: &Cell) -> Option<&str> {
+        let index = usize::try_from(cell.cluster.checked_sub(1)?).ok()?;
+        self.clusters.get(index).map(String::as_str)
+    }
+}
+
+/// Fills `into` with what `engine` shows, reusing what `into` has allocated. Colors
+/// the program has not set come from `palette`.
+pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: &mut Snapshot) {
+    let content = engine.renderable_content();
+    let colors = content.colors;
+    let indexed = |index: usize| match colors[index] {
+        Some(set) => Rgb::new(set.r, set.g, set.b),
+        None => palette.get(index),
+    };
+    let resolve = |color: Color| match color {
+        Color::Spec(rgb) => Rgb::new(rgb.r, rgb.g, rgb.b),
+        Color::Named(name) => indexed(name as usize),
+        Color::Indexed(index) => indexed(index.into()),
+    };
+
+    into.cols = engine.columns();
+    into.rows = engine.screen_lines();
+    into.cells.clear();
+    into.cells.reserve(into.cols * into.rows);
+    into.clusters.clear();
+    for cell in content.display_iter {
+        let mut flags = CellFlags::empty();
+        for (theirs, ours) in [
+            (Flags::BOLD, CellFlags::BOLD),
+            (Flags::ITALIC, CellFlags::ITALIC),
+            (Flags::DIM, CellFlags::DIM),
+            (Flags::INVERSE, CellFlags::INVERSE),
+            (Flags::HIDDEN, CellFlags::HIDDEN),
+            (Flags::STRIKEOUT, CellFlags::STRIKEOUT),
+            (Flags::WIDE_CHAR, CellFlags::WIDE),
+            (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
+        ] {
+            flags.set(ours, cell.flags.contains(theirs));
+        }
+        let selected = content
+            .selection
+            .is_some_and(|selection| selection.contains(cell.point));
+        flags.set(CellFlags::SELECTED, selected);
+
+        let underline = if cell.flags.contains(Flags::UNDERLINE) {
+            Underline::Single
+        } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+            Underline::Double
+        } else if cell.flags.contains(Flags::UNDERCURL) {
+            Underline::Curly
+        } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+            Underline::Dotted
+        } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
+            Underline::Dashed
+        } else {
+            Underline::None
+        };
+
+        // The engine remembers a tab in the cell where it started; on the screen it
+        // is blank.
+        let c = if cell.c == '\t' { ' ' } else { cell.c };
+        let cluster = match cell.zerowidth() {
+            Some(marks) if !marks.is_empty() => {
+                let mut text = String::from(c);
+                text.extend(marks.iter().take(MAX_CLUSTER - 1));
+                into.clusters.push(text);
+                u32::try_from(into.clusters.len()).unwrap_or(0)
+            }
+            _ => 0,
+        };
+
+        into.cells.push(Cell {
+            c,
+            fg: resolve(cell.fg),
+            bg: resolve(cell.bg),
+            flags,
+            underline,
+            underline_color: cell.underline_color().map(resolve),
+            cluster,
+        });
+    }
+
+    into.foreground = indexed(NamedColor::Foreground as usize);
+    into.background = indexed(NamedColor::Background as usize);
+    into.cursor_color = colors[NamedColor::Cursor].map(|set| Rgb::new(set.r, set.g, set.b));
+
+    let style = match content.cursor.shape {
+        CursorShape::Hidden => None,
+        CursorShape::Block | CursorShape::HollowBlock => Some(CursorStyle::Block),
+        CursorShape::Underline => Some(CursorStyle::Underline),
+        CursorShape::Beam => Some(CursorStyle::Beam),
+    };
+    // The cursor stays on its line of the text; scrolled back, that line is lower
+    // on the screen or below it.
+    let scrolled = i32::try_from(content.display_offset).unwrap_or(i32::MAX);
+    let row = usize::try_from(content.cursor.point.line.0.saturating_add(scrolled)).ok();
+    into.cursor = match (style, row) {
+        (Some(style), Some(row)) if row < into.rows => Some(ScreenCursor {
+            row,
+            col: content.cursor.point.column.0,
+            style,
+            blinking: engine.cursor_style().blinking,
+        }),
+        _ => None,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Colors, CursorConfig, CursorStyle, Rgb};
+    use crate::session::palette::Palette;
+    use crate::session::{replay_snapshot, replayed};
+
+    fn shot(bytes: &[u8]) -> Snapshot {
+        let palette = Palette::from_config(&Colors::default());
+        replay_snapshot(bytes, 20, 5, 100, &palette, CursorConfig::default())
+    }
+
+    #[test]
+    fn plain_text_lands_in_its_cells() {
+        let s = shot(b"hi");
+        assert_eq!((s.cols, s.rows, s.cells.len()), (20, 5, 100));
+        assert_eq!(s.cell(0, 0).c, 'h');
+        assert_eq!(s.cell(0, 1).c, 'i');
+        assert_eq!(s.cell(0, 2).c, ' ');
+        let colors = Colors::default();
+        assert_eq!(
+            (s.cell(0, 0).fg, s.cell(0, 0).bg),
+            (colors.foreground, colors.background)
+        );
+        assert_eq!(
+            (s.foreground, s.background, s.cursor_color),
+            (colors.foreground, colors.background, None)
+        );
+        assert_eq!(s.cell(0, 0).flags, CellFlags::empty());
+    }
+
+    #[test]
+    fn colors_come_resolved() {
+        let s = shot(b"\x1b[31ma\x1b[38;5;196mb\x1b[38;2;1;2;3mc\x1b[0;48;5;232md\x1b[0;91me");
+        assert_eq!(s.cell(0, 0).fg, Colors::default().red);
+        assert_eq!(s.cell(0, 1).fg, Rgb::new(255, 0, 0));
+        assert_eq!(s.cell(0, 2).fg, Rgb::new(1, 2, 3));
+        assert_eq!(s.cell(0, 3).bg, Rgb::new(8, 8, 8));
+        assert_eq!(s.cell(0, 4).fg, Colors::default().bright_red);
+    }
+
+    #[test]
+    fn a_program_that_changes_a_color_is_obeyed() {
+        let s = shot(
+            b"\x1b]4;1;rgb:00/ff/00\x07\x1b]11;rgb:10/20/30\x07\x1b]12;rgb:aa/bb/cc\x07\x1b[31mx",
+        );
+        assert_eq!(s.cell(0, 0).fg, Rgb::new(0, 255, 0));
+        assert_eq!(s.cell(0, 0).bg, Rgb::new(0x10, 0x20, 0x30));
+        assert_eq!(s.background, Rgb::new(0x10, 0x20, 0x30));
+        assert_eq!(s.cursor_color, Some(Rgb::new(0xaa, 0xbb, 0xcc)));
+    }
+
+    #[test]
+    fn attributes_are_carried() {
+        let s = shot(b"\x1b[1ma\x1b[0;3mb\x1b[0;2mc\x1b[0;7md\x1b[0;8me\x1b[0;9mf\x1b[0;1;3mg");
+        let flags: Vec<CellFlags> = (0..7).map(|col| s.cell(0, col).flags).collect();
+        assert_eq!(
+            flags,
+            [
+                CellFlags::BOLD,
+                CellFlags::ITALIC,
+                CellFlags::DIM,
+                CellFlags::INVERSE,
+                CellFlags::HIDDEN,
+                CellFlags::STRIKEOUT,
+                CellFlags::BOLD | CellFlags::ITALIC
+            ]
+        );
+    }
+
+    #[test]
+    fn every_kind_of_underline_is_told_apart() {
+        let s = shot(
+            b"\x1b[4ma\x1b[0;4:2mb\x1b[0;4:3mc\x1b[0;4:4md\x1b[0;4:5me\x1b[0mf\x1b[4;58;2;9;8;7mg",
+        );
+        let kinds: Vec<Underline> = (0..6).map(|col| s.cell(0, col).underline).collect();
+        assert_eq!(
+            kinds,
+            [
+                Underline::Single,
+                Underline::Double,
+                Underline::Curly,
+                Underline::Dotted,
+                Underline::Dashed,
+                Underline::None
+            ]
+        );
+        assert_eq!(s.cell(0, 0).underline_color, None);
+        assert_eq!(s.cell(0, 6).underline_color, Some(Rgb::new(9, 8, 7)));
+    }
+
+    #[test]
+    fn a_wide_character_takes_two_cells() {
+        let s = shot("中x".as_bytes());
+        assert_eq!(
+            (s.cell(0, 0).c, s.cell(0, 0).flags),
+            ('中', CellFlags::WIDE)
+        );
+        assert_eq!(s.cell(0, 1).flags, CellFlags::WIDE_SPACER);
+        assert_eq!(s.cell(0, 2).c, 'x');
+    }
+
+    #[test]
+    fn a_wide_character_that_does_not_fit_leaves_a_plain_gap() {
+        // 19 letters, then a wide character: it moves to the next row whole.
+        let mut bytes = vec![b'a'; 19];
+        bytes.extend("中".bytes());
+        let s = shot(&bytes);
+        assert_eq!(
+            (s.cell(0, 19).c, s.cell(0, 19).flags),
+            (' ', CellFlags::empty())
+        );
+        assert_eq!(
+            (s.cell(1, 0).c, s.cell(1, 0).flags),
+            ('中', CellFlags::WIDE)
+        );
+    }
+
+    #[test]
+    fn combining_characters_stay_with_their_base() {
+        let s = shot("e\u{301}x".as_bytes());
+        assert_eq!(s.cell(0, 0).c, 'e');
+        assert_eq!(s.cluster(s.cell(0, 0)), Some("e\u{301}"));
+        assert_eq!(s.cluster(s.cell(0, 1)), None);
+        let stray = Cell {
+            cluster: 99,
+            ..*s.cell(0, 1)
+        };
+        assert_eq!(s.cluster(&stray), None);
+    }
+
+    #[test]
+    fn a_cell_with_endless_combining_marks_gives_a_short_cluster() {
+        let mut bytes = b"e".to_vec();
+        for _ in 0..5000 {
+            bytes.extend("\u{301}".bytes());
+        }
+        bytes.push(b'x');
+        let s = shot(&bytes);
+        let cluster = s.cluster(s.cell(0, 0)).expect("a cluster");
+        assert_eq!(cluster.chars().count(), MAX_CLUSTER);
+        assert!(cluster.starts_with("e\u{301}\u{301}"));
+        assert_eq!(s.cell(0, 1).c, 'x');
+    }
+
+    #[test]
+    fn a_tab_is_blank_cells() {
+        let s = shot(b"a\tb");
+        assert_eq!((s.cell(0, 1).c, s.cell(0, 8).c), (' ', 'b'));
+    }
+
+    #[test]
+    fn the_cursor_is_where_the_program_left_it() {
+        let at = |bytes: &[u8]| shot(bytes).cursor;
+        assert_eq!(
+            at(b"ab"),
+            Some(ScreenCursor {
+                row: 0,
+                col: 2,
+                style: CursorStyle::Block,
+                blinking: false
+            })
+        );
+        assert_eq!(at(b"ab\x1b[?25l"), None);
+        let look = |bytes: &[u8]| at(bytes).map(|cursor| (cursor.style, cursor.blinking));
+        assert_eq!(look(b"\x1b[6 q"), Some((CursorStyle::Beam, false)));
+        assert_eq!(look(b"\x1b[5 q"), Some((CursorStyle::Beam, true)));
+        assert_eq!(look(b"\x1b[4 q"), Some((CursorStyle::Underline, false)));
+        assert_eq!(look(b"\x1b[1 q"), Some((CursorStyle::Block, true)));
+        assert_eq!(
+            at(b"\r\n\r\nx").map(|cursor| (cursor.row, cursor.col)),
+            Some((2, 1))
+        );
+    }
+
+    #[test]
+    fn the_cursor_on_the_second_half_of_a_wide_character_is_on_the_character() {
+        // The program moves the cursor onto the spacer cell.
+        let s = shot("中\x1b[1;2H".as_bytes());
+        assert_eq!(
+            s.cursor.map(|cursor| (cursor.row, cursor.col)),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn the_default_cursor_is_the_configured_one() {
+        let palette = Palette::from_config(&Colors::default());
+        let configured = CursorConfig {
+            style: CursorStyle::Underline,
+            blink: true,
+        };
+        let look = |bytes: &[u8]| {
+            replay_snapshot(bytes, 20, 5, 100, &palette, configured)
+                .cursor
+                .map(|cursor| (cursor.style, cursor.blinking))
+        };
+        assert_eq!(look(b""), Some((CursorStyle::Underline, true)));
+        assert_eq!(
+            look(b"\x1b[6 q\x1b[0 q"),
+            Some((CursorStyle::Underline, true))
+        );
+        // A shape the program asked for by name is as it asked, blinking or not.
+        assert_eq!(look(b"\x1b[2 q"), Some((CursorStyle::Block, false)));
+    }
+
+    #[test]
+    fn a_snapshot_is_refilled_not_added_to() {
+        let palette = Palette::from_config(&Colors::default());
+        let cursor = CursorConfig::default();
+        let mut snapshot = Snapshot::default();
+        fill(
+            &replayed("e\u{301}".as_bytes(), 20, 5, 100, cursor),
+            &palette,
+            &mut snapshot,
+        );
+        assert_eq!((snapshot.cells.len(), snapshot.clusters.len()), (100, 1));
+        assert!(snapshot.cursor.is_some());
+        let other = b"x\x1b[?25l";
+        fill(&replayed(other, 4, 2, 0, cursor), &palette, &mut snapshot);
+        assert_eq!(snapshot, replay_snapshot(other, 4, 2, 0, &palette, cursor));
+        assert_eq!(
+            (snapshot.cols, snapshot.rows, snapshot.cells.len()),
+            (4, 2, 8)
+        );
+        assert_eq!((snapshot.clusters.len(), snapshot.cursor), (0, None));
+    }
+}

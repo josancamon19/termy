@@ -13,8 +13,8 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 /// The default configuration with comments, written to disk on first run.
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("default.toml");
 
-/// An sRGB color, written `"#rrggbb"` in the config file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// An sRGB color, written `"#rrggbb"` in the config file. The default is black.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rgb {
     pub r: u8,
     pub g: u8,
@@ -194,7 +194,7 @@ pub enum CursorStyle {
     Underline,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CursorConfig {
     pub style: CursorStyle,

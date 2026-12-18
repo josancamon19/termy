@@ -199,6 +199,7 @@ fn start(args: &[String]) -> Result<(), Failure> {
         },
         scrollback,
         palette: Palette::from_config(&Config::default().colors),
+        cursor: Config::default().cursor,
         capture_raw: CAPTURE,
     };
 

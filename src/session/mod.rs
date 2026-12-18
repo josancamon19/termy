@@ -7,6 +7,7 @@
 
 pub mod osc_tap;
 pub mod palette;
+pub mod snapshot;
 pub mod status;
 
 use std::borrow::Cow;
@@ -30,8 +31,10 @@ use alacritty_terminal::vte::ansi::{self, Processor};
 
 use self::osc_tap::{OscTap, TapEvent};
 use self::palette::Palette;
+pub use self::snapshot::{Cell, CellFlags, MAX_CLUSTER, ScreenCursor, Snapshot, Underline};
 pub use self::status::{BlockedOn, ProgramState, ProgramStatus};
 use self::status::{Message, Records};
+use crate::config::{CursorConfig, CursorStyle};
 use crate::input::keys::{KeyMode, KittyFlags};
 use crate::input::mouse::MouseMode;
 use crate::pty::{self, Pty, PtySize, PtyWriter, SpawnOptions};
@@ -100,6 +103,8 @@ pub struct SessionOptions {
     /// Lines of scrollback to keep.
     pub scrollback: usize,
     pub palette: Palette,
+    /// The cursor a program gets when it asks for the default one.
+    pub cursor: CursorConfig,
     /// How many of the most recent output bytes to keep for [`Session::take_raw`];
     /// 0 keeps none.
     pub capture_raw: usize,
@@ -251,7 +256,7 @@ impl Session {
             outbox: Arc::clone(&outbox),
         };
         let engine = Term::new(
-            engine_config(opts.scrollback),
+            engine_config(opts.scrollback, opts.cursor),
             &GridSize::of(size),
             listener,
         );
@@ -360,6 +365,15 @@ impl Session {
     /// The scrollback followed by the screen, as [`Session::screen_text`] gives it.
     pub fn history_text(&self) -> String {
         rows_text(&self.term.lock(), true)
+    }
+
+    /// Fills `into` with what the screen shows now, reusing what `into` has allocated.
+    /// Waits while the reader is handling a batch of output.
+    pub fn snapshot(&self, into: &mut Snapshot) {
+        // In the reader's order: the engine, then the palette.
+        let engine = self.term.lock();
+        let palette = lock(&self.shared.palette);
+        snapshot::fill(&engine, &palette, into);
     }
 
     /// Replaces the colors reported to programs that ask. Colors a program has set
@@ -839,9 +853,17 @@ fn window_size(size: PtySize) -> WindowSize {
     }
 }
 
-fn engine_config(scrollback: usize) -> EngineConfig {
+fn engine_config(scrollback: usize, cursor: CursorConfig) -> EngineConfig {
     EngineConfig {
         scrolling_history: scrollback,
+        default_cursor_style: ansi::CursorStyle {
+            shape: match cursor.style {
+                CursorStyle::Block => ansi::CursorShape::Block,
+                CursorStyle::Beam => ansi::CursorShape::Beam,
+                CursorStyle::Underline => ansi::CursorShape::Underline,
+            },
+            blinking: cursor.blink,
+        },
         kitty_keyboard: true,
         // Programs may put text on the clipboard but never read it.
         osc52: Osc52::OnlyCopy,
@@ -962,23 +984,53 @@ fn give<T: EventListener>(
     parser.advance(engine, &bytes[given..]);
 }
 
-/// What the screen and scrollback hold after `bytes`, without a program or a
-/// pseudo-terminal: for checking recorded output against the engine.
-pub fn replay(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> String {
+/// An engine that has been given `bytes` as a session's reader gives a program's
+/// output, without a program or a pseudo-terminal.
+fn replayed(
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    scrollback: usize,
+    cursor: CursorConfig,
+) -> Term<VoidListener> {
     let size = clamped(PtySize {
         cols,
         rows,
         cell_width: 0,
         cell_height: 0,
     });
-    let mut engine = Term::new(engine_config(scrollback), &GridSize::of(size), VoidListener);
+    let config = engine_config(scrollback, cursor);
+    let mut engine = Term::new(config, &GridSize::of(size), VoidListener);
     let mut parser: Processor = Processor::new();
     let mut found = Vec::new();
     OscTap::default().feed(bytes, &mut found);
     give(&mut parser, &mut engine, bytes, &found, |_| {});
     // What a synchronized update still holds would be shown when its time ran out.
     parser.stop_sync(&mut engine);
+    engine
+}
+
+/// What the screen and scrollback hold after `bytes`, without a program or a
+/// pseudo-terminal: for checking recorded output against the engine.
+pub fn replay(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> String {
+    let engine = replayed(bytes, cols, rows, scrollback, CursorConfig::default());
     rows_text(&engine, true)
+}
+
+/// What the screen shows after `bytes`, as [`Session::snapshot`] gives it, without a
+/// program or a pseudo-terminal.
+pub fn replay_snapshot(
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    scrollback: usize,
+    palette: &Palette,
+    cursor: CursorConfig,
+) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    let engine = replayed(bytes, cols, rows, scrollback, cursor);
+    snapshot::fill(&engine, palette, &mut snapshot);
+    snapshot
 }
 
 #[cfg(test)]
@@ -1150,7 +1202,8 @@ mod tests {
             sink: Arc::clone(&sink),
             outbox: Arc::clone(&outbox),
         };
-        let engine = Term::new(engine_config(10), &GridSize::of(size), listener);
+        let config = engine_config(10, CursorConfig::default());
+        let engine = Term::new(config, &GridSize::of(size), listener);
         let term: SharedTerm = Arc::new(FairMutex::new(engine));
         let colors = crate::config::Config::default().colors;
         let shared = Arc::new(Shared {

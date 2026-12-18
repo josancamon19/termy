@@ -4,12 +4,16 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use termy::config::{Config, Rgb};
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use termy::config::{Config, CursorConfig, CursorStyle, Rgb};
 use termy::input::keys::KittyFlags;
 use termy::pty::{PtySize, SpawnOptions};
 use termy::session::palette::Palette;
 use termy::session::{
-    BlockedOn, ProgramState, ProgramStatus, Session, SessionEvent, SessionOptions,
+    BlockedOn, CellFlags, ProgramState, ProgramStatus, Session, SessionEvent, SessionOptions,
+    Snapshot,
 };
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -33,6 +37,7 @@ fn options(program: &str, args: &[&str]) -> SessionOptions {
         },
         scrollback: 1000,
         palette: Palette::from_config(&Config::default().colors),
+        cursor: Config::default().cursor,
         capture_raw: 1 << 20,
     }
 }
@@ -936,4 +941,121 @@ fn sessions_run_side_by_side() {
             SessionEvent::Exited(n as i32)
         );
     }
+}
+
+/// What a row of a snapshot reads, without the blanks at its end.
+fn row_text(snapshot: &Snapshot, row: usize) -> String {
+    let text: String = (0..snapshot.cols)
+        .map(|col| snapshot.cell(row, col).c)
+        .collect();
+    text.trim_end().to_owned()
+}
+
+#[test]
+fn the_snapshot_shows_what_the_program_printed() {
+    let (s, _rx) = start("printf '\\033[31mred'; sleep 5");
+    wait_text(&s, "red");
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert_eq!(
+        (snapshot.cols, snapshot.rows, snapshot.cells.len()),
+        (80, 24, 80 * 24)
+    );
+    assert_eq!(row_text(&snapshot, 0), "red");
+    let red = Config::default().colors.red;
+    assert!((0..3).all(|col| snapshot.cell(0, col).fg == red));
+    assert_eq!(
+        snapshot.cursor.map(|cursor| (cursor.row, cursor.col)),
+        Some((0, 3))
+    );
+    // Taken again into a snapshot that already holds something, it is the same.
+    let mut again = snapshot.clone();
+    s.snapshot(&mut again);
+    assert_eq!(again, snapshot);
+}
+
+#[test]
+fn scrolled_back_the_snapshot_shows_history_and_the_cursor_where_its_line_went() {
+    // Thirty lines into ten rows, then the cursor back to the top left corner.
+    let script = "i=1; while [ $i -le 30 ]; do printf 'line %d\\r\\n' $i; i=$((i+1)); done; \
+                  printf 'END\\033[H'; sleep 5";
+    let (events, _received) = mpsc::channel();
+    let mut opts = options("/bin/sh", &["-c", script]);
+    opts.spawn.size = size(20, 10);
+    let s = Session::spawn(opts, Arc::new(events)).unwrap();
+    wait_text(&s, "END");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.cursor().row != 0 {
+        assert!(Instant::now() < deadline, "the cursor never went home");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert_eq!(row_text(&snapshot, 0), "line 22");
+    assert_eq!(row_text(&snapshot, 9), "END");
+    assert_eq!(
+        snapshot.cursor.map(|cursor| (cursor.row, cursor.col)),
+        Some((0, 0))
+    );
+
+    s.term().lock().scroll_display(Scroll::Delta(5));
+    s.snapshot(&mut snapshot);
+    assert_eq!(row_text(&snapshot, 0), "line 17");
+    assert_eq!(row_text(&snapshot, 5), "line 22");
+    assert_eq!(
+        snapshot.cursor.map(|cursor| (cursor.row, cursor.col)),
+        Some((5, 0))
+    );
+
+    s.term().lock().scroll_display(Scroll::Delta(5));
+    s.snapshot(&mut snapshot);
+    assert_eq!(row_text(&snapshot, 0), "line 12");
+    assert_eq!(snapshot.cursor, None, "its line is below the screen now");
+}
+
+#[test]
+fn selected_cells_are_marked() {
+    let (s, _rx) = start("printf 'abcdefgh\\r\\nsecond'; sleep 5");
+    wait_text(&s, "second");
+    {
+        let mut engine = s.term().lock();
+        let from = Point::new(Line(0), Column(2));
+        let mut selection = Selection::new(SelectionType::Simple, from, Side::Left);
+        selection.update(Point::new(Line(0), Column(5)), Side::Right);
+        engine.selection = Some(selection);
+    }
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    let selected = |row: usize| -> Vec<usize> {
+        (0..80)
+            .filter(|&col| snapshot.cell(row, col).flags.contains(CellFlags::SELECTED))
+            .collect()
+    };
+    assert_eq!(selected(0), [2, 3, 4, 5]);
+    assert_eq!(selected(1), [] as [usize; 0]);
+}
+
+#[test]
+fn the_default_cursor_of_a_session_is_the_configured_one() {
+    let (events, _received) = mpsc::channel();
+    let mut opts = options(
+        "/bin/sh",
+        &["-c", "printf 'A'; sleep 1; printf '\\033[2 qB'; sleep 5"],
+    );
+    opts.cursor = CursorConfig {
+        style: CursorStyle::Beam,
+        blink: true,
+    };
+    let s = Session::spawn(opts, Arc::new(events)).unwrap();
+    let mut snapshot = Snapshot::default();
+    let mut look = |text: &str| {
+        wait_text(&s, text);
+        s.snapshot(&mut snapshot);
+        snapshot
+            .cursor
+            .map(|cursor| (cursor.style, cursor.blinking))
+    };
+    assert_eq!(look("A"), Some((CursorStyle::Beam, true)));
+    assert_eq!(look("AB"), Some((CursorStyle::Block, false)));
 }

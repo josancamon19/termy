@@ -180,6 +180,7 @@ fn answers_nobody_reads_do_not_pile_up() {
             },
             scrollback: 0,
             palette: Palette::from_config(&Config::default().colors),
+            cursor: Config::default().cursor,
             capture_raw: 0,
         };
         let session = Session::spawn(options, Arc::new(events)).unwrap();

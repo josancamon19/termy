@@ -75,6 +75,7 @@ impl Agent {
             },
             scrollback: 1000,
             palette: Palette::from_config(&Config::default().colors),
+            cursor: Config::default().cursor,
             capture_raw: 1 << 20,
         };
         let session = Session::spawn(options, Arc::new(events))
