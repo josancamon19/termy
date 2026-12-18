@@ -8,7 +8,9 @@ use termy::config::{Config, Rgb};
 use termy::input::keys::KittyFlags;
 use termy::pty::{PtySize, SpawnOptions};
 use termy::session::palette::Palette;
-use termy::session::{Session, SessionEvent, SessionOptions};
+use termy::session::{
+    BlockedOn, ProgramState, ProgramStatus, Session, SessionEvent, SessionOptions,
+};
 
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
@@ -252,6 +254,268 @@ fn queries_are_answered_in_arrival_order() {
     assert!(osc < da && da < kitty && kitty < cpr, "{flat}");
 }
 
+/// The answer to "which terminal is this?".
+fn version_reply() -> String {
+    format!("\x1bP>|termy {}\x1b\\", env!("CARGO_PKG_VERSION"))
+}
+
+#[test]
+fn the_terminal_says_which_it_is_when_asked() {
+    let reply = version_reply();
+    let (s, _rx) = start(&format!(
+        "stty raw -echo; printf '\\033[>0q'; head -c {} | od -An -c | tr -d ' \\n'; echo; sleep 5",
+        reply.len()
+    ));
+    let text = wait_text(&s, "033\\");
+    assert_eq!(
+        flat(&text),
+        format!("033P>|termy{}033\\", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn a_program_is_told_that_its_status_reports_are_kept() {
+    let (s, _rx) = start(
+        "stty raw -echo; printf '\\033]7501;?\\033\\\\'; head -c 10 | od -An -c | tr -d ' \\n'; echo; sleep 5",
+    );
+    let text = wait_text(&s, "033\\");
+    assert_eq!(flat(&text), "033]7501;?033\\");
+}
+
+#[test]
+fn answers_of_all_kinds_come_in_the_order_of_the_questions() {
+    // What Claude Code asks at startup: which terminal, keyboard protocol, status
+    // reports, and last what every terminal answers. An answer after that last one
+    // would be taken for "not supported".
+    let total = version_reply().len() + 5 + 10 + 5;
+    let (s, _rx) = start(&format!(
+        "stty raw -echo; printf '\\033[>0q\\033[?u\\033]7501;?\\007\\033[c'; head -c {total} | od -An -c | tr -d ' \\n'; echo; sleep 5"
+    ));
+    let text = wait_text(&s, "[?6c");
+    let flat = flat(&text);
+    let at = |part: &str| {
+        flat.find(part)
+            .unwrap_or_else(|| panic!("no {part} in {flat}"))
+    };
+    let (version, keyboard, status, device) =
+        (at("P>|termy"), at("[?0u"), at("]7501;?"), at("[?6c"));
+    assert!(
+        version < keyboard && keyboard < status && status < device,
+        "{flat}"
+    );
+}
+
+#[test]
+fn answers_keep_their_order_when_the_device_question_comes_first() {
+    let total = 5 + 10 + version_reply().len() + 6;
+    let (s, _rx) = start(&format!(
+        "stty raw -echo; printf '\\033[c\\033]7501;?\\033\\\\\\033[>q\\033[6n'; head -c {total} | od -An -c | tr -d ' \\n'; echo; sleep 5"
+    ));
+    let text = wait_text(&s, "R");
+    let flat = flat(&text);
+    let at = |part: &str| {
+        flat.find(part)
+            .unwrap_or_else(|| panic!("no {part} in {flat}"))
+    };
+    let (device, status, version, cursor) =
+        (at("[?6c"), at("]7501;?"), at("P>|termy"), at("[1;1R"));
+    assert!(
+        device < status && status < version && version < cursor,
+        "{flat}"
+    );
+}
+
+#[test]
+fn a_question_split_between_two_writes_is_answered_in_its_place() {
+    let (s, _rx) = start(
+        "stty raw -echo; printf '\\033[?u\\033]75'; sleep 0.2; printf '01;?\\007\\033[c'; head -c 20 | od -An -c | tr -d ' \\n'; echo; sleep 5",
+    );
+    let text = wait_text(&s, "[?6c");
+    assert_eq!(flat(&text), "033[?0u033]7501;?033\\033[?6c");
+}
+
+/// Waits for the next report of what the programs are doing.
+fn next_status(received: &Receiver<SessionEvent>) -> Option<ProgramStatus> {
+    match wait_event(received, |event| matches!(event, SessionEvent::Status(_))) {
+        SessionEvent::Status(status) => status,
+        _ => unreachable!(),
+    }
+}
+
+/// Waits until the programs are reported to be in the state `wanted`.
+fn wait_status(received: &Receiver<SessionEvent>, wanted: Option<ProgramState>) {
+    wait_event(received, |event| {
+        matches!(event, SessionEvent::Status(status)
+            if status.as_ref().map(|status| status.state) == wanted)
+    });
+}
+
+/// Runs `/bin/zsh -f`, a shell with job control, and waits for its prompt.
+fn start_shell() -> (Session, Receiver<SessionEvent>) {
+    let (events, received) = mpsc::channel();
+    let mut options = options("/bin/zsh", &["-f"]);
+    options.spawn.env = vec![("PS1".into(), "ready> ".into())];
+    let session = Session::spawn(options, Arc::new(events)).unwrap();
+    wait_text(&session, "ready>");
+    (session, received)
+}
+
+#[test]
+fn a_program_reports_what_it_is_doing() {
+    let (s, rx) = start(
+        "printf '\\033]7501;state=working:app=agent:progress=40\\033\\\\'; read x; printf '\\033]7501;state=blocked:kind=permission:msg=T0s/\\007'; read x; printf '\\033]7501;state=clear\\033\\\\'; sleep 5",
+    );
+    assert_eq!(
+        next_status(&rx),
+        Some(ProgramStatus {
+            state: ProgramState::Working,
+            progress: Some(40),
+            app: Some("agent".into()),
+            title: None,
+            message: None,
+        })
+    );
+    s.write(&b"\n"[..]);
+    assert_eq!(
+        next_status(&rx),
+        Some(ProgramStatus {
+            state: ProgramState::Blocked(Some(BlockedOn::Permission)),
+            progress: None,
+            app: None,
+            title: None,
+            message: Some("OK?".into()),
+        })
+    );
+    s.write(&b"\n"[..]);
+    assert_eq!(next_status(&rx), None);
+}
+
+#[test]
+fn the_most_urgent_report_is_the_one_passed_on() {
+    let (s, rx) = start(
+        "printf '\\033]7501;state=working\\007'; read x; printf '\\033]7501;state=done:id=task\\007'; read x; printf '\\033]7501;state=working:progress=9\\007\\033]1;fence\\007'; read x; printf '\\033]7501;state=clear:id=task\\007'; sleep 5",
+    );
+    assert_eq!(next_status(&rx).unwrap().state, ProgramState::Working);
+    s.write(&b"\n"[..]);
+    assert_eq!(next_status(&rx).unwrap().state, ProgramState::Done);
+    s.write(&b"\n"[..]);
+    // Work going on elsewhere does not take the place of something finished: nothing
+    // is reported for it.
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            SessionEvent::Status(status) => panic!("reported {status:?}"),
+            SessionEvent::TabTitle(title) if title == "fence" => break,
+            _ => {}
+        }
+    }
+    s.write(&b"\n"[..]);
+    assert_eq!(
+        next_status(&rx).map(|status| (status.state, status.progress)),
+        Some((ProgramState::Working, Some(9)))
+    );
+}
+
+#[test]
+fn a_full_reset_forgets_what_programs_reported() {
+    let (s, rx) = start(
+        "printf '\\033]7501;state=done\\007\\033]7501;state=error:id=a\\007'; read x; printf '\\033c'; sleep 5",
+    );
+    wait_status(&rx, Some(ProgramState::Error));
+    s.write(&b"\n"[..]);
+    assert_eq!(next_status(&rx), None);
+}
+
+#[test]
+fn a_new_shell_prompt_ends_what_was_under_way_but_not_what_was_finished() {
+    let (s, rx) = start(
+        "printf '\\033]7501;state=error:id=a\\007\\033]7501;state=blocked\\007'; read x; printf '\\033]133;A\\007'; read x; printf '\\033]7501;state=working\\007'; read x; printf '\\033]133;A;aid=1\\033\\\\'; read x; printf '\\033]7501;state=clear:id=a\\007'; sleep 5",
+    );
+    wait_status(&rx, Some(ProgramState::Blocked(None)));
+    s.write(&b"\n"[..]);
+    assert_eq!(next_status(&rx).unwrap().state, ProgramState::Error);
+    // A program that is working while something failed earlier: the failure stays
+    // the status, so the prompt that ends the work changes nothing to report. Taking
+    // the failure away after it shows that the work was forgotten.
+    s.write(&b"\n\n\n"[..]);
+    assert_eq!(next_status(&rx), None);
+}
+
+#[test]
+fn what_a_program_was_doing_is_forgotten_when_the_shell_takes_the_terminal_back() {
+    // A shell with job control puts each command in the foreground of the terminal
+    // and takes it back when the command ends, however it ends.
+    let (s, rx) = start_shell();
+    s.write(
+        &b"/bin/sh -c 'printf \"\\033]7501;state=done:id=task\\007\\033]7501;state=blocked\\007\"; read x'\n"[..],
+    );
+    wait_status(&rx, Some(ProgramState::Blocked(None)));
+    // The command ends without clearing anything.
+    s.write(&b"\n"[..]);
+    assert_eq!(next_status(&rx).unwrap().state, ProgramState::Done);
+}
+
+#[test]
+fn reports_last_while_their_program_stays_in_the_foreground() {
+    let (s, rx) = start_shell();
+    s.write(
+        &b"/bin/sh -c 'printf \"\\033]7501;state=working\\007\"; read x; echo more output; printf \"\\033]1;fence\\007\"; read x'\n"[..],
+    );
+    assert_eq!(next_status(&rx).unwrap().state, ProgramState::Working);
+    s.write(&b"\n"[..]);
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            SessionEvent::Status(status) => panic!("reported {status:?}"),
+            SessionEvent::TabTitle(title) if title == "fence" => break,
+            _ => {}
+        }
+    }
+    s.write(&b"\n"[..]);
+    assert_eq!(next_status(&rx), None);
+}
+
+#[test]
+fn what_a_program_was_doing_is_forgotten_before_its_exit_is_reported() {
+    let (s, rx) = start("printf '\\033]7501;state=working\\007'; read x; exit 4");
+    assert_eq!(next_status(&rx).unwrap().state, ProgramState::Working);
+    s.write(&b"\n"[..]);
+    let mut seen = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            SessionEvent::Wake => {}
+            SessionEvent::Exited(code) => {
+                seen.push(SessionEvent::Exited(code));
+                break;
+            }
+            event => seen.push(event),
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![SessionEvent::Status(None), SessionEvent::Exited(4)]
+    );
+}
+
+#[test]
+fn what_a_program_finished_is_still_known_when_it_has_exited() {
+    let (_s, rx) = start("printf '\\033]7501;state=done\\007'; exit 0");
+    let mut seen = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            SessionEvent::Wake => {}
+            SessionEvent::Exited(code) => {
+                seen.push(SessionEvent::Exited(code));
+                break;
+            }
+            event => seen.push(event),
+        }
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        matches!(&seen[0], SessionEvent::Status(Some(status)) if status.state == ProgramState::Done),
+        "{seen:?}"
+    );
+}
+
 #[test]
 fn set_palette_changes_colour_replies() {
     let (s, _rx) = start(
@@ -286,6 +550,24 @@ fn pixel_size_reply_uses_the_current_size() {
     s.write(&b"\n"[..]);
     // Height then width, in pixels: 30 rows of 20, 100 columns of 10.
     wait_text(&s, "[4;600;1000t");
+}
+
+#[test]
+fn the_size_of_a_cell_is_reported_as_it_is_now() {
+    let (s, _rx) = start(
+        "stty raw -echo; printf '\\033[16t'; head -c 9 | od -An -c | tr -d ' \\n'; echo; read -r x; printf '\\033[14t\\033[16t\\033[c'; head -c 28 | od -An -c | tr -d ' \\n'; echo; sleep 5",
+    );
+    // Height then width, in pixels.
+    wait_text(&s, "033[6;18;9t");
+    s.resize(PtySize {
+        cols: 100,
+        rows: 30,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    s.write(&b"\n"[..]);
+    // Between the answers to the questions before and after it.
+    wait_text(&s, "033[4;600;1000t033[6;20;10t033[?6c");
 }
 
 #[test]

@@ -2,10 +2,11 @@
 //! scripts type into it and read its screen. A development tool.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -20,10 +21,11 @@ termy-probe runs a program in a Termy session without a window, for scripts and 
 
 Start a session (stays in the foreground; prints \"ready\" once it can be used):
   termy-probe start [--socket PATH] [--cols N] [--rows N] [--cwd DIR] [--env NAME=VALUE]...
-                    [--unset NAME]... [--scrollback N] [--lifetime SECONDS]
+                    [--unset NAME]... [--scrollback N] [--lifetime SECONDS] [--log FILE]
                     -- PROGRAM [ARGS...]
   With --lifetime the session ends by itself after that long, so that a script that
-  fails half-way cannot leave it running.
+  fails half-way cannot leave it running. With --log, what the terminal answered to
+  the program's questions, and what it did not understand, is added to FILE.
 
 Use it, from anywhere:
   termy-probe send TEXT             type text; \\n \\r \\t \\e \\xNN \\\\ are understood
@@ -146,6 +148,7 @@ fn start(args: &[String]) -> Result<(), Failure> {
             "unset",
             "scrollback",
             "lifetime",
+            "log",
         ],
         &[],
     )
@@ -175,6 +178,9 @@ fn start(args: &[String]) -> Result<(), Failure> {
         Some(seconds) => Some(number("--lifetime", &seconds).map_err(unusable)?),
         None => None,
     };
+    if let Some(path) = parsed.one("log").map_err(unusable)? {
+        log_to(&path).map_err(|error| unusable(format!("cannot log to {path}: {error}")))?;
+    }
     let mut env = Vec::new();
     for pair in parsed.all("env") {
         match pair.split_once('=') {
@@ -212,6 +218,39 @@ fn start(args: &[String]) -> Result<(), Failure> {
     server
         .run()
         .map_err(|error| unusable(format!("stopped serving: {error}")))
+}
+
+/// Appends what the library logs to the file at `path`, a line each.
+fn log_to(path: &str) -> std::io::Result<()> {
+    struct FileLog(Mutex<File>);
+
+    impl log::Log for FileLog {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Debug
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = writeln!(
+                    file,
+                    "{} {}: {}",
+                    record.level(),
+                    record.target(),
+                    record.args()
+                );
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOG: OnceLock<FileLog> = OnceLock::new();
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    if log::set_logger(LOG.get_or_init(|| FileLog(Mutex::new(file)))).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+    Ok(())
 }
 
 /// Turns a client command and its arguments into the socket to ask and what to ask.

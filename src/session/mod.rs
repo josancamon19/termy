@@ -7,6 +7,7 @@
 
 pub mod osc_tap;
 pub mod palette;
+pub mod status;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -29,6 +30,8 @@ use alacritty_terminal::vte::ansi::{self, Processor};
 
 use self::osc_tap::{OscTap, TapEvent};
 use self::palette::Palette;
+pub use self::status::{BlockedOn, ProgramState, ProgramStatus};
+use self::status::{Message, Records};
 use crate::input::keys::{KeyMode, KittyFlags};
 use crate::input::mouse::MouseMode;
 use crate::pty::{self, Pty, PtySize, PtyWriter, SpawnOptions};
@@ -67,6 +70,10 @@ pub enum SessionEvent {
     ClipboardStore(String),
     /// The program changed whether the cursor blinks.
     CursorBlinkingChange,
+    /// What the programs in the session say they are doing has changed. Of all they
+    /// reported, this is what most needs the user; `None` when nothing is reported
+    /// any more.
+    Status(Option<ProgramStatus>),
     /// The program has exited with this code. All of its output is on the screen.
     Exited(i32),
 }
@@ -143,6 +150,7 @@ enum Reply {
     Text(String),
     Color(usize, Arc<dyn Fn(ansi::Rgb) -> String + Sync + Send>),
     PixelSize(Arc<dyn Fn(WindowSize) -> String + Sync + Send>),
+    CellSize,
 }
 
 impl EventListener for Listener {
@@ -284,6 +292,8 @@ impl Session {
             child,
             parser: Processor::new(),
             tap: OscTap::default(),
+            records: Records::default(),
+            reported: None,
         });
 
         Ok(Session {
@@ -417,6 +427,10 @@ struct Reader {
     child: Child,
     parser: Processor,
     tap: OscTap,
+    /// What the programs reported about themselves.
+    records: Records,
+    /// The status the sink was last told.
+    reported: Option<ProgramStatus>,
 }
 
 enum Waited {
@@ -500,16 +514,59 @@ impl Reader {
         lock(&self.shared.capture).push(bytes);
         {
             let mut engine = self.term.lock();
-            self.parser.advance(&mut *engine, bytes);
+            let mut parsed = 0;
+            for (end, event) in &found {
+                // The questions the tap answers: the engine is given the output up
+                // to each, so that its own answers to what came before go first.
+                let answer = match event {
+                    TapEvent::Status(Message::Query) => Reply::Text(status::SUPPORTED.into()),
+                    TapEvent::VersionQuery => Reply::Text(version()),
+                    TapEvent::CellSizeQuery => Reply::CellSize,
+                    _ => continue,
+                };
+                self.parser.advance(&mut *engine, &bytes[parsed..*end]);
+                parsed = *end;
+                lock(&self.outbox.replies).push(answer);
+            }
+            self.parser.advance(&mut *engine, &bytes[parsed..]);
             // Still locked: an answer must describe the engine as the query found it.
             self.answer(&engine);
         }
-        for event in found {
+        // Whether what the programs reported may have changed.
+        let mut reported = false;
+        for (_, event) in found {
             self.sink.send(match event {
                 TapEvent::Attention(message) => SessionEvent::Attention(message),
                 TapEvent::TabTitle(title) => SessionEvent::TabTitle(title),
                 TapEvent::WorkingDirectory(path) => SessionEvent::WorkingDirectory(path),
+                TapEvent::Status(message) => {
+                    self.records.apply(message, self.foreground());
+                    reported = true;
+                    continue;
+                }
+                TapEvent::PromptStart => {
+                    self.records.forget_running();
+                    reported = true;
+                    continue;
+                }
+                TapEvent::Reset => {
+                    self.records.forget_all();
+                    reported = true;
+                    continue;
+                }
+                TapEvent::VersionQuery | TapEvent::CellSizeQuery => continue,
             });
+        }
+        // A program that left the foreground of the terminal, as one does that ended
+        // without a word, is no longer doing what it last said.
+        if self.records.has_running() {
+            let foreground = self.foreground();
+            if foreground > 0 {
+                reported |= self.records.forget_running_except(foreground);
+            }
+        }
+        if reported {
+            self.report_status();
         }
         self.ring();
         // Nothing to draw when all of it went into a synchronized update still open.
@@ -531,6 +588,21 @@ impl Reader {
     fn ring(&self) {
         if self.outbox.bell.swap(false, Ordering::Relaxed) {
             self.sink.send(SessionEvent::Bell);
+        }
+    }
+
+    /// The process group in the foreground of the terminal: the shell at its prompt,
+    /// or the command it is running. Not a positive number when there is none.
+    fn foreground(&self) -> libc::pid_t {
+        unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) }
+    }
+
+    /// Tells the sink what the programs are doing, if that has changed.
+    fn report_status(&mut self) {
+        let status = self.records.most_urgent();
+        if status != self.reported {
+            self.reported.clone_from(&status);
+            self.sink.send(SessionEvent::Status(status));
         }
     }
 
@@ -560,8 +632,14 @@ impl Reader {
                 Reply::PixelSize(format) => {
                     answer.push_str(&format(window_size(*lock(&self.shared.size))));
                 }
+                Reply::CellSize => {
+                    let size = *lock(&self.shared.size);
+                    // Height before width, as in the answer for the whole text area.
+                    answer.push_str(&format!("\x1b[6;{};{}t", size.cell_height, size.cell_width));
+                }
             }
         }
+        log::debug!("answered {answer:?}");
         self.writer.write(answer.into_bytes());
     }
 
@@ -571,6 +649,10 @@ impl Reader {
             self.end_synchronized_update();
         }
         let code = collect(&mut self.child, &self.shared);
+        // With the program gone nothing is under way any more; what it finished or
+        // failed at is still worth knowing.
+        self.records.forget_running();
+        self.report_status();
         self.sink.send(SessionEvent::Exited(code));
     }
 
@@ -587,10 +669,12 @@ impl Reader {
             mut child,
             parser,
             tap,
+            records,
+            reported,
         } = self;
         // The writer's thread ends, and lets go of the terminal, once nobody can
         // write any more.
-        drop((term, outbox, sink, writer, parser, tap));
+        drop((term, outbox, sink, writer, parser, tap, records, reported));
 
         // Keep reading while the program winds down: it cannot finish exiting while
         // its terminal holds output nobody has read. A program that ignores the
@@ -807,6 +891,11 @@ fn modes_of(mode: TermMode) -> Modes {
             utf8: has(TermMode::UTF8_MOUSE),
         },
     }
+}
+
+/// The answer to "which terminal is this?" (`CSI > q`): a name and a version.
+fn version() -> String {
+    format!("\x1bP>|termy {}\x1b\\", env!("CARGO_PKG_VERSION"))
 }
 
 /// A title without control characters: it is shown outside the terminal.
@@ -1064,6 +1153,8 @@ mod tests {
             child,
             parser: Processor::new(),
             tap: OscTap::default(),
+            records: Records::default(),
+            reported: None,
         };
         Rig {
             reader,

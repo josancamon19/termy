@@ -180,6 +180,20 @@ The engine ignores some sequences Termy needs. The reader scans the byte stream 
 
 BEL arrives through the engine's own `Bell` event.
 
+Added 2026-12-18, after running the real agents in the headless core (`docs/compat.md`):
+
+- `OSC 7501 ; ...` (the Program Status Protocol): what a program says it is doing: idle,
+  working, blocked on the user, done, or failed. Codex sends these reports unasked. Claude
+  Code first asks whether the terminal keeps them (`OSC 7501 ; ?`) and reports only if it is
+  answered, so the session answers. The session keeps the records and passes on the one that
+  most needs the user whenever that changes.
+- `CSI > q` (which terminal is this) and `CSI 16 t` (how big is a cell): questions the engine
+  has no answer for. The session answers them, in the order of the questions together with
+  the engine's own answers: the agents end a batch of questions with `CSI c` and read its
+  answer as "nothing more is coming".
+- `OSC 133 ; A` and `ESC c`: noticed only to drop status records that no longer hold (a new
+  shell prompt, a full reset). Shell-integration marks themselves stay a non-goal.
+
 ### Rendering
 
 - Two pipelines: solid rectangles (cell backgrounds, selection, cursor, underlines, strikes)
@@ -262,8 +276,9 @@ the launch goal.
 
 - Tabs are native macOS window tabs: system tab bar, drag to reorder or tear off.
 - Title: tab title from the program (OSC 1), else window title (OSC 0/2), else `termy`.
-- A tab that is not frontmost and receives BEL or an attention OSC gets a `●` prefix in its
-  title and increments the Dock badge. Focusing the tab clears it.
+- A tab that is not frontmost and receives BEL or an attention OSC, or whose program reports
+  that it is blocked on the user, done or failed (added 2026-12-18: the status reports above),
+  gets a `●` prefix in its title and increments the Dock badge. Focusing the tab clears it.
 - When a program asked for focus events, tab and window focus changes are reported, so Codex
   knows when the terminal is unfocused and should notify.
 - A tab closes when its shell exits.
@@ -379,7 +394,7 @@ contrast on the background. It is the starting point; Joan tunes it live.
 | Streaming | long markdown answer, code block, table; resize mid-stream | same |
 | Paste | large multi-line bracketed paste | same |
 | Images | Ctrl+V, Cmd+V with image on clipboard, dropped file path | Ctrl+V, pasted path, `-i` flag |
-| Attention | `preferredNotifChannel` = `terminal_bell`, `iterm2`, `ghostty`, `kitty` | `notification_method` = `bel`, `osc9` |
+| Attention | status reports with default settings; `preferredNotifChannel` = `terminal_bell`, `iterm2`, `ghostty`, `kitty` | status reports with default settings; `notification_method` = `bel`, `osc9` |
 | Mouse | fullscreen scrolling and clicks | n/a |
 | Exit | Ctrl+C twice, `/exit`; screen restored | same |
 
@@ -429,8 +444,11 @@ Each step ends with tests passing and a commit.
 
 ## 13. Open points for Joan (none block the build)
 
-- Claude Code only sends desktop notifications to terminals it recognizes, and Termy is new.
-  For the tab marker to light up, Claude Code needs `preferredNotifChannel` set (one line in
-  its settings). Termy will not edit that file itself.
+- Settled 2026-12-18: the tab marker needs no setting. Claude Code only sends desktop
+  notifications to terminals it recognizes, and Termy is new, but it reports what it is doing
+  through the Program Status Protocol to any terminal that answers its question, and Termy
+  now does (seen with the real program: idle, working, blocked on a permission question,
+  done). `preferredNotifChannel` remains theirs to set if they also want its notifications;
+  Termy will not edit that file itself.
 - Their zsh startup (0.3 s) could be roughly halved with small changes to `.zprofile`/`.zshrc`.
   That is their config, so it is an offer, not part of this build.

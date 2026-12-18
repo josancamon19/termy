@@ -1007,6 +1007,33 @@ fn the_command_line_reads_modes_events_and_raw_output() {
 }
 
 #[test]
+fn the_command_line_logs_what_the_program_was_answered() {
+    let log = std::env::temp_dir().join(format!("termy-probe-log-{}", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    // A query the terminal answers (what are you?), then one the engine does not know.
+    let probe = Probe::start(
+        &["--log", log.to_str().unwrap()],
+        &[
+            "/bin/sh",
+            "-c",
+            "stty raw -echo; printf '\\033[c\\033]7777;nothing\\007READY'; sleep 5",
+        ],
+    );
+    assert_eq!(probe.run(&["wait", "READY"]).status.code(), Some(0));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut logged = String::new();
+    while !(logged.contains("[?6c") && logged.contains("unhandled")) && Instant::now() < deadline {
+        logged = std::fs::read_to_string(&log).unwrap_or_default();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(logged.contains("answered \"\\u{1b}[?6c\""), "{logged}");
+    assert!(logged.contains("[unhandled osc_dispatch]"), "{logged}");
+    assert_eq!(probe.run(&["kill"]).status.code(), Some(0));
+    drop(probe);
+    std::fs::remove_file(&log).unwrap();
+}
+
+#[test]
 fn the_command_line_ends_a_session_that_outlives_its_lifetime() {
     let mut probe = Probe::start(&["--lifetime", "1"], &["/bin/sh", "-c", "sleep 30"]);
     let started = Instant::now();

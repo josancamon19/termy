@@ -1,13 +1,16 @@
-//! Picks out of a program's output the few OSC sequences the terminal engine ignores
-//! and Termy needs: requests for attention, the tab title and the working directory.
+//! Picks out of a program's output the few sequences the terminal engine ignores and
+//! Termy needs: requests for attention, the tab title, the working directory, what a
+//! program reports about its own state, and two questions the engine leaves unanswered.
 //!
-//! The tap reads the same bytes as the engine and has to agree with it on where an OSC
-//! begins and ends, or it would report text the engine printed, or miss a sequence the
-//! engine consumed. It follows `vte`'s parser for that and nothing else.
+//! The tap reads the same bytes as the engine and has to agree with it on where a
+//! sequence begins and ends, or it would report text the engine printed, or miss a
+//! sequence the engine consumed. It follows `vte`'s parser for that and nothing else.
 
 use std::borrow::Cow;
 
 use memchr::memchr;
+
+use super::status::{self, Message};
 
 /// What a program asked for through one of the tapped sequences.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +22,17 @@ pub enum TapEvent {
     TabTitle(String),
     /// OSC 7: the directory the shell is in.
     WorkingDirectory(String),
+    /// OSC 7501: the program reports what it is doing, or asks whether the terminal
+    /// keeps such reports.
+    Status(Message),
+    /// OSC 133 `A`: a shell is about to print its prompt, so no program is running.
+    PromptStart,
+    /// `CSI > q`: which terminal is this?
+    VersionQuery,
+    /// `CSI 16 t`: how many pixels is a character cell?
+    CellSizeQuery,
+    /// `ESC c`: the terminal is reset to its initial state.
+    Reset,
 }
 
 /// Longer sequences than this are ignored. None of the tapped ones comes close.
@@ -33,6 +47,15 @@ enum State {
     Escape,
     /// Inside an OSC, collecting its payload.
     Osc,
+    /// Just after `ESC [`.
+    Csi,
+    /// In a CSI that is `>` and zeros so far: a `q` makes it the version query.
+    CsiVersion,
+    /// In a CSI that is zeros so far, the number 1, or the number 16: a `t` after
+    /// the 16 makes it the cell size query.
+    CsiZeros,
+    CsiOne,
+    CsiSixteen,
 }
 
 /// Scans output for the tapped sequences. Feed it everything the program writes, in
@@ -46,10 +69,14 @@ pub struct OscTap {
 }
 
 impl OscTap {
-    /// Scans `bytes`, appending what it finds to `out`.
-    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<TapEvent>) {
+    /// Scans `bytes`, appending what it finds to `out`, each with the number of
+    /// `bytes` up to the end of its sequence: the engine has taken the sequence in
+    /// once it was given that many.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<(usize, TapEvent)>) {
         let mut rest = bytes;
         while let Some((&byte, after)) = rest.split_first() {
+            // Where the sequence ends, if this byte ends one.
+            let end = bytes.len() - after.len();
             match self.state {
                 State::Ground => match memchr(0x1b, rest) {
                     Some(escape) => {
@@ -62,11 +89,43 @@ impl OscTap {
                     rest = after;
                     self.state = match byte {
                         b']' => State::Osc,
+                        b'[' => State::Csi,
+                        b'c' => {
+                            out.push((end, TapEvent::Reset));
+                            State::Ground
+                        }
                         // The engine executes these controls, and skips DEL and
                         // everything above it, without leaving its escape state.
                         0x00..=0x17 | 0x19 | 0x1b..=0x1f | 0x7f..=0xff => State::Escape,
                         // CAN and SUB cancel the escape; any other byte belongs to a
-                        // sequence that is not an OSC.
+                        // sequence that is not tapped.
+                        _ => State::Ground,
+                    };
+                }
+                State::Csi
+                | State::CsiVersion
+                | State::CsiZeros
+                | State::CsiOne
+                | State::CsiSixteen => {
+                    rest = after;
+                    self.state = match (self.state, byte) {
+                        (_, 0x1b) => State::Escape,
+                        // Executed or skipped by the engine; the sequence goes on.
+                        (state, 0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f..=0xff) => state,
+                        (State::Csi, b'>') | (State::CsiVersion, b'0') => State::CsiVersion,
+                        (State::CsiVersion, b'q') => {
+                            out.push((end, TapEvent::VersionQuery));
+                            State::Ground
+                        }
+                        (State::Csi | State::CsiZeros, b'0') => State::CsiZeros,
+                        (State::Csi | State::CsiZeros, b'1') => State::CsiOne,
+                        (State::CsiOne, b'6') => State::CsiSixteen,
+                        (State::CsiSixteen, b't') => {
+                            out.push((end, TapEvent::CellSizeQuery));
+                            State::Ground
+                        }
+                        // Cancelled, ended, or some other sequence: nothing in the
+                        // rest of it can be mistaken for the start of a tapped one.
                         _ => State::Ground,
                     };
                 }
@@ -77,7 +136,8 @@ impl OscTap {
                     self.collect(&rest[..end.unwrap_or(rest.len())]);
                     let Some(end) = end else { return };
                     if !self.too_long {
-                        out.extend(event(&self.payload));
+                        let at = bytes.len() - rest.len() + end + 1;
+                        out.extend(event(&self.payload).map(|event| (at, event)));
                     }
                     self.payload.clear();
                     self.too_long = false;
@@ -128,6 +188,8 @@ fn event(payload: &[u8]) -> Option<TapEvent> {
             (!is_conemu_command(message)).then(|| attention(message))
         }
         b"99" => kitty_notification(rest.unwrap_or_default()),
+        b"133" => (split(rest?).0 == b"A").then_some(TapEvent::PromptStart),
+        b"7501" => status::parse(rest?).map(TapEvent::Status),
         b"777" => {
             let (command, parts) = split(rest?);
             (command == b"notify").then(|| {
@@ -233,13 +295,287 @@ fn percent_decoded(bytes: &[u8]) -> Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::status::{BlockedOn, ProgramState, ProgramStatus};
 
     fn feed_all(chunks: &[&[u8]]) -> Vec<TapEvent> {
         let (mut tap, mut out) = (OscTap::default(), Vec::new());
         for c in chunks {
             tap.feed(c, &mut out);
         }
-        out
+        events(out)
+    }
+
+    /// What was found, without where.
+    fn events(found: Vec<(usize, TapEvent)>) -> Vec<TapEvent> {
+        found.into_iter().map(|(_, event)| event).collect()
+    }
+
+    fn report(id: &str, state: ProgramState) -> TapEvent {
+        TapEvent::Status(Message::Report {
+            id: id.into(),
+            status: ProgramStatus {
+                state,
+                progress: None,
+                app: None,
+                title: None,
+                message: None,
+            },
+        })
+    }
+
+    #[test]
+    fn where_each_sequence_ended_is_reported() {
+        let (mut tap, mut out) = (OscTap::default(), Vec::new());
+        tap.feed(
+            b"ab\x1b]1;t\x07cd\x1b]7501;?\x1b\\ef\x1b[>0qg\x1bc",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                // After the BEL that ends it.
+                (8, TapEvent::TabTitle("t".into())),
+                // After the ESC that ends it; the `\` of the terminator comes next.
+                (19, TapEvent::Status(Message::Query)),
+                (27, TapEvent::VersionQuery),
+                (30, TapEvent::Reset),
+            ]
+        );
+    }
+
+    #[test]
+    fn positions_count_from_the_start_of_the_call_a_sequence_ends_in() {
+        let (mut tap, mut out) = (OscTap::default(), Vec::new());
+        tap.feed(b"text\x1b]7501", &mut out);
+        tap.feed(b";", &mut out);
+        assert!(out.is_empty());
+        tap.feed(b"?\x07x\x1b[", &mut out);
+        tap.feed(b">", &mut out);
+        tap.feed(b"q", &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (2, TapEvent::Status(Message::Query)),
+                (1, TapEvent::VersionQuery)
+            ]
+        );
+    }
+
+    #[test]
+    fn program_status_reports_and_the_query() {
+        assert_eq!(
+            feed_all(&[b"\x1b]7501;state=working\x1b\\"]),
+            vec![report("", ProgramState::Working)]
+        );
+        assert_eq!(
+            feed_all(&[b"\x1b]7501;state=blocked:kind=permission:id=startup/trust\x07"]),
+            vec![report(
+                "startup/trust",
+                ProgramState::Blocked(Some(BlockedOn::Permission))
+            )]
+        );
+        assert_eq!(
+            feed_all(&[
+                b"\x1b]7501;state=clear:id=a\x1b\\",
+                b"\x1b]7501;state=clear\x07"
+            ]),
+            vec![
+                TapEvent::Status(Message::Clear { id: "a".into() }),
+                TapEvent::Status(Message::Clear { id: String::new() })
+            ]
+        );
+        assert_eq!(
+            feed_all(&[b"\x1b]7501;?\x1b\\", b"\x1b]7501;?\x07"]),
+            vec![
+                TapEvent::Status(Message::Query),
+                TapEvent::Status(Message::Query)
+            ]
+        );
+        // Not reports, reports to ignore, and other numbers.
+        assert!(
+            feed_all(&[
+                b"\x1b]7501\x07",
+                b"\x1b]7501;\x07",
+                b"\x1b]7501;state=paused\x07",
+                b"\x1b]7501;id=a\x07",
+                b"\x1b]75010;?\x07",
+                b"\x1b]750;?\x07",
+                b"\x1b]07501;?\x07",
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_program_status_split_at_every_byte() {
+        let stream = b"\x1b]7501;state=done:id=build/test\x1b\\\x1b]7501;?\x07";
+        let chunks: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(
+            feed_all(&chunks),
+            vec![
+                report("build/test", ProgramState::Done),
+                TapEvent::Status(Message::Query)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_question_which_terminal_this_is() {
+        for query in [&b"\x1b[>q"[..], b"\x1b[>0q", b"\x1b[>000q"] {
+            assert_eq!(
+                feed_all(&[query]),
+                vec![TapEvent::VersionQuery],
+                "{query:?}"
+            );
+            let bytes: Vec<&[u8]> = query.chunks(1).collect();
+            assert_eq!(feed_all(&bytes), vec![TapEvent::VersionQuery], "{query:?}");
+        }
+        // The engine executes controls inside a sequence and skips DEL and the bytes
+        // above it, and carries on with the sequence.
+        assert_eq!(
+            feed_all(&[b"\x1b[\n>\r0\x7f\xc3\xa9q"]),
+            vec![TapEvent::VersionQuery]
+        );
+        // An ESC inside starts over.
+        assert_eq!(
+            feed_all(&[b"\x1b[>\x1b[>0q", b"\x1b[>0\x1b]1;t\x07"]),
+            vec![TapEvent::VersionQuery, TapEvent::TabTitle("t".into())]
+        );
+    }
+
+    #[test]
+    fn other_sequences_that_look_like_the_version_question() {
+        for other in [
+            &b"\x1b[q"[..],
+            b"\x1b[0q",
+            b"\x1b[>1q",
+            b"\x1b[>10q",
+            b"\x1b[>0;0q",
+            b"\x1b[>0:0q",
+            b"\x1b[>;q",
+            b"\x1b[?0q",
+            b"\x1b[=0q",
+            b"\x1b[>0 q",
+            b"\x1b[> q",
+            b"\x1b[>0c",
+            b"\x1b[>>0q",
+            b"\x1b[0>q",
+            b"\x1b[ >q",
+            b"\x1b[>0?q",
+            // CAN and SUB cancel the sequence: the rest is text.
+            b"\x1b[>\x180q",
+            b"\x1b[>0\x1aq",
+            b">0q",
+            b"\x1b>0q",
+            b"\x1b]>0q\x07",
+        ] {
+            assert!(feed_all(&[other]).is_empty(), "{other:?}");
+        }
+        // What follows such a sequence is still seen.
+        assert_eq!(
+            feed_all(&[b"\x1b[>4;2m\x1b[>5u\x1b[>c\x1b[>0q"]),
+            vec![TapEvent::VersionQuery]
+        );
+    }
+
+    #[test]
+    fn the_question_how_big_a_cell_is() {
+        for query in [&b"\x1b[16t"[..], b"\x1b[016t", b"\x1b[00016t"] {
+            assert_eq!(
+                feed_all(&[query]),
+                vec![TapEvent::CellSizeQuery],
+                "{query:?}"
+            );
+            let bytes: Vec<&[u8]> = query.chunks(1).collect();
+            assert_eq!(feed_all(&bytes), vec![TapEvent::CellSizeQuery], "{query:?}");
+        }
+        assert_eq!(
+            feed_all(&[b"\x1b[\n1\x7f6\xc3\xa9t"]),
+            vec![TapEvent::CellSizeQuery]
+        );
+        let (mut tap, mut out) = (OscTap::default(), Vec::new());
+        tap.feed(b"ab\x1b[16tcd", &mut out);
+        assert_eq!(out, vec![(7, TapEvent::CellSizeQuery)]);
+    }
+
+    #[test]
+    fn other_sequences_that_look_like_the_cell_size_question() {
+        for other in [
+            &b"\x1b[14t"[..],
+            b"\x1b[18t",
+            b"\x1b[1t",
+            b"\x1b[6t",
+            b"\x1b[t",
+            b"\x1b[160t",
+            b"\x1b[116t",
+            b"\x1b[106t",
+            b"\x1b[16;0t",
+            b"\x1b[16:0t",
+            b"\x1b[1;6t",
+            b"\x1b[16 t",
+            b"\x1b[>16t",
+            b"\x1b[?16t",
+            b"\x1b[16m",
+            b"\x1b[16\x18t",
+            b"\x1b[1\x1a6t",
+            b"\x1b[>016t",
+            b"\x1b[0>q",
+            b"16t",
+            b"\x1b16t",
+        ] {
+            assert!(feed_all(&[other]).is_empty(), "{other:?}");
+        }
+        assert_eq!(
+            feed_all(&[b"\x1b[1\x1b[16t", b"\x1b[1m\x1b[16t"]),
+            vec![TapEvent::CellSizeQuery, TapEvent::CellSizeQuery]
+        );
+    }
+
+    #[test]
+    fn a_full_reset_is_reported() {
+        assert_eq!(feed_all(&[b"\x1bc"]), vec![TapEvent::Reset]);
+        assert_eq!(feed_all(&[b"\x1b", b"c"]), vec![TapEvent::Reset]);
+        // Controls are executed without leaving the escape.
+        assert_eq!(feed_all(&[b"\x1b\n\x7fc"]), vec![TapEvent::Reset]);
+        assert_eq!(
+            feed_all(&[b"\x1b]1;t\x1bc"]),
+            vec![TapEvent::TabTitle("t".into()), TapEvent::Reset]
+        );
+        // A `c` that ends other sequences, or is text.
+        assert!(
+            feed_all(&[
+                b"c",
+                b"\x1b[c",
+                b"\x1b[>c",
+                b"\x1b(c",
+                b"\x1b\x18c",
+                b"\x1b[!p"
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_start_of_a_shell_prompt_is_reported() {
+        assert_eq!(feed_all(&[b"\x1b]133;A\x07"]), vec![TapEvent::PromptStart]);
+        assert_eq!(
+            feed_all(&[b"\x1b]133;A;cl=m;aid=12\x1b\\"]),
+            vec![TapEvent::PromptStart]
+        );
+        // The other marks of the same family, and near misses.
+        assert!(
+            feed_all(&[
+                b"\x1b]133;B\x07",
+                b"\x1b]133;C\x07",
+                b"\x1b]133;D;0\x07",
+                b"\x1b]133\x07",
+                b"\x1b]133;\x07",
+                b"\x1b]133;AA\x07",
+                b"\x1b]133;a\x07",
+                b"\x1b]1330;A\x07",
+            ])
+            .is_empty()
+        );
     }
 
     fn attn(s: &str) -> TapEvent {
@@ -455,7 +791,7 @@ mod tests {
         tap.feed(&vec![b'a'; 100_000], &mut out);
         assert!(tap.buffered() <= 4096);
         tap.feed(b"\x07\x1b]9;ok\x07", &mut out);
-        assert_eq!(out, vec![attn("ok")]);
+        assert_eq!(events(out), vec![attn("ok")]);
     }
 
     #[test]
@@ -479,7 +815,7 @@ mod tests {
         tap.feed(b"]9;abc", &mut out);
         assert_eq!(tap.buffered(), 5);
         tap.feed(b"\x07", &mut out);
-        assert_eq!((tap.buffered(), out), (0, vec![attn("abc")]));
+        assert_eq!((tap.buffered(), events(out)), (0, vec![attn("abc")]));
     }
 
     #[test]
@@ -525,12 +861,34 @@ mod tests {
             self.truncated |= params.len() >= 16;
             self.events.extend(event(&params.join(&b';')));
         }
+
+        fn csi_dispatch(
+            &mut self,
+            params: &alacritty_terminal::vte::Params,
+            intermediates: &[u8],
+            ignore: bool,
+            action: char,
+        ) {
+            let only = |number: u16| params.iter().eq([&[number][..]]) && !ignore;
+            if action == 'q' && intermediates == b">" && only(0) {
+                self.events.push(TapEvent::VersionQuery);
+            }
+            if action == 't' && intermediates.is_empty() && only(16) {
+                self.events.push(TapEvent::CellSizeQuery);
+            }
+        }
+
+        fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+            if byte == b'c' && intermediates.is_empty() {
+                self.events.push(TapEvent::Reset);
+            }
+        }
     }
 
     #[test]
     fn agrees_with_the_engine_on_random_streams() {
         // Bytes that start, end and structure sequences, far more often than chance.
-        const ALPHABET: &[u8] = b"\x1b\x1b\x1b\x1b]]]\x07\x07\x18\x1a\\;;;=:[(P^_X\n\x00\x7f\xc3\xa9\x9d%0179nfile/otyp";
+        const ALPHABET: &[u8] = b"\x1b\x1b\x1b\x1b]]]\x07\x07\x18\x1a\\;;;=:[[(P^_X\n\x00\x7f\xc3\xa9\x9d%00179nfile/otyp>>qqcc?A 1166tt";
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut random = move |below: usize| {
             seed ^= seed << 13;
@@ -539,7 +897,7 @@ mod tests {
             (seed % below as u64) as usize
         };
         let (mut compared, mut with_events) = (0, 0);
-        const STARTS: [&[u8]; 7] = [
+        const STARTS: [&[u8]; 15] = [
             b"\x1b]9;",
             b"\x1b]777;notify;",
             b"\x1b]99;",
@@ -547,6 +905,14 @@ mod tests {
             b"\x1b]7;file://h/",
             b"\x1b\\",
             b"d=0:p=body",
+            b"\x1b]7501;",
+            b"state=done",
+            b"id=a/b",
+            b"\x1b]133;",
+            b"\x1b[>",
+            b"\x1b[>0q",
+            b"\x1b[1",
+            b"\x1b[16t",
         ];
         for _ in 0..30_000 {
             let mut stream = Vec::new();
@@ -567,6 +933,7 @@ mod tests {
             if engine.truncated {
                 continue;
             }
+            let found = events(found);
             assert_eq!(found, engine.events, "stream {stream:?} cut at {cut}");
             compared += 1;
             with_events += usize::from(!found.is_empty());
