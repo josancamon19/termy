@@ -13,11 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use termy::config::Config;
+use termy::config::{Config, Rgb};
 use termy::control::{Request, Response, Server, escape_bytes, request, unescape};
 use termy::pty::{PtySize, SpawnOptions};
+use termy::render::font::Fonts;
+use termy::render::{Renderer, View, write_png};
 use termy::session::palette::Palette;
-use termy::session::{Session, SessionEvent, SessionOptions};
+use termy::session::{Session, SessionEvent, SessionOptions, replay_snapshot};
 
 fn socket_path() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -57,7 +59,7 @@ fn session(script: &str) -> (Session, Receiver<SessionEvent>) {
 fn serve(script: &str) -> (PathBuf, JoinHandle<()>) {
     let (session, events) = session(script);
     let sock = socket_path();
-    let server = Server::bind(&sock, session, events).unwrap();
+    let server = Server::bind(&sock, session, events, Config::default(), 1.0).unwrap();
     let handle = std::thread::spawn(move || server.run().unwrap());
     (sock, handle)
 }
@@ -694,6 +696,13 @@ fn requests_are_plain_json_lines() {
         serde_json::to_string(&Request::Kill).unwrap(),
         "{\"cmd\":\"kill\"}"
     );
+    assert_eq!(
+        serde_json::to_string(&Request::Png {
+            path: "/tmp/screen.png".into()
+        })
+        .unwrap(),
+        "{\"cmd\":\"png\",\"path\":\"/tmp/screen.png\"}"
+    );
     stop(&sock, server);
 }
 
@@ -741,11 +750,13 @@ fn a_socket_left_behind_is_replaced_but_a_live_one_is_not() {
     drop(UnixListener::bind(&sock).unwrap());
     assert!(sock.exists());
     let (first, first_events) = session("sleep 5");
-    let server = Server::bind(&sock, first, first_events).unwrap();
+    let server = Server::bind(&sock, first, first_events, Config::default(), 1.0).unwrap();
     let server = std::thread::spawn(move || server.run().unwrap());
 
     let (second, second_events) = session("sleep 5");
-    let error = Server::bind(&sock, second, second_events).err().unwrap();
+    let error = Server::bind(&sock, second, second_events, Config::default(), 1.0)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{error}");
     // The first is untouched by the attempt.
     ok(request(&sock, &Request::Status).unwrap());
@@ -758,7 +769,9 @@ fn a_file_that_is_not_a_socket_is_left_alone() {
     let path = socket_path();
     std::fs::write(&path, "keep me").unwrap();
     let (session, events) = session("sleep 5");
-    let error = Server::bind(&path, session, events).err().unwrap();
+    let error = Server::bind(&path, session, events, Config::default(), 1.0)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
     std::fs::remove_file(&path).unwrap();
@@ -768,7 +781,9 @@ fn a_file_that_is_not_a_socket_is_left_alone() {
 fn a_socket_path_too_long_for_the_system_is_an_error() {
     let path = std::env::temp_dir().join("x".repeat(120));
     let (session, events) = session("sleep 5");
-    let error = Server::bind(&path, session, events).err().unwrap();
+    let error = Server::bind(&path, session, events, Config::default(), 1.0)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     assert!(error.to_string().contains("too long"), "{error}");
     assert!(!path.exists());
@@ -778,7 +793,7 @@ fn a_socket_path_too_long_for_the_system_is_an_error() {
 fn a_server_that_never_ran_leaves_no_socket() {
     let (session, events) = session("sleep 5");
     let sock = socket_path();
-    let server = Server::bind(&sock, session, events).unwrap();
+    let server = Server::bind(&sock, session, events, Config::default(), 1.0).unwrap();
     assert!(sock.exists());
     drop(server);
     assert!(!sock.exists());
@@ -1151,4 +1166,335 @@ fn requests_from_several_threads_are_all_answered() {
     }
     assert_eq!(answers.lock().unwrap().iter().filter(|ok| **ok).count(), 80);
     stop(&sock, server);
+}
+
+/// An empty folder of one test's own, gone again when the test is over, however it
+/// ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let name = format!("termy-test-{}-{name}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The width and height a PNG file says it has.
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG file");
+    let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    (number(16), number(20))
+}
+
+#[test]
+fn the_command_line_saves_a_picture_of_the_screen() {
+    let dir = Scratch::new("probe-png");
+    let probe = Probe::start(
+        &["--cols", "40", "--rows", "10"],
+        &["/bin/sh", "-c", "printf 'hello'; sleep 5"],
+    );
+    let waited = probe.run(&["wait", "hello"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", err(&waited));
+
+    let shot = dir.join("shot.png");
+    let saved = probe.run(&["png", shot.to_str().unwrap()]);
+    assert_eq!(saved.status.code(), Some(0), "{}", err(&saved));
+    // 40 by 10 cells of the default font, and the default padding around them.
+    let config = Config::default();
+    let (mut renderer, _) = Renderer::new(&config, 1.0).unwrap();
+    let (width, height) = renderer.size_for(40, 10);
+    let metrics = renderer.metrics();
+    assert_eq!(
+        (width, height),
+        (40 * metrics.cell_width + 24, 10 * metrics.cell_height + 20)
+    );
+    assert_eq!(out(&saved), format!("{width}x{height}\n"));
+    let bytes = std::fs::read(&shot).unwrap();
+    assert_eq!(png_size(&bytes), (width, height));
+    // It is the picture the renderer draws of that screen.
+    let palette = Palette::from_config(&config.colors);
+    let screen = replay_snapshot(b"hello", 40, 10, 0, &palette, config.cursor);
+    let expected = dir.join("expected.png");
+    let image = renderer.image(&screen, View::default()).unwrap();
+    assert_ne!(
+        image.pixel(14, 18),
+        image.pixel(0, 0),
+        "a picture with something on it"
+    );
+    write_png(&image, &expected).unwrap();
+    assert!(
+        bytes == std::fs::read(&expected).unwrap(),
+        "not the renderer's picture"
+    );
+
+    // A path that is not absolute is the client's to complete.
+    let relative = Command::new(env!("CARGO_BIN_EXE_termy-probe"))
+        .args(["png", "relative.png"])
+        .env("TERMY_PROBE_SOCKET", &probe.sock)
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(relative.status.code(), Some(0), "{}", err(&relative));
+    assert!(std::fs::read(dir.join("relative.png")).unwrap() == bytes);
+    let refused = request(
+        &probe.sock,
+        &Request::Png {
+            path: "relative.png".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (refused.ok, refused.output.as_str()),
+        (false, "the path must be absolute")
+    );
+
+    let nowhere = probe.run(&["png", "/nonexistent-dir-for-termy/x.png"]);
+    assert_eq!(nowhere.status.code(), Some(1));
+    assert!(
+        err(&nowhere).contains("/nonexistent-dir-for-termy/x.png"),
+        "{}",
+        err(&nowhere)
+    );
+    assert_eq!(out(&nowhere), "");
+    for misuse in [&["png"][..], &["png", "a.png", "b.png"]] {
+        let output = probe.run(misuse);
+        assert_eq!(output.status.code(), Some(2), "{misuse:?}");
+        assert!(err(&output).contains("png takes"), "{}", err(&output));
+    }
+    // The probe goes on as before.
+    assert_eq!(probe.run(&["text"]).status.code(), Some(0));
+    let help = out(&cli(&["--help"], None));
+    for said in ["termy-probe png FILE", "[--config FILE]", "[--scale N]"] {
+        assert!(help.contains(said), "{said}: {help}");
+    }
+}
+
+#[test]
+fn a_config_file_and_a_scale_change_the_picture_and_the_cell_size_programs_see() {
+    let dir = Scratch::new("probe-config");
+    let file = dir.join("config.toml");
+    let text = "[font]\nfamily = \"Menlo\"\nstyle = \"Regular\"\nsize = 20.0\n\n\
+                [colors]\nbackground = \"#ffffff\"\n\n[cursor]\nstyle = \"beam\"\n";
+    std::fs::write(&file, text).unwrap();
+    let config = termy::config::parse(text).unwrap();
+    let metrics = Fonts::load(&config.font, 2.0).0.metrics();
+    assert!(
+        metrics.cell_width > 20 && metrics.cell_height > 40,
+        "{metrics:?}"
+    );
+
+    // The program asks for the size of a cell and shows the answer.
+    let answer = format!("[6;{};{}t", metrics.cell_height, metrics.cell_width);
+    let script = format!(
+        "stty raw -echo; printf '\\033[16t'; head -c {} | od -An -c | tr -d ' \\n'; \
+         printf ' done'; sleep 5",
+        answer.len() + 1
+    );
+    let probe = Probe::start(
+        &[
+            "--config",
+            file.to_str().unwrap(),
+            "--scale",
+            "2",
+            "--cols",
+            "30",
+            "--rows",
+            "5",
+        ],
+        &["/bin/sh", "-c", &script],
+    );
+    let waited = probe.run(&["wait", " done"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", err(&waited));
+    assert!(
+        out(&waited).contains(&format!("033{answer} done")),
+        "{}",
+        out(&waited)
+    );
+    let status: serde_json::Value = serde_json::from_str(&out(&probe.run(&["status"]))).unwrap();
+    assert_eq!(
+        (
+            status["cell_width"].as_u64(),
+            status["cell_height"].as_u64()
+        ),
+        (
+            Some(metrics.cell_width.into()),
+            Some(metrics.cell_height.into())
+        )
+    );
+
+    let shot = dir.join("shot.png");
+    let saved = probe.run(&["png", shot.to_str().unwrap()]);
+    assert_eq!(saved.status.code(), Some(0), "{}", err(&saved));
+    let (mut renderer, warning) = Renderer::new(&config, 2.0).unwrap();
+    assert_eq!(warning, None);
+    let (width, height) = renderer.size_for(30, 5);
+    assert_eq!(out(&saved), format!("{width}x{height}\n"));
+    let bytes = std::fs::read(&shot).unwrap();
+    assert_eq!(png_size(&bytes), (width, height));
+    // It is the picture the renderer draws, with this config, of what the program
+    // wrote: on white, with a beam for a cursor.
+    let raw = out(&probe.run(&["raw"])).replace('\n', "");
+    let palette = Palette::from_config(&config.colors);
+    let lines = config.scrollback.lines;
+    let screen = replay_snapshot(
+        &unescape(&raw).unwrap(),
+        30,
+        5,
+        lines,
+        &palette,
+        config.cursor,
+    );
+    let image = renderer.image(&screen, View::default()).unwrap();
+    assert_eq!(image.pixel(0, 0), Rgb::new(255, 255, 255));
+    let expected = dir.join("expected.png");
+    write_png(&image, &expected).unwrap();
+    assert!(
+        bytes == std::fs::read(&expected).unwrap(),
+        "not the renderer's picture"
+    );
+    drop(probe);
+
+    // A config that cannot be used, or a scale that is none, starts nothing.
+    let sock = socket_path();
+    let ran = dir.join("ran");
+    let start = |options: &[&str]| {
+        // With a lifetime: a probe that starts all the same is a failure, not a test
+        // that never ends.
+        let mut args = vec!["start", "--socket", sock.to_str().unwrap()];
+        args.extend_from_slice(&["--lifetime", "2"]);
+        args.extend_from_slice(options);
+        args.extend_from_slice(&["--", "/usr/bin/touch", ran.to_str().unwrap()]);
+        cli(&args, None)
+    };
+    let missing = dir.join("missing.toml");
+    let output = start(&["--config", missing.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        err(&output).contains(missing.to_str().unwrap()),
+        "{}",
+        err(&output)
+    );
+    let broken = dir.join("broken.toml");
+    std::fs::write(&broken, "[font]\nsize = \"large\"\n").unwrap();
+    let output = start(&["--config", broken.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    let said = err(&output);
+    assert!(
+        said.contains(broken.to_str().unwrap()) && said.contains("line 2, column 8"),
+        "{said}"
+    );
+    for scale in ["0", "-1", "nan", "inf", "0.4", "4.5", "two"] {
+        let output = start(&["--scale", scale]);
+        assert_eq!(output.status.code(), Some(2), "--scale {scale}");
+        assert!(err(&output).contains("--scale"), "{}", err(&output));
+    }
+    assert!(!ran.exists(), "no program was started");
+    assert!(!sock.exists());
+    // The smallest and the largest scale there is.
+    for (scale, pixels) in [("0.5", 0.5), ("4", 4.0)] {
+        let probe = Probe::start(&["--scale", scale], &["/bin/sh", "-c", "sleep 5"]);
+        let status: serde_json::Value =
+            serde_json::from_str(&out(&probe.run(&["status"]))).unwrap();
+        let metrics = Fonts::load(&Config::default().font, pixels).0.metrics();
+        assert_eq!(
+            (
+                status["cell_width"].as_u64(),
+                status["cell_height"].as_u64()
+            ),
+            (
+                Some(metrics.cell_width.into()),
+                Some(metrics.cell_height.into())
+            ),
+            "--scale {scale}"
+        );
+    }
+}
+
+#[test]
+fn a_config_file_says_how_much_scrolls_back_unless_the_command_line_does() {
+    let dir = Scratch::new("probe-scrollback");
+    let file = dir.join("config.toml");
+    std::fs::write(&file, "[scrollback]\nlines = 2\n").unwrap();
+    let count = "for i in 1 2 3 4 5 6 7 8 9; do echo line$i; done; printf end; sleep 5";
+    let history = |options: &[&str]| {
+        let mut all = vec!["--config", file.to_str().unwrap(), "--rows", "3"];
+        all.extend_from_slice(options);
+        let probe = Probe::start(&all, &["/bin/sh", "-c", count]);
+        let waited = probe.run(&["wait", "end"]);
+        assert_eq!(waited.status.code(), Some(0), "{}", err(&waited));
+        out(&probe.run(&["text", "--history"]))
+    };
+    // Three rows, and the two lines above them.
+    assert_eq!(history(&[]), "line6\nline7\nline8\nline9\nend\n");
+    assert_eq!(history(&["--scrollback", "0"]), "line8\nline9\nend\n");
+}
+
+#[test]
+fn a_font_that_is_not_installed_is_said_and_the_probe_goes_on_with_another() {
+    let dir = Scratch::new("probe-font");
+    let file = dir.join("config.toml");
+    let text = "[font]\nfamily = \"No Such Font For Termy\"\nfallback = []\n";
+    std::fs::write(&file, text).unwrap();
+    let config = termy::config::parse(text).unwrap();
+    let (fonts, warning) = Fonts::load(&config.font, 1.0);
+    let warning = warning.expect("the font is not installed");
+    assert!(warning.contains("No Such Font For Termy"), "{warning}");
+
+    let sock = socket_path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_termy-probe"))
+        .args(["start", "--lifetime", "20", "--socket"])
+        .arg(&sock)
+        .arg("--config")
+        .arg(&file)
+        .args(["--", "/bin/sh", "-c", "printf here; sleep 5"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "ready\n");
+    // The cells are those of the font that stands in.
+    let status: serde_json::Value =
+        serde_json::from_str(&out(&cli(&["status"], Some(&sock)))).unwrap();
+    let metrics = fonts.metrics();
+    assert_eq!(
+        (
+            status["cell_width"].as_u64(),
+            status["cell_height"].as_u64()
+        ),
+        (
+            Some(metrics.cell_width.into()),
+            Some(metrics.cell_height.into())
+        )
+    );
+    let shot = dir.join("shot.png");
+    let saved = cli(&["png", shot.to_str().unwrap()], Some(&sock));
+    assert_eq!(saved.status.code(), Some(0), "{}", err(&saved));
+    let (renderer, _) = Renderer::new(&config, 1.0).unwrap();
+    let (width, height) = renderer.size_for(80, 24);
+    assert_eq!(out(&saved), format!("{width}x{height}\n"));
+    assert_eq!(cli(&["kill"], Some(&sock)).status.code(), Some(0));
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    // Said once, when the probe started.
+    assert_eq!(err(&output), format!("termy-probe: {warning}\n"));
 }

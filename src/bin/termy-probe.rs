@@ -13,6 +13,7 @@ use std::time::Duration;
 use termy::config::Config;
 use termy::control::{Request, Server, request, unescape};
 use termy::pty::{PtySize, SpawnOptions};
+use termy::render::font::Fonts;
 use termy::session::palette::Palette;
 use termy::session::{Session, SessionOptions};
 
@@ -22,10 +23,13 @@ termy-probe runs a program in a Termy session without a window, for scripts and 
 Start a session (stays in the foreground; prints \"ready\" once it can be used):
   termy-probe start [--socket PATH] [--cols N] [--rows N] [--cwd DIR] [--env NAME=VALUE]...
                     [--unset NAME]... [--scrollback N] [--lifetime SECONDS] [--log FILE]
-                    -- PROGRAM [ARGS...]
+                    [--config FILE] [--scale N] -- PROGRAM [ARGS...]
   With --lifetime the session ends by itself after that long, so that a script that
   fails half-way cannot leave it running. With --log, what the terminal answered to
   the program's questions, and what it did not understand, is added to FILE.
+  With --config, colors, cursor, fonts and padding are those of that Termy config file
+  in place of the defaults. --scale says how many pixels a point has: 1, or 2 as on a
+  Retina display.
 
 Use it, from anywhere:
   termy-probe send TEXT             type text; \\n \\r \\t \\e \\xNN \\\\ are understood
@@ -47,6 +51,7 @@ Use it, from anywhere:
   termy-probe modes                 the modes the program has set
   termy-probe events [--clear]      titles, bells and the like that the program caused
   termy-probe status                process id, size, cursor, exit code
+  termy-probe png FILE              save a picture of the screen as a PNG file
   termy-probe kill                  end the session
 
 Every command takes --socket PATH; without it the socket is $TERMY_PROBE_SOCKET.
@@ -54,8 +59,8 @@ An argument that starts with -- goes after a single \"--\".
 Exit status: 0 done, 1 refused or timed out, 2 misuse or no probe to talk to.
 ";
 
-/// The size of a cell in pixels that programs are told: a typical 14-point font.
-const CELL: (u16, u16) = (9, 18);
+/// How many pixels a point may have.
+const SCALES: std::ops::RangeInclusive<f32> = 0.5..=4.0;
 
 /// How much of the program's output is kept for `raw`.
 const CAPTURE: usize = 16 << 20;
@@ -149,6 +154,8 @@ fn start(args: &[String]) -> Result<(), Failure> {
             "scrollback",
             "lifetime",
             "log",
+            "config",
+            "scale",
         ],
         &[],
     )
@@ -165,14 +172,36 @@ fn start(args: &[String]) -> Result<(), Failure> {
     };
 
     let socket = parsed.socket().map_err(unusable)?;
+    let config = match parsed.one("config").map_err(unusable)? {
+        Some(path) => config_at(&path).map_err(unusable)?,
+        None => Config::default(),
+    };
+    let scale: f32 = parsed.number("scale", 1.0).map_err(unusable)?;
+    if !SCALES.contains(&scale) {
+        return Err(unusable(format!(
+            "--scale takes a number from {} to {}, not {scale}",
+            SCALES.start(),
+            SCALES.end()
+        )));
+    }
+    // Programs are told the size of the cells they would be drawn in.
+    let (fonts, warning) = Fonts::load(&config.font, scale);
+    if let Some(warning) = warning {
+        print(
+            &format!("termy-probe: {warning}"),
+            &mut std::io::stderr().lock(),
+        );
+    }
+    let metrics = fonts.metrics();
+    let pixels = |size: u32| u16::try_from(size).unwrap_or(u16::MAX);
     let size = PtySize {
         cols: parsed.number("cols", 80).map_err(unusable)?,
         rows: parsed.number("rows", 24).map_err(unusable)?,
-        cell_width: CELL.0,
-        cell_height: CELL.1,
+        cell_width: pixels(metrics.cell_width),
+        cell_height: pixels(metrics.cell_height),
     };
     let scrollback = parsed
-        .number("scrollback", Config::default().scrollback.lines)
+        .number("scrollback", config.scrollback.lines)
         .map_err(unusable)?;
     let lifetime: Option<u64> = match parsed.one("lifetime").map_err(unusable)? {
         Some(seconds) => Some(number("--lifetime", &seconds).map_err(unusable)?),
@@ -198,15 +227,15 @@ fn start(args: &[String]) -> Result<(), Failure> {
             size,
         },
         scrollback,
-        palette: Palette::from_config(&Config::default().colors),
-        cursor: Config::default().cursor,
+        palette: Palette::from_config(&config.colors),
+        cursor: config.cursor,
         capture_raw: CAPTURE,
     };
 
     let (sender, events) = mpsc::channel();
     let session = Session::spawn(options, Arc::new(sender))
         .map_err(|error| unusable(format!("cannot start {program}: {error}")))?;
-    let server = Server::bind(&socket, session, events)
+    let server = Server::bind(&socket, session, events, config, scale)
         .map_err(|error| unusable(format!("cannot listen on {}: {error}", socket.display())))?;
     if let Some(seconds) = lifetime {
         let socket = socket.clone();
@@ -219,6 +248,14 @@ fn start(args: &[String]) -> Result<(), Failure> {
     server
         .run()
         .map_err(|error| unusable(format!("stopped serving: {error}")))
+}
+
+/// The config in the file at `path`. Unlike the config Termy looks for by itself,
+/// one that was asked for by name has to be there.
+fn config_at(path: &str) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read the config {path}: {error}"))?;
+    termy::config::parse(&text).map_err(|error| format!("cannot use the config {path}: {error}"))
 }
 
 /// Appends what the library logs to the file at `path`, a line each.
@@ -262,7 +299,7 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         "text" => (&["socket"], &["history"]),
         "raw" | "events" => (&["socket"], &["clear"]),
         "send" | "send-hex" | "key" | "paste" | "mouse" | "focus" | "resize" | "modes"
-        | "status" | "kill" => (&["socket"], &[]),
+        | "status" | "png" | "kill" => (&["socket"], &[]),
         _ => return Err(format!("unknown command \"{command}\"")),
     };
     let mut parsed = Parsed::of(args, valued, flags)?;
@@ -327,6 +364,15 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         },
         ("modes", []) => Request::Modes,
         ("status", []) => Request::Status,
+        ("png", [file]) => {
+            // The probe has a working directory of its own.
+            let path = std::path::absolute(file)
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .ok_or_else(|| format!("\"{file}\" is no name for a file"))?;
+            Request::Png { path }
+        }
+        ("png", _) => return wrong("one argument, the file to write"),
         ("kill", []) => Request::Kill,
         _ => return wrong("no arguments"),
     };

@@ -5,4 +5,261 @@ pub mod font;
 pub mod frame;
 pub mod glyphs;
 pub mod metal;
+pub mod png;
 pub mod sprite;
+
+use crate::config::{Config, Rgb};
+use crate::session::Snapshot;
+use font::{Fonts, Metrics};
+use frame::{Frame, Look};
+use glyphs::GlyphCache;
+use metal::Gpu;
+
+pub use metal::Image;
+pub use png::write_png;
+
+/// What a window adds to what a screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    /// `false` while a blinking cursor is off.
+    pub cursor_shown: bool,
+    /// Whether the window has the keyboard.
+    pub focused: bool,
+}
+
+impl Default for View {
+    fn default() -> View {
+        View {
+            cursor_shown: true,
+            focused: true,
+        }
+    }
+}
+
+/// Draws screens with one config at one scale. It stays on the thread it was made
+/// on.
+pub struct Renderer {
+    cache: GlyphCache,
+    gpu: Gpu,
+    /// The lists of the frame drawn last, kept for their memory.
+    frame: Frame,
+    /// Empty pixels left and right of the cells, and above and below them.
+    padding: (u32, u32),
+    cursor: Rgb,
+    cursor_text: Rgb,
+    selection: Rgb,
+}
+
+impl Renderer {
+    /// Loads the fonts of `config` at `scale` pixels a point and sets up the GPU.
+    /// The second value is a sentence for the user when the font is not what they
+    /// asked for; `Err` says in a sentence why nothing can be drawn.
+    pub fn new(config: &Config, scale: f32) -> Result<(Renderer, Option<String>), String> {
+        let (fonts, warning) = Fonts::load(&config.font, scale);
+        let pixels = |points: f32| (points * scale).round() as u32;
+        let renderer = Renderer {
+            cache: GlyphCache::new(fonts),
+            gpu: Gpu::new()?,
+            frame: Frame::default(),
+            padding: (
+                pixels(config.window.padding[0]),
+                pixels(config.window.padding[1]),
+            ),
+            cursor: config.colors.cursor,
+            cursor_text: config.colors.cursor_text,
+            selection: config.colors.selection,
+        };
+        Ok((renderer, warning))
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        self.cache.metrics()
+    }
+
+    /// The size in pixels of the picture of `cols` by `rows` cells.
+    pub fn size_for(&self, cols: usize, rows: usize) -> (u32, u32) {
+        frame::frame_size(cols, rows, &self.metrics(), self.padding)
+    }
+
+    /// The picture of a screen. `Err` says in a sentence why there is none: the
+    /// screen is larger than a picture can be, or the GPU did not draw.
+    pub fn image(&mut self, snapshot: &Snapshot, view: View) -> Result<Image, String> {
+        let look = Look {
+            metrics: self.metrics(),
+            padding: self.padding,
+            cursor: self.cursor,
+            cursor_text: self.cursor_text,
+            selection: self.selection,
+            cursor_shown: view.cursor_shown,
+            focused: view.focused,
+        };
+        settle(&mut self.cache, snapshot, &look, &mut self.frame);
+        let uploads = self.cache.take_uploads();
+        self.gpu.upload(self.cache.atlas_sizes(), &uploads);
+        self.gpu.render(&self.frame)
+    }
+}
+
+/// Builds `frame`, and again when the cache started over while it was built: glyphs
+/// handed out before that are no longer where the frame says. Says how many times
+/// it was built.
+///
+/// While an atlas grew, the next time may find room for everything; an atlas grows
+/// a few times in the life of a cache. Once the atlases were emptied and none
+/// grew, the frame is built one last time without a fresh start, which leaves out
+/// the glyphs that find no room: a screen with more glyphs than the atlases hold
+/// is drawn without some of them, and never with one in the place of another.
+fn settle(cache: &mut GlyphCache, snapshot: &Snapshot, look: &Look, frame: &mut Frame) -> usize {
+    let mut built = 0;
+    loop {
+        let sizes = cache.atlas_sizes();
+        cache.begin_frame();
+        frame::build(snapshot, look, cache, frame);
+        built += 1;
+        if !cache.started_over() {
+            return built;
+        }
+        if cache.atlas_sizes() == sizes {
+            break;
+        }
+    }
+    frame::build(snapshot, look, cache, frame);
+    built + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glyphs::{GlyphSource, Style};
+    use super::*;
+    use crate::config::{Colors, CursorConfig, FontConfig};
+    use crate::session::palette::Palette;
+    use crate::session::replay_snapshot;
+
+    fn menlo() -> Fonts {
+        let config = FontConfig {
+            family: "Menlo".into(),
+            style: "Regular".into(),
+            fallback: Vec::new(),
+            ..FontConfig::default()
+        };
+        Fonts::load(&config, 1.0).0
+    }
+
+    fn letters() -> Snapshot {
+        let palette = Palette::from_config(&Colors::default());
+        let cursor = CursorConfig::default();
+        replay_snapshot(b"abcdefghijklmnopqrstuvwxyz", 40, 2, 0, &palette, cursor)
+    }
+
+    fn look(cache: &GlyphCache) -> Look {
+        let colors = Colors::default();
+        Look {
+            metrics: cache.metrics(),
+            padding: (0, 0),
+            cursor: colors.cursor,
+            cursor_text: colors.cursor_text,
+            selection: colors.selection,
+            cursor_shown: false,
+            focused: true,
+        }
+    }
+
+    #[test]
+    fn a_frame_is_built_again_when_the_cache_started_over() {
+        // An atlas of 16 pixels holds a letter or two; at 64, which it may grow to,
+        // it holds the alphabet. It doubles once each time the frame is built: the
+        // first time to 32, the second to 64, and the third time nothing moves.
+        let mut cache = GlyphCache::with_atlas_sizes(menlo(), 16, 64);
+        let (snapshot, look) = (letters(), look(&cache));
+        let mut frame = Frame::default();
+        assert_eq!(settle(&mut cache, &snapshot, &look, &mut frame), 3);
+        assert!(!cache.started_over());
+        assert_eq!(cache.atlas_sizes().0, 64);
+        // Every letter has a place of its own in the atlas.
+        let mut places: Vec<(u16, u16)> = frame.glyphs.iter().map(|q| (q.u, q.v)).collect();
+        assert_eq!(places.len(), 26);
+        places.sort_unstable();
+        places.dedup();
+        assert_eq!(
+            places.len(),
+            26,
+            "letters that share a place: {:?}",
+            frame.glyphs
+        );
+        assert_eq!(cache.take_uploads().len(), 26);
+        // Once more, and nothing changes.
+        let before = frame.clone();
+        assert_eq!(settle(&mut cache, &snapshot, &look, &mut frame), 1);
+        assert_eq!(frame, before);
+        assert!(cache.take_uploads().is_empty());
+    }
+
+    #[test]
+    fn a_screen_with_more_glyphs_than_fit_goes_without_some_and_shows_none_in_the_place_of_another()
+    {
+        // How many of these characters an atlas of 32 pixels holds.
+        let all: Vec<char> = ('!'..='~').collect();
+        let mut cache = GlyphCache::with_atlas_sizes(menlo(), 32, 32);
+        let holds = all
+            .iter()
+            .position(|&c| {
+                cache.glyph(c, None, Style::default(), 1, 0);
+                cache.started_over()
+            })
+            .expect("an atlas this small is full before the characters run out");
+        assert!(holds >= 4, "{holds}");
+        // Half as many again: when they are drawn the first time, the atlas is
+        // emptied on the way, and what follows leaves room.
+        let shown = &all[..holds + holds / 2];
+        let text: String = shown.iter().collect();
+        let palette = Palette::from_config(&Colors::default());
+        let snapshot = replay_snapshot(
+            text.as_bytes(),
+            100,
+            2,
+            0,
+            &palette,
+            CursorConfig::default(),
+        );
+
+        let mut cache = GlyphCache::with_atlas_sizes(menlo(), 32, 32);
+        let look = look(&cache);
+        let mut frame = Frame::default();
+        assert_eq!(settle(&mut cache, &snapshot, &look, &mut frame), 2);
+        assert!(cache.started_over());
+        assert_eq!(cache.atlas_sizes(), (32, 32));
+        // Every glyph of the frame is where the cache has that character now.
+        let width = i32::from(look.metrics.cell_width as u16);
+        let mut drawn: Vec<(i32, u16, u16)> = frame
+            .glyphs
+            .iter()
+            .map(|quad| (i32::from(quad.x), quad.u, quad.v))
+            .collect();
+        let mut kept = Vec::new();
+        for (col, &c) in shown.iter().enumerate() {
+            if let Some(glyph) = cache.glyph(c, None, Style::default(), 1, 0) {
+                kept.push((col as i32 * width + i32::from(glyph.left), glyph.x, glyph.y));
+            }
+        }
+        drawn.sort_unstable();
+        kept.sort_unstable();
+        assert_eq!(drawn, kept);
+        // Those that came last, and of the others as many as had room.
+        assert!(
+            drawn.len() > holds / 2 && drawn.len() < shown.len(),
+            "{}",
+            drawn.len()
+        );
+        let last = (shown.len() as i32 - 1) * width;
+        assert!(
+            drawn.iter().any(|&(x, _, _)| (x - last).abs() < width),
+            "{drawn:?}"
+        );
+    }
+
+    #[test]
+    fn a_view_shows_a_focused_window_with_its_cursor_unless_told_otherwise() {
+        let view = View::default();
+        assert!(view.cursor_shown && view.focused);
+    }
+}

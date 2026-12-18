@@ -22,12 +22,14 @@ use regex_lite::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::config::Config;
 use crate::input::{
     KeyInput, MouseButton, MouseInput, MouseKind, encode_key, encode_mouse, encode_paste,
     parse_chord, parse_mods,
 };
 use crate::pty::PtySize;
-use crate::session::{Modes, Session, SessionEvent};
+use crate::render::{Renderer, View, write_png};
+use crate::session::{Modes, Session, SessionEvent, Snapshot};
 
 /// How often `wait` looks at the screen.
 const POLL: Duration = Duration::from_millis(25);
@@ -113,8 +115,15 @@ pub enum Request {
         #[serde(default)]
         clear: bool,
     },
-    /// Process id, size, cursor position and exit code, as a JSON object.
+    /// Process id, size, the size of a cell in pixels, cursor position and exit
+    /// code, as a JSON object.
     Status,
+    /// Save a picture of the screen as a PNG file at `path`, which must be absolute:
+    /// the probe's working directory is not the client's. Answers with the size of
+    /// the picture in pixels, as `WIDTHxHEIGHT`.
+    Png {
+        path: String,
+    },
     /// End the session and the server.
     Kill,
 }
@@ -134,6 +143,10 @@ pub struct Server {
     log: Arc<Mutex<Log>>,
     /// Output taken from the session and not yet cleared by a `raw` request.
     raw: Vec<u8>,
+    /// What pictures of the screen are drawn with: fonts, colors and padding, and
+    /// how many pixels a point has.
+    config: Config,
+    scale: f32,
 }
 
 /// What the session has reported so far.
@@ -149,10 +162,14 @@ impl Server {
     ///
     /// A socket file left behind by a probe that is gone is replaced; one that still
     /// answers, or a file of another kind, is an error and stays as it is.
+    ///
+    /// Pictures of the screen are drawn with `config` at `scale` pixels a point.
     pub fn bind(
         socket: &Path,
         session: Session,
         events: Receiver<SessionEvent>,
+        config: Config,
+        scale: f32,
     ) -> io::Result<Server> {
         let server = Server {
             listener: listen_privately(socket)?,
@@ -160,6 +177,8 @@ impl Server {
             session,
             log: Arc::default(),
             raw: Vec::new(),
+            config,
+            scale,
         };
         let log = Arc::clone(&server.log);
         // Ends when the session is gone and nothing can report any more.
@@ -185,6 +204,9 @@ impl Server {
     /// Answers requests, one connection at a time, until one of them is `Kill`. The
     /// session ends and the socket file is removed when this returns.
     pub fn run(mut self) -> io::Result<()> {
+        // Made when the first picture is asked for, so that a Mac that cannot draw
+        // one still does everything else; and kept here, as it stays on its thread.
+        let mut renderer = None;
         loop {
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
@@ -198,14 +220,14 @@ impl Server {
                 }
                 Err(error) => return Err(error),
             };
-            if self.serve(&stream) {
+            if self.serve(&stream, &mut renderer) {
                 return Ok(());
             }
         }
     }
 
     /// Serves one connection. True when it asked for the server to end.
-    fn serve(&mut self, stream: &UnixStream) -> bool {
+    fn serve(&mut self, stream: &UnixStream, renderer: &mut Option<Renderer>) -> bool {
         let _ = stream.set_read_timeout(Some(CLIENT_PATIENCE));
         let _ = stream.set_write_timeout(Some(CLIENT_PATIENCE));
         let mut line = Vec::new();
@@ -218,7 +240,7 @@ impl Server {
             Ok(_) => match serde_json::from_slice::<Request>(&line) {
                 Ok(request) => {
                     let last = request == Request::Kill;
-                    (self.answer(request), last)
+                    (self.answer(request, renderer), last)
                 }
                 Err(error) => (Err(format!("invalid request: {error}")), false),
             },
@@ -237,7 +259,11 @@ impl Server {
         last
     }
 
-    fn answer(&mut self, request: Request) -> Result<String, String> {
+    fn answer(
+        &mut self,
+        request: Request,
+        renderer: &mut Option<Renderer>,
+    ) -> Result<String, String> {
         match request {
             Request::Send { text } => self.type_in(&[text.into_bytes()]).map(drop_output),
             Request::SendHex { hex } => self.type_in(&[unhex(&hex)?]).map(drop_output),
@@ -337,12 +363,30 @@ impl Server {
                     "pid": self.session.pid(),
                     "cols": size.cols,
                     "rows": size.rows,
+                    "cell_width": size.cell_width,
+                    "cell_height": size.cell_height,
                     "exited": exit_code.is_some(),
                     "exit_code": exit_code,
                     "cursor_row": cursor.row,
                     "cursor_col": cursor.col,
                 });
                 Ok(status.to_string())
+            }
+            Request::Png { path } => {
+                let path = Path::new(&path);
+                if !path.is_absolute() {
+                    return Err("the path must be absolute".into());
+                }
+                let renderer = match renderer {
+                    Some(renderer) => renderer,
+                    None => renderer.insert(Renderer::new(&self.config, self.scale)?.0),
+                };
+                let mut screen = Snapshot::default();
+                self.session.snapshot(&mut screen);
+                let image = renderer.image(&screen, View::default())?;
+                write_png(&image, path)
+                    .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+                Ok(format!("{}x{}", image.width, image.height))
             }
             Request::Kill => Ok(String::new()),
         }
