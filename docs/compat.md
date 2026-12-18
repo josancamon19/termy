@@ -42,6 +42,11 @@ Answers go out in the order of the questions, whoever answers (the engine or the
 That order matters: both agents end a batch of questions with `CSI c` and take its answer to
 mean that nothing more is coming.
 
+One exception: inside a synchronized update (`CSI ? 2026 h` to `CSI ? 2026 l`) the engine
+answers only when the update ends, while the session's own answers (`CSI > 0 q`, `CSI 16 t`,
+`OSC 7501 ; ?`) go out at once. Such an answer can then come ahead of the engine's answers
+to earlier questions, never behind a later one. Neither agent asks inside an update.
+
 | Question | Answer | Asked by |
 |---|---|---|
 | `CSI c` (device attributes) | `CSI ? 6 c` | Claude Code, Codex, at start and at exit |
@@ -58,6 +63,14 @@ mean that nothing more is coming.
 | `APC G i=31,...,a=q` (kitty graphics) | none: inline images are not supported | Claude Code |
 
 Reading the clipboard (`OSC 52 ; c ; ?`) is refused.
+
+Answers are kept for a program that is slow to read them, up to a megabyte. Past that, new
+answers are dropped until the program has read some: a program that asks without ever
+reading cannot fill memory. What is typed or pasted is never dropped.
+
+A window title (`OSC 0`, `OSC 2`) is cut to 1024 bytes, a few more when the cut would fall
+inside a character. A title that never ends still swallows the output after it until
+something ends it, as in any terminal, but it is not kept.
 
 ## zsh (oh-my-zsh, autosuggestions, syntax highlighting, fzf, eza)
 

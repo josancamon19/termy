@@ -514,21 +514,18 @@ impl Reader {
         lock(&self.shared.capture).push(bytes);
         {
             let mut engine = self.term.lock();
-            let mut parsed = 0;
-            for (end, event) in &found {
-                // The questions the tap answers: the engine is given the output up
-                // to each, so that its own answers to what came before go first.
+            let outbox = &self.outbox;
+            give(&mut self.parser, &mut engine, bytes, &found, |event| {
+                // The questions the tap answers: the engine has been given the output
+                // up to each, so that its own answers to what came before go first.
                 let answer = match event {
                     TapEvent::Status(Message::Query) => Reply::Text(status::SUPPORTED.into()),
                     TapEvent::VersionQuery => Reply::Text(version()),
                     TapEvent::CellSizeQuery => Reply::CellSize,
-                    _ => continue,
+                    _ => return,
                 };
-                self.parser.advance(&mut *engine, &bytes[parsed..*end]);
-                parsed = *end;
-                lock(&self.outbox.replies).push(answer);
-            }
-            self.parser.advance(&mut *engine, &bytes[parsed..]);
+                lock(&outbox.replies).push(answer);
+            });
             // Still locked: an answer must describe the engine as the query found it.
             self.answer(&engine);
         }
@@ -554,7 +551,9 @@ impl Reader {
                     reported = true;
                     continue;
                 }
-                TapEvent::VersionQuery | TapEvent::CellSizeQuery => continue,
+                TapEvent::VersionQuery | TapEvent::CellSizeQuery | TapEvent::Withhold(_) => {
+                    continue;
+                }
             });
         }
         // A program that left the foreground of the terminal, as one does that ended
@@ -640,7 +639,7 @@ impl Reader {
             }
         }
         log::debug!("answered {answer:?}");
-        self.writer.write(answer.into_bytes());
+        self.writer.answer(answer.into_bytes());
     }
 
     /// The program closed its side of the terminal: it has exited or is about to.
@@ -941,6 +940,28 @@ fn rows_text<T>(engine: &Term<T>, with_history: bool) -> String {
     text
 }
 
+/// Gives the engine the output in `bytes`, less what the tap withholds from it. `found`
+/// is what the tap found in `bytes`; `reached` is called with each of the other finds
+/// once the engine has been given the output up to it.
+fn give<T: EventListener>(
+    parser: &mut Processor,
+    engine: &mut Term<T>,
+    bytes: &[u8],
+    found: &[(usize, TapEvent)],
+    mut reached: impl FnMut(&TapEvent),
+) {
+    let mut given = 0;
+    for (at, event) in found {
+        parser.advance(engine, &bytes[given..*at]);
+        given = *at;
+        match event {
+            TapEvent::Withhold(until) => given = *until,
+            event => reached(event),
+        }
+    }
+    parser.advance(engine, &bytes[given..]);
+}
+
 /// What the screen and scrollback hold after `bytes`, without a program or a
 /// pseudo-terminal: for checking recorded output against the engine.
 pub fn replay(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> String {
@@ -952,7 +973,9 @@ pub fn replay(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> String {
     });
     let mut engine = Term::new(engine_config(scrollback), &GridSize::of(size), VoidListener);
     let mut parser: Processor = Processor::new();
-    parser.advance(&mut engine, bytes);
+    let mut found = Vec::new();
+    OscTap::default().feed(bytes, &mut found);
+    give(&mut parser, &mut engine, bytes, &found, |_| {});
     // What a synchronized update still holds would be shown when its time ran out.
     parser.stop_sync(&mut engine);
     rows_text(&engine, true)

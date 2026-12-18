@@ -773,6 +773,34 @@ fn drop_ends_a_program_that_is_flooding_the_terminal() {
 }
 
 #[test]
+fn a_window_title_is_cut_to_its_limit() {
+    let cases = [
+        (
+            "printf '\\033]2;%s\\007AFTER' \"$(head -c 3000 /dev/zero | tr '\\0' A)\"",
+            "A".repeat(1024),
+        ),
+        // A character that begins within the limit stays whole.
+        (
+            "printf '\\033]0;%s\u{4e2d}\u{4e2d}\u{4e2d}\\033\\\\AFTER' \"$(head -c 1023 /dev/zero | tr '\\0' A)\"",
+            "A".repeat(1023) + "\u{4e2d}",
+        ),
+    ];
+    for (script, expected) in cases {
+        let (s, rx) = start(&format!("{script}; sleep 1"));
+        // The screen goes on as usual after the title.
+        assert!(wait_text(&s, "AFTER").starts_with("AFTER"));
+        let titles: Vec<String> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                SessionEvent::Title(title) => title,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, vec![expected]);
+    }
+}
+
+#[test]
 fn drop_ends_a_program_whose_job_still_holds_the_terminal() {
     // The shell dies of the hang-up with output unread and its terminal open elsewhere.
     let (s, _rx) = start("(trap '' HUP; sleep 4) & yes");

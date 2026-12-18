@@ -5,6 +5,10 @@
 //! The tap reads the same bytes as the engine and has to agree with it on where a
 //! sequence begins and ends, or it would report text the engine printed, or miss a
 //! sequence the engine consumed. It follows `vte`'s parser for that and nothing else.
+//!
+//! It reads them first, and so is also where a window title is kept to a sensible
+//! length: the engine holds a title at whatever length the program gave it, and up to
+//! 4096 saved copies of it.
 
 use std::borrow::Cow;
 
@@ -12,7 +16,7 @@ use memchr::memchr;
 
 use super::status::{self, Message};
 
-/// What a program asked for through one of the tapped sequences.
+/// What the tap found in a program's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapEvent {
     /// OSC 9, OSC 777 `notify` or OSC 99: the program wants the user's attention. The
@@ -33,10 +37,18 @@ pub enum TapEvent {
     CellSizeQuery,
     /// `ESC c`: the terminal is reset to its initial state.
     Reset,
+    /// Not something the program asked for: the engine is not to be given the output
+    /// from here up to this many bytes into the call. It is the rest of a window title
+    /// longer than [`MAX_TITLE`].
+    Withhold(usize),
 }
 
 /// Longer sequences than this are ignored. None of the tapped ones comes close.
 const MAX_PAYLOAD: usize = 4096;
+
+/// The most bytes of a window title (OSC 0 or 2) the engine is given; a few more when
+/// the title would otherwise end inside a character.
+pub const MAX_TITLE: usize = 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -66,12 +78,16 @@ pub struct OscTap {
     payload: Vec<u8>,
     /// The current OSC is longer than [`MAX_PAYLOAD`]: skip to its end.
     too_long: bool,
+    /// The current OSC is a window title that has reached [`MAX_TITLE`]: the engine is
+    /// given no more of it.
+    withholding: bool,
 }
 
 impl OscTap {
     /// Scans `bytes`, appending what it finds to `out`, each with the number of
     /// `bytes` up to the end of its sequence: the engine has taken the sequence in
-    /// once it was given that many.
+    /// once it was given that many. A [`TapEvent::Withhold`] comes with the number of
+    /// `bytes` before the part to withhold.
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<(usize, TapEvent)>) {
         let mut rest = bytes;
         while let Some((&byte, after)) = rest.split_first() {
@@ -130,17 +146,23 @@ impl OscTap {
                     };
                 }
                 State::Osc => {
+                    let start = bytes.len() - rest.len();
                     let end = rest
                         .iter()
                         .position(|byte| matches!(byte, 0x07 | 0x18 | 0x1a | 0x1b));
-                    self.collect(&rest[..end.unwrap_or(rest.len())]);
+                    let body = end.unwrap_or(rest.len());
+                    let given = self.collect(&rest[..body]);
+                    if given < body {
+                        out.push((start + given, TapEvent::Withhold(start + body)));
+                    }
                     let Some(end) = end else { return };
                     if !self.too_long {
-                        let at = bytes.len() - rest.len() + end + 1;
+                        let at = start + end + 1;
                         out.extend(event(&self.payload).map(|event| (at, event)));
                     }
                     self.payload.clear();
                     self.too_long = false;
+                    self.withholding = false;
                     // BEL, CAN and SUB end the OSC; so does an ESC, which then starts
                     // whatever comes next (usually the `\` of a string terminator).
                     self.state = match rest[end] {
@@ -159,21 +181,43 @@ impl OscTap {
     }
 
     /// Adds to the payload, leaving out the control characters the engine leaves out.
-    fn collect(&mut self, bytes: &[u8]) {
-        if self.too_long {
-            return;
+    /// Returns how many of `bytes` the engine may be given: all of them, unless they
+    /// belong to a window title that has reached its limit.
+    fn collect(&mut self, bytes: &[u8]) -> usize {
+        if self.withholding {
+            return 0;
         }
-        for &byte in bytes {
+        if self.too_long {
+            return bytes.len();
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            if self.title_is_full(byte) {
+                self.withholding = true;
+                return index;
+            }
             if byte < 0x20 {
                 continue;
             }
             if self.payload.len() == MAX_PAYLOAD {
                 self.payload.clear();
                 self.too_long = true;
-                return;
+                break;
             }
             self.payload.push(byte);
         }
+        bytes.len()
+    }
+
+    /// Whether the OSC being collected is a window title that may not grow by `next`:
+    /// it has reached its limit, and `next` does not continue a character that began
+    /// within the limit. A character has at most three such bytes.
+    fn title_is_full(&self, next: u8) -> bool {
+        // `0;` or `2;`, as the engine reads it.
+        const NUMBER: usize = 2;
+        let length = self.payload.len();
+        length >= NUMBER + MAX_TITLE
+            && matches!(&self.payload[..NUMBER], b"0;" | b"2;")
+            && (!(0x80..0xc0).contains(&next) || length >= NUMBER + MAX_TITLE + 3)
     }
 }
 
@@ -816,6 +860,127 @@ mod tests {
         assert_eq!(tap.buffered(), 5);
         tap.feed(b"\x07", &mut out);
         assert_eq!((tap.buffered(), events(out)), (0, vec![attn("abc")]));
+    }
+
+    /// A window title as the program sends it: OSC `number`, ended by a BEL.
+    fn title(number: &str, text: &[u8]) -> Vec<u8> {
+        [b"\x1b]", number.as_bytes(), b";", text, b"\x07"].concat()
+    }
+
+    /// What the engine is given of `chunks`: everything the tap does not withhold.
+    fn given(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut tap = OscTap::default();
+        let mut given = Vec::new();
+        for chunk in chunks {
+            let mut out = Vec::new();
+            tap.feed(chunk, &mut out);
+            let mut from = 0;
+            for (at, event) in out {
+                if let TapEvent::Withhold(until) = event {
+                    given.extend_from_slice(&chunk[from..at]);
+                    from = until;
+                }
+            }
+            given.extend_from_slice(&chunk[from..]);
+        }
+        given
+    }
+
+    #[test]
+    fn the_engine_is_given_a_window_title_only_up_to_its_limit() {
+        for number in ["0", "2"] {
+            let stream = title(number, &[b'a'; 3000]);
+            let (mut tap, mut out) = (OscTap::default(), Vec::new());
+            tap.feed(&stream, &mut out);
+            // `ESC ] 2 ;` and the bytes that stay; the BEL that ends the title stays too.
+            assert_eq!(
+                out,
+                vec![(4 + MAX_TITLE, TapEvent::Withhold(stream.len() - 1))],
+                "OSC {number}"
+            );
+        }
+        // A title of exactly the limit is given whole, and so is any other sequence.
+        assert!(feed_all(&[&title("2", &[b'a'; MAX_TITLE])]).is_empty());
+        assert!(feed_all(&[&title("8", &[b'a'; 3000]), &title("52", &[b'a'; 9000])]).is_empty());
+        assert!(feed_all(&[&title("20", &[b'a'; 3000]), &title("02", &[b'a'; 3000])]).is_empty());
+    }
+
+    #[test]
+    fn a_long_window_title_is_withheld_across_calls_until_it_ends() {
+        let (mut tap, mut out) = (OscTap::default(), Vec::new());
+        tap.feed(b"\x1b]2;", &mut out);
+        tap.feed(&[b'a'; 1000], &mut out);
+        assert!(out.is_empty());
+        // 24 more bytes make the limit.
+        tap.feed(&[b'a'; 100], &mut out);
+        assert_eq!(out, vec![(24, TapEvent::Withhold(100))]);
+        out.clear();
+        tap.feed(&[b'a'; 500], &mut out);
+        assert_eq!(out, vec![(0, TapEvent::Withhold(500))]);
+        out.clear();
+        // Once it has begun, bytes that would continue a character are withheld too.
+        tap.feed(&[0x80, 0x80, b'a'], &mut out);
+        assert_eq!(out, vec![(0, TapEvent::Withhold(3))]);
+        out.clear();
+        // Up to the ESC that ends it. The next title is short and is left alone.
+        tap.feed(b"aaa\x1b\\after\x1b]2;short\x07", &mut out);
+        assert_eq!(out, vec![(0, TapEvent::Withhold(3))]);
+        out.clear();
+        // A title that ends with the very byte a call starts with: nothing to withhold.
+        tap.feed(b"\x1b]2;", &mut out);
+        tap.feed(&[b'a'; 2000], &mut out);
+        out.clear();
+        tap.feed(b"\x07text", &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_window_title_is_not_cut_inside_a_character() {
+        // One byte short of the limit, then three-byte characters: the one that
+        // straddles the limit stays whole.
+        let mut text = vec![b'a'; MAX_TITLE - 1];
+        text.extend("\u{4e2d}\u{4e2d}".as_bytes());
+        let stream = title("2", &text);
+        let mut out = Vec::new();
+        OscTap::default().feed(&stream, &mut out);
+        assert_eq!(
+            out,
+            vec![(4 + MAX_TITLE + 2, TapEvent::Withhold(stream.len() - 1))]
+        );
+        // Bytes that only ever continue a character do not put the cut off for ever.
+        let stream = title("2", &[0x80; 3000]);
+        let mut out = Vec::new();
+        OscTap::default().feed(&stream, &mut out);
+        assert_eq!(
+            out,
+            vec![(4 + MAX_TITLE + 3, TapEvent::Withhold(stream.len() - 1))]
+        );
+    }
+
+    #[test]
+    fn what_surrounds_a_long_window_title_reaches_the_engine_untouched() {
+        let mut stream = b"before\x1b[1m".to_vec();
+        stream.extend(title("2", &[b'a'; 1500]));
+        stream.extend_from_slice(b"text\x1b]1;tab\x07\x1b]2;next\x07\x1b[16t");
+        let mut expected = b"before\x1b[1m".to_vec();
+        expected.extend(title("2", &[b'a'; MAX_TITLE]));
+        expected.extend_from_slice(b"text\x1b]1;tab\x07\x1b]2;next\x07\x1b[16t");
+        let whole = feed_all(&[&stream]);
+        for at in 0..=stream.len() {
+            let halves = [&stream[..at], &stream[at..]];
+            assert_eq!(given(&halves), expected, "split at {at}");
+            // The tapped sequences around it are found as ever.
+            let found: Vec<TapEvent> = feed_all(&halves)
+                .into_iter()
+                .filter(|event| !matches!(event, TapEvent::Withhold(_)))
+                .collect();
+            assert_eq!(
+                found,
+                vec![TapEvent::TabTitle("tab".into()), TapEvent::CellSizeQuery],
+                "split at {at}"
+            );
+        }
+        assert_eq!(whole.len(), 3);
     }
 
     #[test]

@@ -5,9 +5,10 @@
 //!
 //! Whoever holds the master must keep reading it until end-of-file, and must not wait
 //! for the program to exit before it has. On macOS a program cannot finish exiting
-//! while its terminal still holds output nobody has read; it stays half exited, usually
-//! for 0.6 s and sometimes for as long as the output stays unread. Closing the master
-//! lets it go as well.
+//! while its terminal still holds output nobody has read. It stays half exited: for
+//! 0.6 s at best, and for as long as the output stays unread once anything in its
+//! session has opened `/dev/tty` (shells do as they start) or while another process
+//! still has the terminal open. Closing the master lets it go as well.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::{ptr, thread};
 
@@ -46,13 +48,14 @@ pub struct SpawnOptions {
     pub size: PtySize,
 }
 
-/// Held while a program is being started, so that programs are started one at a time.
+/// Held while a program is being started, so that programs are started one at a time,
+/// and while a descriptor is made that cannot be close-on-exec from the start.
 ///
 /// Between `fork` and `exec` a child holds a copy of every descriptor this process has
-/// open, close-on-exec or not, so two programs started at once can each hold the
-/// other's terminal for a moment. Measured on macOS 15 with eight threads starting
-/// programs together, that left about 7% of the programs unable to finish exiting
-/// until their output was read; started one at a time, none.
+/// open, close-on-exec or not. One that is not close-on-exec yet at that moment stays
+/// with the child for good: see [`pipe`]. One that is goes at `exec`; until then two
+/// programs started at once hold each other's terminals, which was seen to keep a
+/// program that exits straight away half exited for another 0.6 s.
 static STARTING: Mutex<()> = Mutex::new(());
 
 /// A program running on a pseudo-terminal.
@@ -504,25 +507,54 @@ fn system_locale_identifier() -> Option<String> {
     Some(identifier.to_str().ok()?.to_owned())
 }
 
+/// Once this many bytes of answers wait for the program to read them, further answers
+/// are dropped. A megabyte is far more than any program is ever owed; a program that
+/// keeps asking and never reads would otherwise fill memory with its answers.
+pub const MAX_PENDING_ANSWERS: usize = 1024 * 1024;
+
 /// Queues bytes for the program's input. Cheap to clone; every clone feeds the same queue.
 ///
 /// Writing happens on a dedicated thread, so a program that has stopped reading can
 /// never stall the caller.
 #[derive(Debug, Clone)]
 pub struct PtyWriter {
-    queue: mpsc::Sender<Cow<'static, [u8]>>,
+    queue: mpsc::Sender<Queued>,
+    answers: Arc<Answers>,
+}
+
+/// Something to write to the terminal.
+#[derive(Debug)]
+struct Queued {
+    bytes: Cow<'static, [u8]>,
+    /// It was queued with [`PtyWriter::answer`] and counts towards the limit.
+    answer: bool,
+}
+
+/// The answers on their way to the program.
+#[derive(Debug, Default)]
+struct Answers {
+    /// Bytes queued and not yet written.
+    pending: AtomicUsize,
+    /// An answer has been dropped; said once in the log.
+    dropped: AtomicBool,
 }
 
 impl PtyWriter {
     pub fn new(master: Arc<OwnedFd>) -> PtyWriter {
-        let (queue, pending) = mpsc::channel::<Cow<'static, [u8]>>();
+        let (queue, pending) = mpsc::channel::<Queued>();
+        let answers = Arc::new(Answers::default());
+        let written = answers.clone();
         // Ends when every `PtyWriter` is gone or the terminal stops accepting input
         // (its program has exited). Queued bytes are then dropped, as are later writes.
         let spawned = thread::Builder::new()
             .name("termy-writer".into())
             .spawn(move || {
-                for bytes in pending {
-                    if write_all(master.as_fd(), &bytes).is_err() {
+                for Queued { bytes, answer } in pending {
+                    let result = write_all(master.as_fd(), &bytes);
+                    if answer {
+                        written.pending.fetch_sub(bytes.len(), Ordering::AcqRel);
+                    }
+                    if result.is_err() {
                         break;
                     }
                 }
@@ -530,15 +562,54 @@ impl PtyWriter {
         if let Err(error) = spawned {
             log::error!("cannot start the terminal writer thread: {error}");
         }
-        PtyWriter { queue }
+        PtyWriter { queue, answers }
     }
 
     /// Queues `bytes` and returns at once. Does nothing once the program is gone.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if !bytes.is_empty() {
-            let _ = self.queue.send(bytes);
+            let _ = self.queue.send(Queued {
+                bytes,
+                answer: false,
+            });
         }
+    }
+
+    /// Queues the answer to something the program asked, and returns at once. What the
+    /// user types is kept for the program however long it takes; answers are not:
+    /// while [`MAX_PENDING_ANSWERS`] bytes of them still wait to be read, this one is
+    /// dropped. Returns whether it was queued.
+    pub fn answer(&self, bytes: Vec<u8>) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let fits = self
+            .answers
+            .pending
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                (pending < MAX_PENDING_ANSWERS).then_some(pending + bytes.len())
+            })
+            .is_ok();
+        if !fits {
+            if !self.answers.dropped.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "the program asks questions without reading the answers; \
+                     answers are dropped while {MAX_PENDING_ANSWERS} bytes of them wait"
+                );
+            }
+            return false;
+        }
+        let length = bytes.len();
+        let queued = Queued {
+            bytes: bytes.into(),
+            answer: true,
+        };
+        if self.queue.send(queued).is_err() {
+            // The writer's thread has ended, and with it the counting.
+            self.answers.pending.fetch_sub(length, Ordering::AcqRel);
+        }
+        true
     }
 }
 
@@ -1075,13 +1146,15 @@ mod tests {
         assert_eq!(killed, 0, "children were killed inside fork()");
     }
 
-    /// Programs started at the same moment from different threads must not end up
-    /// holding each other's terminals: a program whose terminal is open elsewhere may
-    /// never finish exiting while it has unread output (here the echoed "^C").
+    /// Programs started at the same moment from different threads must not keep each
+    /// other from exiting: a program cannot finish exiting while its terminal is open
+    /// elsewhere and holds unread output, here the echoed "^C". Alone with its terminal
+    /// it can after 0.6 s, the time the kernel gives that output to be read.
     ///
-    /// Each exit still takes 0.6 s, the time the kernel waits for someone to read that
-    /// output. Under heavy terminal traffic from other processes the kernel can stall
-    /// such an exit on its own, which is why everything else reads before it waits.
+    /// `sleep` is started without a shell on purpose. A shell opens `/dev/tty` as it
+    /// starts, and from then on the kernel waits for the output without limit. With a
+    /// shell the programs would only exit if the interrupt reached each shell before
+    /// it had got that far: on an idle machine it does, on a busy one it does not.
     #[test]
     fn programs_started_together_can_all_exit_with_unread_output() {
         const THREADS: usize = 12;
@@ -1091,10 +1164,15 @@ mod tests {
             .map(|_| {
                 let start = start.clone();
                 std::thread::spawn(move || {
+                    let sleep = SpawnOptions {
+                        program: "/bin/sleep".into(),
+                        args: vec!["30".into()],
+                        ..sh_opts("")
+                    };
                     let mut codes = Vec::new();
                     for _ in 0..ROUNDS {
                         start.wait();
-                        let mut pty = sh("sleep 30");
+                        let mut pty = Pty::spawn(&sleep).unwrap();
                         PtyWriter::new(pty.master.clone()).write(&b"\x03"[..]);
                         codes.push(exit_within(&mut pty.child, 5));
                     }
@@ -1107,6 +1185,37 @@ mod tests {
             .flat_map(|thread| thread.join().unwrap())
             .collect();
         assert_eq!(codes, vec![Some(128 + 2); THREADS * ROUNDS]);
+    }
+
+    #[test]
+    fn answers_are_not_kept_without_limit_for_a_program_that_is_not_reading() {
+        // In raw mode the terminal keeps input for the program rather than discard it,
+        // about a kilobyte; the rest waits in the writer's queue.
+        let pty = sh("stty raw -echo; printf GO; sleep 30");
+        read_until(&pty, "GO", 5);
+        let writer = PtyWriter::new(pty.master.clone());
+        let answer = vec![b'x'; 64 * 1024];
+        // Four megabytes are offered.
+        let kept = (0..64).filter(|_| writer.answer(answer.clone())).count();
+        assert_eq!(kept * answer.len(), MAX_PENDING_ANSWERS);
+    }
+
+    #[test]
+    fn what_is_typed_gets_through_while_answers_are_being_dropped() {
+        // Deaf for a second, then it prints its input less the answers, which are all `x`.
+        let pty = sh(
+            "stty raw -echo; printf GO; sleep 1; exec perl -e '$| = 1; while (read(STDIN, $c, 1)) { print $c unless $c eq \"x\" }'",
+        );
+        read_until(&pty, "GO", 5);
+        let writer = PtyWriter::new(pty.master.clone());
+        let answer = vec![b'x'; 64 * 1024];
+        let kept = (0..64).filter(|_| writer.answer(answer.clone())).count();
+        assert!(kept < 64, "{kept}");
+        writer.write(&b"typed"[..]);
+        // It comes after the answers that were kept; by then those have left the queue,
+        read_until(&pty, "typed", 20);
+        // so answers are taken again.
+        assert!(writer.answer(answer));
     }
 
     #[test]

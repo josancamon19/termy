@@ -1,0 +1,174 @@
+//! How much memory a program can make Termy use through what it writes.
+//!
+//! Every allocation of this test binary is counted, so a test can say how far memory
+//! rose while it ran. The tests take turns, each for all of its work: they share one
+//! counter, and what one of them allocates would show in another's measurement.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use termy::config::Config;
+use termy::pty::{PtySize, SpawnOptions};
+use termy::session::palette::Palette;
+use termy::session::{Session, SessionOptions, replay};
+
+/// The system's allocator, with a count of the bytes in use and of their highest mark.
+struct Counting;
+
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+static HIGHEST: AtomicUsize = AtomicUsize::new(0);
+
+fn took(bytes: usize) {
+    let in_use = IN_USE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    HIGHEST.fetch_max(in_use, Ordering::Relaxed);
+}
+
+// SAFETY: every request is passed to the system's allocator unchanged; this only counts.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is the system allocator's own.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            took(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        IN_USE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as above.
+        let moved = unsafe { System.realloc(pointer, layout, new_size) };
+        if !moved.is_null() {
+            IN_USE.fetch_sub(layout.size(), Ordering::Relaxed);
+            took(new_size);
+        }
+        moved
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const MIB: usize = 1024 * 1024;
+
+/// A test's turn at the counter. Take it before anything else and keep it to the end.
+fn turn() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How far the memory in use rose above where it was, at its highest, while `work` ran.
+fn rise(_turn: &MutexGuard<'static, ()>, work: impl FnOnce()) -> usize {
+    let before = IN_USE.load(Ordering::Relaxed);
+    HIGHEST.store(before, Ordering::Relaxed);
+    work();
+    HIGHEST.load(Ordering::Relaxed).saturating_sub(before)
+}
+
+/// Fails unless memory rose by less than `limit`. Says by how much either way; run with
+/// `--nocapture` to see it.
+#[track_caller]
+fn assert_rose_less(rose: usize, limit: usize) {
+    eprintln!(
+        "memory rose by {} KiB (limit {} KiB)",
+        rose / 1024,
+        limit / 1024
+    );
+    assert!(rose < limit, "memory rose by {} MiB", rose / MIB);
+}
+
+/// A window title of 100,000 bytes, then 4096 requests to save the title: the most the
+/// engine keeps. 128,678 bytes in all.
+fn long_title_saved_over_and_over() -> Vec<u8> {
+    let mut stream = b"\x1b]2;".to_vec();
+    stream.extend(std::iter::repeat_n(b'A', 100_000));
+    stream.push(0x07);
+    for _ in 0..4096 {
+        stream.extend_from_slice(b"\x1b[22;0t");
+    }
+    stream
+}
+
+#[test]
+fn the_counter_sees_what_is_allocated() {
+    let turn = turn();
+    let rose = rise(&turn, || drop(std::hint::black_box(vec![0u8; 8 * MIB])));
+    assert!((8 * MIB..9 * MIB).contains(&rose), "{rose}");
+}
+
+#[test]
+fn saved_titles_do_not_multiply_a_long_title() {
+    let turn = turn();
+    let stream = long_title_saved_over_and_over();
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    // 4096 saved titles of a kilobyte each, and what any engine sets aside at its start.
+    assert_rose_less(rose, 12 * MIB);
+}
+
+#[test]
+fn saved_titles_do_not_multiply_a_long_title_inside_a_synchronized_update() {
+    // The engine sets such output aside and takes all of it in at the end of the update.
+    let turn = turn();
+    let mut stream = b"\x1b[?2026h".to_vec();
+    stream.extend(long_title_saved_over_and_over());
+    stream.extend_from_slice(b"\x1b[?2026l");
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    assert_rose_less(rose, 12 * MIB);
+}
+
+#[test]
+fn a_window_title_that_never_ends_is_not_kept() {
+    // Plain text after the start of a title belongs to the title until something ends it.
+    let turn = turn();
+    let mut stream = b"\x1b]0;".to_vec();
+    stream.extend(std::iter::repeat_n(b'x', 24 * MIB));
+    let rose = rise(&turn, || drop(replay(&stream, 80, 24, 0)));
+    assert_rose_less(rose, 8 * MIB);
+}
+
+#[test]
+fn answers_nobody_reads_do_not_pile_up() {
+    let turn = turn();
+    // Three million questions from a program that takes none of the answers. In raw
+    // mode the terminal keeps what it is sent for the program rather than discard it.
+    let script =
+        "stty raw -echo; yes \"$(printf '\\033[c')\" | head -c 12000000; printf DONE; sleep 5";
+    let rose = rise(&turn, || {
+        let (events, _received) = mpsc::channel();
+        let options = SessionOptions {
+            spawn: SpawnOptions {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: None,
+                env: Vec::new(),
+                unset: Vec::new(),
+                size: PtySize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 9,
+                    cell_height: 18,
+                },
+            },
+            scrollback: 0,
+            palette: Palette::from_config(&Config::default().colors),
+            capture_raw: 0,
+        };
+        let session = Session::spawn(options, Arc::new(events)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !session.screen_text().contains("DONE") {
+            assert!(
+                Instant::now() < deadline,
+                "the program never finished asking"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert_rose_less(rose, 10 * MIB);
+}
