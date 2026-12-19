@@ -1894,3 +1894,87 @@ fn a_link_that_would_run_something_is_shown_in_the_finder() {
     };
     assert_eq!(opened(&app), [expected]);
 }
+
+/// A program that turns bracketed paste on and shows what it reads, as `cat -v`.
+const PASTED: [&str; 3] = [
+    "/bin/sh",
+    "-c",
+    r"printf '\033[?2004h'; stty raw -echo; printf ready; exec cat -v",
+];
+
+/// `text` as a regular expression that matches it and nothing else.
+fn literally(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let special = "\\.^$|?*+()[]{}".contains(c);
+            special.then_some('\\').into_iter().chain([c])
+        })
+        .collect()
+}
+
+#[test]
+fn every_shape_of_the_clipboard_pastes_safely() {
+    let app = App::start(None, &PASTED);
+    app.wait("ready");
+    let board = Pasteboard::named(&app.pasteboard);
+    let paste = || {
+        app.ok(&Request::Action {
+            name: "paste".into(),
+        })
+    };
+    // Nothing there: nothing pasted.
+    paste();
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        app.ok(&Request::Text { history: false })
+            .starts_with("ready\n")
+    );
+    // Files, whatever their names hold.
+    let files = ["/tmp/x y.png", "/tmp/it's", "/tmp/a\nb"].map(PathBuf::from);
+    assert!(board.set_files(&files));
+    paste();
+    let mut seen = String::from(r"ready^[[200~/tmp/x\ y.png /tmp/it\'s $'/tmp/a\nb' ^[[201~");
+    app.wait(&format!("^{}$", literally(&seen)));
+    // A picture alone: an empty paste, for the program to read the clipboard.
+    let png = app.folder.join("pixel.png");
+    let image = termy::render::Image {
+        width: 1,
+        height: 1,
+        bgra: vec![10, 20, 30, 255],
+    };
+    write_png(&image, &png).unwrap();
+    assert!(board.set_png(&std::fs::read(&png).unwrap()));
+    paste();
+    seen.push_str("^[[200~^[[201~");
+    app.wait(&format!("^{}$", literally(&seen)));
+    // Text, as before.
+    assert!(board.set_text("words"));
+    paste();
+    seen.push_str("^[[200~words^[[201~");
+    app.wait(&format!("^{}$", literally(&seen)));
+
+    // A picture alone, to a program without bracketed paste: nothing.
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    let board = Pasteboard::named(&app.pasteboard);
+    assert!(board.set_png(&std::fs::read(&png).unwrap()));
+    app.ok(&Request::Action {
+        name: "paste".into(),
+    });
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        app.ok(&Request::Text { history: false })
+            .starts_with("ready\n")
+    );
+}
+
+#[test]
+fn dropped_files_are_pasted_once_together() {
+    let app = App::start(None, &PASTED);
+    app.wait("ready");
+    app.ok(&Request::Drop {
+        paths: vec!["/tmp/a.png".into(), "/tmp/b c.txt".into(), "/tmp/d".into()],
+    });
+    let seen = r"ready^[[200~/tmp/a.png /tmp/b\ c.txt /tmp/d ^[[201~";
+    app.wait(&format!("^{}$", literally(seen)));
+}

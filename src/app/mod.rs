@@ -26,7 +26,7 @@ use termy::config::{self, Config, ConfigError, KeysConfig, NewTabDirectory, Opti
 use termy::input::{Action, Bindings, Mods, MouseButton, WheelDelta};
 use termy::links;
 use termy::platform::tabs as groups;
-use termy::platform::{self, Layer, Pasteboard};
+use termy::platform::{self, Clip, Layer, Pasteboard};
 use termy::pty::PtySize;
 use termy::render::Renderer;
 use termy::session::{EventSink, Mailbox, Session, SessionOptions};
@@ -290,6 +290,9 @@ struct Open {
     shape: Option<Pointer>,
     /// When the action that made the tab came, until its first frame is drawn.
     made: Option<Instant>,
+    /// Files dropped on the window, one event each, pasted together once the
+    /// events of the drop are over.
+    dropped: Vec<PathBuf>,
     /// What the tab's session reported, for the automation socket.
     #[cfg(feature = "automation")]
     log: Arc<termy::control::EventLog>,
@@ -360,6 +363,7 @@ impl App {
                 ns_window,
                 shape: None,
                 made: None,
+                dropped: Vec::new(),
                 #[cfg(feature = "automation")]
                 log: first.log,
             },
@@ -644,6 +648,7 @@ impl App {
                 ns_window,
                 shape: None,
                 made,
+                dropped: Vec::new(),
                 #[cfg(feature = "automation")]
                 log,
             },
@@ -868,11 +873,12 @@ impl App {
             return Ok(());
         }
         match action {
-            Action::Paste => {
-                if let Some(text) = self.pasteboard.text() {
-                    open.tab.paste(&text);
-                }
-            }
+            Action::Paste => match self.pasteboard.contents() {
+                Clip::Files(paths) => open.tab.paste_paths(&paths),
+                Clip::Text(text) => open.tab.paste(&text),
+                Clip::Image => open.tab.paste_empty(),
+                Clip::Empty => {}
+            },
             // A window never shown stays as it is.
             Action::ToggleFullScreen if hidden => {}
             Action::ToggleFullScreen => {
@@ -1023,6 +1029,14 @@ impl App {
                 automation::Reply::Done(done.map(|()| String::new()))
             }
             Request::Tabs => automation::Reply::Done(Ok(self.tabs_json().to_string())),
+            // As a drop's events come: one a file, pasted together once they are over.
+            Request::Drop { paths } => match self.tabs.current_mut() {
+                Some(open) => {
+                    open.dropped.extend(paths.iter().map(PathBuf::from));
+                    automation::Reply::Done(Ok(String::new()))
+                }
+                None => automation::Reply::Done(Err("there is no window yet".into())),
+            },
             Request::Opened => {
                 let opened: Vec<String> = self.opened.drain(..).collect();
                 automation::Reply::Done(Ok(opened.join("\n")))
@@ -1235,6 +1249,7 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 open.tab.wheel(delta, mods);
             }
+            WindowEvent::DroppedFile(path) => open.dropped.push(path),
             WindowEvent::Ime(Ime::Commit(text)) => open.tab.text_typed(&text),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 open.tab.composing(&text);
@@ -1273,6 +1288,10 @@ impl ApplicationHandler<UserEvent> for App {
             let Some(open) = self.tabs.get_mut(&id) else {
                 continue;
             };
+            if !open.dropped.is_empty() {
+                let dropped = std::mem::take(&mut open.dropped);
+                open.tab.paste_paths(&dropped);
+            }
             // A selection dragged past an edge scrolls on its own; a blinking cursor
             // blinks.
             for at in [open.tab.drag_tick(now), open.tab.blink(now)]

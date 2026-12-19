@@ -22,11 +22,34 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 /// Quotes a file path so that a shell, or a program that accepts dropped files, reads it
-/// back as one word. Uses backslashes like Terminal.app does; a path containing control
-/// characters is wrapped in single quotes instead.
+/// back as one word. Uses backslashes like Terminal.app does. A path holding control
+/// characters is spelled out in ANSI-C quoting (`$'…'`, with `\n`, `\t` and `\xHH`),
+/// so that none of them is pasted as it is: a line end in a file's name cannot run a
+/// command, with bracketed paste or without.
 pub fn quote_path(path: &str) -> String {
-    if path.is_empty() || path.chars().any(|c| c.is_ascii_control()) {
-        return format!("'{}'", path.replace('\'', "'\\''"));
+    if path.is_empty() {
+        return "''".into();
+    }
+    if path.chars().any(char::is_control) {
+        let mut quoted = String::with_capacity(path.len() + 8);
+        quoted.push_str("$'");
+        for c in path.chars() {
+            match c {
+                '\n' => quoted.push_str("\\n"),
+                '\t' => quoted.push_str("\\t"),
+                '\\' => quoted.push_str("\\\\"),
+                '\'' => quoted.push_str("\\'"),
+                c if c.is_control() => {
+                    let mut bytes = [0; 4];
+                    for byte in c.encode_utf8(&mut bytes).bytes() {
+                        quoted.push_str(&format!("\\x{byte:02x}"));
+                    }
+                }
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('\'');
+        return quoted;
     }
     let mut quoted = String::with_capacity(path.len() + 8);
     for c in path.chars() {
@@ -82,7 +105,7 @@ mod tests {
         );
         assert_eq!(quote_path("/a/it's & co.png"), "/a/it\\'s\\ \\&\\ co.png");
         assert_eq!(quote_path("/a/ñandú.png"), "/a/ñandú.png");
-        assert_eq!(quote_path("/a/b\nc"), "'/a/b\nc'");
+        assert_eq!(quote_path("/a/b\nc"), "$'/a/b\\nc'");
         assert_eq!(join_paths(&["/a b", "/c"]), "/a\\ b /c");
     }
 
@@ -108,9 +131,17 @@ mod tests {
     }
 
     #[test]
-    fn paths_with_control_characters_use_single_quotes() {
-        assert_eq!(quote_path("a\tb's"), "'a\tb'\\''s'");
+    fn paths_with_control_characters_are_spelled_out() {
+        assert_eq!(quote_path("/tmp/a\nb"), "$'/tmp/a\\nb'");
+        assert_eq!(quote_path("/x\u{1b}y'z"), "$'/x\\x1by\\'z'");
+        assert_eq!(quote_path("a\tb's\\"), "$'a\\tb\\'s\\\\'");
+        assert_eq!(quote_path("next\u{85}line"), "$'next\\xc2\\x85line'");
+        assert_eq!(quote_path("/tmp/x y.png"), "/tmp/x\\ y.png");
         assert_eq!(quote_path(""), "''");
+        // Nothing a shell would read as a key is left.
+        for path in ["/a\nb", "/a\rb", "/a\u{1b}[201~b", "/a\u{7f}b"] {
+            assert!(!quote_path(path).chars().any(char::is_control), "{path:?}");
+        }
     }
 
     #[test]

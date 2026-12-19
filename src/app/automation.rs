@@ -228,7 +228,8 @@ pub fn answer(asked: Asked<'_>, background: Option<Rgb>, request: &Request) -> R
         | Request::Clipboard { .. }
         | Request::Tabs
         | Request::Select { .. }
-        | Request::Opened => Reply::Done(Err("not here".into())),
+        | Request::Opened
+        | Request::Drop { .. } => Reply::Done(Err("not here".into())),
     }
 }
 

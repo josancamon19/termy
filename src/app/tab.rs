@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use termy::config::{Colors, Config};
 use termy::input::{
     Action, Bindings, Clicks, Key, KeyAction, KeyInput, Mods, MouseButton, MouseInput, MouseKind,
-    Wheel, WheelDelta, encode_key, encode_mouse, encode_paste,
+    Wheel, WheelDelta, encode_key, encode_mouse, encode_paste, join_paths,
 };
 use termy::links::{self, Target};
 use termy::platform;
@@ -522,6 +522,24 @@ impl Tab {
     pub fn paste(&mut self, text: &str) {
         let bracketed = self.session.modes().bracketed_paste;
         self.type_in(encode_paste(text, bracketed));
+    }
+
+    /// Pastes files: their paths quoted, joined by spaces, with a space after the
+    /// last, as Terminal does for a drop.
+    pub fn paste_paths(&mut self, paths: &[PathBuf]) {
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        self.paste(&format!("{} ", join_paths(&paths)));
+    }
+
+    /// Pastes nothing, which an agent takes for "read the picture on the clipboard":
+    /// an empty bracketed paste. Without bracketed paste, nothing at all.
+    pub fn paste_empty(&mut self) {
+        if self.session.modes().bracketed_paste {
+            self.type_in(encode_paste("", true));
+        }
     }
 
     /// Text an input method put together: it goes to the program as it is.

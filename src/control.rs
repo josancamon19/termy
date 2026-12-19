@@ -189,6 +189,11 @@ pub enum Request {
     /// one a line: a build that answers the socket opens nothing. Only the app
     /// answers it.
     Opened,
+    /// Files dropped on the window of the tab the user is in. Only the app answers
+    /// it.
+    Drop {
+        paths: Vec<String>,
+    },
 }
 
 impl Request {
@@ -220,6 +225,7 @@ impl Request {
             Request::Tabs => "tabs",
             Request::Select { .. } => "select",
             Request::Opened => "opened",
+            Request::Drop { .. } => "drop",
         }
     }
 }
@@ -430,7 +436,8 @@ pub fn answer_session(
         | Request::Shot { .. }
         | Request::Tabs
         | Request::Select { .. }
-        | Request::Opened => return None,
+        | Request::Opened
+        | Request::Drop { .. } => return None,
     };
     Some(answer)
 }
@@ -691,7 +698,8 @@ impl Probe {
             | Request::Shot { .. }
             | Request::Tabs
             | Request::Select { .. }
-            | Request::Opened => Err(format!("only the app answers \"{}\"", request.name())),
+            | Request::Opened
+            | Request::Drop { .. } => Err(format!("only the app answers \"{}\"", request.name())),
             // Answered above.
             Request::Send { .. }
             | Request::SendHex { .. }
