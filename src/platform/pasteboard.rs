@@ -176,6 +176,70 @@ impl Pasteboard {
     }
 }
 
+/// What one item on a pasteboard holds: each kind it has, with its bytes.
+#[cfg(feature = "automation")]
+pub type Item = Vec<(String, Vec<u8>)>;
+
+/// For tests that must borrow the user's clipboard and give it back as it was.
+#[cfg(feature = "automation")]
+impl Pasteboard {
+    /// Every item on the pasteboard, with every kind each holds and its bytes, to be
+    /// put back with [`Pasteboard::put_items`].
+    pub fn items(&self) -> Vec<Item> {
+        autoreleasepool(|_| {
+            // SAFETY: reads a pasteboard's items, the kinds each holds and the bytes
+            // of each kind; a kind whose bytes cannot be had is left out.
+            unsafe {
+                let Some(items) = self.board.pasteboardItems() else {
+                    return Vec::new();
+                };
+                items
+                    .iter()
+                    .map(|item| {
+                        item.types()
+                            .iter()
+                            .filter_map(|kind| {
+                                let data = item.dataForType(&kind)?;
+                                Some((kind.to_string(), data.bytes().to_vec()))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+        })
+    }
+
+    /// Replaces what is on the pasteboard with these items, each with its kinds and
+    /// bytes. False when the system did not take them.
+    pub fn put_items(&self, items: &[Item]) -> bool {
+        use objc2_app_kit::NSPasteboardItem;
+        autoreleasepool(|_| {
+            // SAFETY: clearing makes us the owner, as writing requires; each item is
+            // made new, given bytes under the names of their kinds, and written.
+            unsafe {
+                self.board.clearContents();
+                if items.is_empty() {
+                    return true;
+                }
+                let made: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+                    .iter()
+                    .map(|item| {
+                        let made = NSPasteboardItem::new();
+                        for (kind, bytes) in item {
+                            made.setData_forType(
+                                &NSData::with_bytes(bytes),
+                                &NSString::from_str(kind),
+                            );
+                        }
+                        ProtocolObject::from_retained(made)
+                    })
+                    .collect();
+                self.board.writeObjects(&NSArray::from_vec(made))
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -207,6 +271,43 @@ mod tests {
                 board.release();
             }
         }
+    }
+
+    #[cfg(feature = "automation")]
+    #[test]
+    fn what_was_on_a_pasteboard_can_be_put_back() {
+        let scratch = Scratch::new();
+        let board = scratch.board();
+        assert_eq!(board.items(), Vec::<Item>::new(), "nothing there yet");
+        // Two items, one with two kinds: as Finder puts a file and its name.
+        let first = vec![
+            ("public.utf8-plain-text".to_owned(), b"a name".to_vec()),
+            ("com.example.termy-test".to_owned(), vec![0, 1, 2, 255]),
+        ];
+        let second = vec![("public.png".to_owned(), b"\x89PNG not really".to_vec())];
+        let items = vec![first, second];
+        assert!(board.put_items(&items));
+        let mut saved = board.items();
+        for item in &mut saved {
+            item.sort();
+        }
+        let mut wanted = items.clone();
+        for item in &mut wanted {
+            item.sort();
+        }
+        assert_eq!(saved, wanted);
+        // Something else, then what was saved, put back.
+        assert!(board.set_text("something else"));
+        assert!(board.put_items(&saved));
+        assert_eq!(board.text().as_deref(), Some("a name"));
+        let mut again = board.items();
+        for item in &mut again {
+            item.sort();
+        }
+        assert_eq!(again, wanted);
+        // Nothing saved: an empty pasteboard again.
+        assert!(board.put_items(&[]));
+        assert_eq!(board.items(), Vec::<Item>::new());
     }
 
     #[test]

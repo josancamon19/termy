@@ -22,7 +22,10 @@ use common::*;
 const LEFT: &str = "\u{f702}";
 const RIGHT: &str = "\u{f703}";
 use serde_json::Value;
+use std::path::Path;
+
 use termy::control::{Request, request};
+use termy::platform::{Item, Pasteboard};
 
 /// The modes the agent left on, as the session has them.
 fn modes(app: &App) -> Value {
@@ -58,6 +61,27 @@ fn leave_with_ctrl_c(mut app: App) {
         }
     }
     panic!("the app did not end with the agent: {}", app.stderr());
+}
+
+/// Runs without the agents.
+#[test]
+fn the_leak_check_tells_the_agents_labels_from_leaked_sequences() {
+    for label in [
+        "[Image #1]",
+        "[Pasted text #1 +399 lines]",
+        "  [Pasted Content 3091 chars]",
+    ] {
+        assert_eq!(leaked_fragment(label), None, "{label}");
+    }
+    for (leak, fragment) in [
+        ("x [0m y", "[0m"),
+        ("[?25h", "[?25h"),
+        ("text [K", "[K"),
+        ("[38;2;10;20;30mword", "[38;2;10;20;30m"),
+        ("]11;rgb:0000/0000/0000", "]11;"),
+    ] {
+        assert_eq!(leaked_fragment(leak), Some(fragment), "{leak}");
+    }
 }
 
 /// No prompt sent.
@@ -255,4 +279,186 @@ fn keys_typed_at_once_arrive_once() {
     app.wait_until("the composer", false, codex_ready);
     early_keys(&app, "codex");
     leave_with_ctrl_c(app);
+}
+
+/// Claude Code full screen and Codex, each with what shows that its input is ready.
+fn both_agents() -> [(Agent, fn(&str) -> bool); 2] {
+    [
+        (
+            claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]),
+            claude_ready,
+        ),
+        (codex(&[]), codex_ready),
+    ]
+}
+
+/// Starts an agent in the app and waits until its input is ready and it said so.
+fn start_ready(agent: &Agent, ready: fn(&str) -> bool) -> App {
+    let app = App::start_agent(agent, None);
+    app.wait_until("the input", false, ready);
+    app.wait_for_status("Idle");
+    app
+}
+
+/// Cmd+V, as the keyboard sends it: the app's paste.
+fn cmd_v(app: &App) {
+    tap(app, code::V, "v", "v", "cmd");
+}
+
+/// A small picture, as a PNG file at `path`.
+fn picture_at(path: &Path) {
+    let image = termy::render::Image {
+        width: 32,
+        height: 32,
+        bgra: [40, 120, 200, 255].repeat(32 * 32),
+    };
+    termy::render::write_png(&image, path).unwrap();
+}
+
+/// No prompt sent.
+#[test]
+fn a_large_paste_arrives_whole_in_both_agents() {
+    if !wanted("a_large_paste_arrives_whole_in_both_agents") {
+        return;
+    }
+    let text = (1..=400)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for ((agent, ready), collapsed) in both_agents()
+        .into_iter()
+        .zip(["[Pasted text", "[Pasted Content"])
+    {
+        let app = start_ready(&agent, ready);
+        assert!(Pasteboard::named(&app.pasteboard).set_text(&text));
+        cmd_v(&app);
+        let shown = |s: &str| s.contains(collapsed) || s.contains("line 400");
+        let screen = app.wait_until("the paste", false, shown);
+        let line = screen.lines().find(|line| shown(line)).unwrap_or_default();
+        eprintln!(
+            "{}: the paste shows as {:?}",
+            agent.name,
+            bare(line).trim_end()
+        );
+        assert_nothing_leaked(&screen);
+        ctrl_c(&app);
+        app.wait_until("the paste cleared", false, |s| !shown(s));
+        assert_eq!(app.stderr(), "", "{}", agent.name);
+        leave_with_ctrl_c(app);
+    }
+}
+
+/// No prompt sent.
+#[test]
+fn an_image_path_with_spaces_is_attached() {
+    if !wanted("an_image_path_with_spaces_is_attached") {
+        return;
+    }
+    for (agent, ready) in both_agents() {
+        let png = folder_of(agent.name).join("my shot.png");
+        picture_at(&png);
+        let app = start_ready(&agent, ready);
+        // Copied in Finder, pasted with Cmd+V.
+        assert!(Pasteboard::named(&app.pasteboard).set_files(&[png.clone()]));
+        cmd_v(&app);
+        app.wait_until("[Image #1]", false, |s| s.contains("[Image #1]"));
+        // Dragged onto the window.
+        app.ok(&Request::Drop {
+            paths: vec![png.display().to_string().into()],
+        });
+        let screen = app.wait_until("[Image #2]", false, |s| s.contains("[Image #2]"));
+        assert_nothing_leaked(&screen);
+        ctrl_c(&app);
+        leave_with_ctrl_c(app);
+    }
+}
+
+/// One prompt: given an image and no prompt, Codex sends the image at once (seen with
+/// 0.178.0), and its answer is stopped.
+#[test]
+fn codex_takes_an_image_at_start() {
+    if !wanted("codex_takes_an_image_at_start") {
+        return;
+    }
+    let png = folder_of("codex").join("shot.png");
+    picture_at(&png);
+    let app = App::start_agent(&codex(&["-i", png.to_str().unwrap()]), None);
+    let screen = app.wait_until("the image", false, |s| {
+        codex_ready(s) && s.contains("[Image #1]")
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let reports = app.status();
+    if reports.iter().any(|line| line.contains("state: Working")) {
+        tap(&app, code::ESCAPE, "\u{1b}", "\u{1b}", "");
+        eprintln!("codex: the image given at start was sent at once (one prompt)");
+    }
+    let shown: Vec<&str> = screen
+        .lines()
+        .filter(|line| line.contains("[Image #1]"))
+        .collect();
+    eprintln!("codex: {shown:?}");
+    assert_nothing_leaked(&screen);
+    ctrl_c(&app);
+    leave_with_ctrl_c(app);
+}
+
+/// Whether the tests that borrow the user's own clipboard were asked for; says so
+/// when not.
+fn clipboard_wanted(test: &str) -> bool {
+    if std::env::var("TERMY_CLIPBOARD_TESTS").is_ok_and(|value| value == "1") {
+        return true;
+    }
+    eprintln!("{test}: skipped (set TERMY_CLIPBOARD_TESTS=1 to borrow the clipboard)");
+    false
+}
+
+/// Each item's kinds in one order, to compare what a pasteboard held.
+fn sorted(mut items: Vec<Item>) -> Vec<Item> {
+    for item in &mut items {
+        item.sort();
+    }
+    items
+}
+
+/// The user's clipboard as it was, put back when this goes, even when a test fails.
+struct Borrowed(Vec<Item>);
+
+impl Drop for Borrowed {
+    fn drop(&mut self) {
+        if !Pasteboard::general().put_items(&self.0) {
+            eprintln!("the clipboard could not be put back as it was");
+        }
+    }
+}
+
+/// No prompt sent. Borrows the user's clipboard, and puts back what was there.
+#[test]
+fn the_real_clipboard_gives_an_image_to_both_agents() {
+    let test = "the_real_clipboard_gives_an_image_to_both_agents";
+    if !wanted(test) || !clipboard_wanted(test) {
+        return;
+    }
+    let general = Pasteboard::general();
+    let borrowed = Borrowed(general.items());
+    let png = folder_of("claude").join("clipboard.png");
+    picture_at(&png);
+    assert!(general.set_png(&std::fs::read(&png).unwrap()));
+    for (agent, ready) in both_agents() {
+        let app = start_ready(&agent, ready);
+        for (keys, chars, mods) in [("Ctrl+V", "\u{16}", "ctrl"), ("Cmd+V", "v", "cmd")] {
+            tap(&app, code::V, chars, "v", mods);
+            std::thread::sleep(Duration::from_secs(3));
+            let screen = app.wait_until_still(Duration::from_secs(1));
+            let shown: Vec<&str> = screen
+                .lines()
+                .filter(|line| line.contains("[Image"))
+                .collect();
+            eprintln!("{}: {keys} shows {shown:?}", agent.name);
+            ctrl_c(&app);
+        }
+        leave_with_ctrl_c(app);
+    }
+    let saved = borrowed.0.clone();
+    drop(borrowed);
+    assert_eq!(sorted(general.items()), sorted(saved));
 }

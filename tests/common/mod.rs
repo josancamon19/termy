@@ -536,7 +536,7 @@ pub fn assert_nothing_leaked(screen: &str) {
 
 /// The start of text that looks like an escape sequence which lost its beginning and
 /// was printed instead of obeyed: `[?25h`, `[0m`, `]11;rgb:…`.
-fn leaked_fragment(screen: &str) -> Option<&str> {
+pub fn leaked_fragment(screen: &str) -> Option<&str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut before = None;
     for (at, c) in screen.char_indices() {
@@ -556,8 +556,19 @@ fn leaked_fragment(screen: &str) -> Option<&str> {
 fn parameters_and_final(text: &str) -> Option<usize> {
     let parameters = text.strip_prefix('?').unwrap_or(text);
     let last = parameters.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';');
-    last.starts_with(|c: char| c.is_ascii_alphabetic() || c == '~')
-        .then(|| text.len() - last.len() + 1)
+    let mut after = last.chars();
+    let end = after.next()?;
+    if !(end.is_ascii_alphabetic() || end == '~') {
+        return None;
+    }
+    // A bracket and a word, as in an agent's `[Image #1]`, is text: a sequence with
+    // nothing before its final letter is not followed by another letter. (Plan 1's
+    // copy in `tests/agents.rs` has no such labels to meet, and keeps the stricter
+    // rule.)
+    if last.len() == text.len() && after.next().is_some_and(char::is_alphabetic) {
+        return None;
+    }
+    Some(text.len() - last.len() + 1)
 }
 
 fn number_and_semicolon(text: &str) -> Option<usize> {

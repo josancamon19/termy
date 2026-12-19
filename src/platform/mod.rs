@@ -21,6 +21,8 @@ use crate::config::Rgb;
 
 pub use layer::{Drawable, Layer};
 pub use menu::{install_window_menu, menu_titles};
+#[cfg(feature = "automation")]
+pub use pasteboard::Item;
 pub use pasteboard::{Clip, Pasteboard};
 
 /// The double-click time used when the system's cannot be read.
