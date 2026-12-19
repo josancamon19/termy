@@ -801,6 +801,7 @@ fn compose(screen: &mut Snapshot, text: &str) {
             underline: Underline::Single,
             underline_color: None,
             cluster: 0,
+            link: 0,
         };
         screen.cells[at] = cell;
         if width == 2 {

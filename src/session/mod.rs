@@ -461,6 +461,30 @@ impl Session {
         self.shared.wake_reader();
     }
 
+    /// Changes how many lines of history are kept and the cursor of a program that
+    /// chooses none. Never waits: with the engine free the change is made when this
+    /// returns, else right after the piece of output being parsed; options still
+    /// waiting are replaced.
+    pub fn reconfigure(&self, scrollback: usize, cursor: CursorConfig) {
+        let options = engine_config(scrollback, cursor);
+        let mut queue = lock(&self.shared.queue);
+        if queue.unattended {
+            drop(queue);
+            self.term.lock().set_options(options);
+            return;
+        }
+        if queue.is_empty() {
+            if let Some(mut engine) = self.term.try_lock_unfair() {
+                drop(queue);
+                engine.set_options(options);
+                return;
+            }
+        }
+        queue.reconfigure(scrollback, cursor);
+        drop(queue);
+        self.shared.wake_reader();
+    }
+
     /// The size the screen has now.
     pub fn size(&self) -> PtySize {
         *lock(&self.shared.size)
@@ -790,12 +814,16 @@ impl Reader {
     /// locked, after each piece of output. `true` when the owner has something new
     /// to look at.
     fn attend(&mut self, engine: &mut Term<Listener>) -> bool {
-        let (resize, ops) = lock(&self.shared.queue).take();
-        let mut attended = resize.is_some() || !ops.is_empty();
-        if let Some(size) = resize {
+        let waiting = lock(&self.shared.queue).take();
+        let mut attended =
+            waiting.resize.is_some() || waiting.options.is_some() || !waiting.ops.is_empty();
+        if let Some(size) = waiting.resize {
             resize_engine(engine, &self.shared, self.master.as_fd(), size);
         }
-        for op in ops {
+        if let Some((scrollback, cursor)) = waiting.options {
+            engine.set_options(engine_config(scrollback, cursor));
+        }
+        for op in waiting.ops {
             if let Some(text) = ops::apply(engine, op) {
                 self.sink.send(SessionEvent::Copied(text));
             }

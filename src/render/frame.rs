@@ -490,6 +490,7 @@ mod tests {
             underline: Underline::None,
             underline_color: None,
             cluster: 0,
+            link: 0,
         };
         Snapshot {
             cols,
@@ -501,6 +502,8 @@ mod tests {
             background: BG,
             cursor_color: None,
             scrolled_back: 0,
+            links: Vec::new(),
+            wrapped: vec![false; rows],
         }
     }
 
@@ -883,6 +886,7 @@ mod tests {
             underline: Underline::None,
             underline_color: None,
             cluster: 0,
+            link: 0,
         };
         let selected = CellFlags::SELECTED;
         for (name, fg, flags, text) in [

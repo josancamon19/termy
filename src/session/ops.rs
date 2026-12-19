@@ -11,6 +11,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{TermMode, viewport_to_point};
 
+use crate::config::CursorConfig;
 use crate::pty::PtySize;
 
 /// How to move the view over the scrollback.
@@ -68,11 +69,21 @@ pub(super) const MAX_QUEUED: usize = 256;
 /// A selection longer than this is not copied.
 const MAX_COPY: usize = 16 << 20;
 
+/// What was taken from a [`Queue`]: to be made in this order.
+pub(super) struct Waiting {
+    pub resize: Option<PtySize>,
+    pub options: Option<(usize, CursorConfig)>,
+    pub ops: VecDeque<Op>,
+}
+
 /// The changes that wait for the engine.
 #[derive(Debug, Default)]
 pub(super) struct Queue {
     /// The size last asked for. A resize is made before the other changes.
     resize: Option<PtySize>,
+    /// The options last asked for (the lines of history kept, and the cursor of a
+    /// program that chooses none), made after the resize.
+    options: Option<(usize, CursorConfig)>,
     ops: VecDeque<Op>,
     /// Nobody takes from the queue any more: its reader has ended.
     pub unattended: bool,
@@ -104,13 +115,21 @@ impl Queue {
         self.resize = Some(size);
     }
 
+    pub fn reconfigure(&mut self, scrollback: usize, cursor: CursorConfig) {
+        self.options = Some((scrollback, cursor));
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.resize.is_none() && self.ops.is_empty()
+        self.resize.is_none() && self.options.is_none() && self.ops.is_empty()
     }
 
     /// What waits, leaving the queue empty.
-    pub fn take(&mut self) -> (Option<PtySize>, VecDeque<Op>) {
-        (self.resize.take(), std::mem::take(&mut self.ops))
+    pub fn take(&mut self) -> Waiting {
+        Waiting {
+            resize: self.resize.take(),
+            options: self.options.take(),
+            ops: std::mem::take(&mut self.ops),
+        }
     }
 
     /// Nobody will take from the queue again: what waits is dropped.
@@ -268,7 +287,7 @@ mod tests {
     }
 
     fn taken(queue: &mut Queue) -> Vec<Op> {
-        queue.take().1.into()
+        queue.take().ops.into()
     }
 
     #[test]
@@ -331,13 +350,27 @@ mod tests {
         // Full: one more is dropped, but one that joins the last still does.
         queue.push(Op::Clear);
         queue.push(Op::SelectTo(at(0, 2), Side::Left));
-        let (resize, ops) = queue.take();
-        assert_eq!(resize, Some(size(499)));
+        let waiting = queue.take();
+        assert_eq!(waiting.resize, Some(size(499)));
+        let ops = waiting.ops;
         assert_eq!(ops.len(), 256);
         assert_eq!(ops.back(), Some(&Op::SelectTo(at(0, 2), Side::Left)));
         assert!(!ops.contains(&Op::Clear));
         assert!(queue.is_empty());
-        assert_eq!(queue.take(), (None, VecDeque::new()));
+        let rest = queue.take();
+        assert!(rest.resize.is_none() && rest.options.is_none() && rest.ops.is_empty());
+        // Options asked for again replace those still waiting, and take no room.
+        let beam = CursorConfig {
+            style: crate::config::CursorStyle::Beam,
+            blink: false,
+        };
+        queue.reconfigure(100, CursorConfig::default());
+        queue.reconfigure(50, beam);
+        assert!(!queue.is_empty());
+        let waiting = queue.take();
+        assert_eq!(waiting.options, Some((50, beam)));
+        assert!(waiting.ops.is_empty());
+        assert!(queue.is_empty());
 
         // An abandoned queue holds nothing.
         queue.resize(size(80));

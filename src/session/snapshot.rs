@@ -1,10 +1,12 @@
 //! The visible screen in Termy's own types, with every color resolved: what the
 //! renderer draws from.
 
+use std::collections::HashMap;
+
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, Hyperlink};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use bitflags::bitflags;
 
@@ -15,6 +17,21 @@ use crate::config::{CursorStyle, Rgb};
 /// with it. A program can add such characters to one cell without end; these are
 /// more than any writing system stacks.
 pub const MAX_CLUSTER: usize = 16;
+
+/// The most links one snapshot tells apart; the cells of others have none. A
+/// program can make a link of every cell.
+pub const MAX_LINKS: usize = 4096;
+
+/// The longest address a link may have, in bytes.
+const MAX_LINK_BYTES: usize = 2048;
+
+/// How many rows a wrapped line reaches at most on either side of a row, for
+/// [`Snapshot::line`].
+const LINE_REACH: usize = 16;
+
+/// The id the engine makes up for a link a program gave none: such links are told
+/// apart by their address alone.
+const MADE_UP_ID: &str = "_alacritty";
 
 bitflags! {
     /// How a cell is drawn, apart from its colors and its underline.
@@ -62,6 +79,9 @@ pub struct Cell {
     /// 0, or 1 + the index in [`Snapshot::clusters`] of this cell's character together
     /// with the characters that combine with it. See [`Snapshot::cluster`].
     pub cluster: u32,
+    /// 0, or 1 + the index in [`Snapshot::links`] of the link (OSC 8) the cell is part
+    /// of. See [`Snapshot::link`].
+    pub link: u32,
 }
 
 /// Where the cursor is and what it looks like.
@@ -91,6 +111,10 @@ pub struct Snapshot {
     pub cursor_color: Option<Rgb>,
     /// How many lines the view is above the bottom: 0 unless scrolled back.
     pub scrolled_back: usize,
+    /// The addresses of the links (OSC 8) on the screen; cells of one link share one.
+    pub links: Vec<String>,
+    /// For each row, whether its text goes on in the next row.
+    pub wrapped: Vec<bool>,
 }
 
 impl Snapshot {
@@ -108,6 +132,43 @@ impl Snapshot {
     pub fn cluster(&self, cell: &Cell) -> Option<&str> {
         let index = usize::try_from(cell.cluster.checked_sub(1)?).ok()?;
         self.clusters.get(index).map(String::as_str)
+    }
+
+    /// The address of the link the cell is part of, if it is part of one.
+    pub fn link(&self, cell: &Cell) -> Option<&str> {
+        let index = usize::try_from(cell.link.checked_sub(1)?).ok()?;
+        self.links.get(index).map(String::as_str)
+    }
+
+    /// The line that holds `row`, its rows joined where they wrap: the first of its
+    /// rows, and a character for each of its cells, `'\0'` for the second half of a
+    /// wide character. It reaches at most 16 rows to either side of `row`.
+    ///
+    /// # Panics
+    ///
+    /// When there is no such row.
+    pub fn line(&self, row: usize) -> (usize, Vec<char>) {
+        assert!(row < self.rows, "row {row} of {}", self.rows);
+        let wraps = |row: usize| self.wrapped.get(row).copied().unwrap_or(false);
+        let mut first = row;
+        while first > 0 && wraps(first - 1) && row - first < LINE_REACH {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < self.rows && wraps(last) && last - row < LINE_REACH {
+            last += 1;
+        }
+        let chars = self.cells[first * self.cols..(last + 1) * self.cols]
+            .iter()
+            .map(|cell| {
+                if cell.flags.contains(CellFlags::WIDE_SPACER) {
+                    '\0'
+                } else {
+                    cell.c
+                }
+            })
+            .collect();
+        (first, chars)
     }
 }
 
@@ -132,7 +193,15 @@ pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: 
     into.cells.clear();
     into.cells.reserve(into.cols * into.rows);
     into.clusters.clear();
+    into.links.clear();
+    into.wrapped.clear();
+    // The links told apart so far, by their address.
+    let mut known = HashMap::new();
+    let last_column = into.cols.saturating_sub(1);
     for cell in content.display_iter {
+        if cell.point.column.0 == last_column {
+            into.wrapped.push(cell.flags.contains(Flags::WRAPLINE));
+        }
         let mut flags = CellFlags::empty();
         for (theirs, ours) in [
             (Flags::BOLD, CellFlags::BOLD),
@@ -178,6 +247,13 @@ pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: 
             _ => 0,
         };
 
+        let link = match cell.hyperlink() {
+            Some(hyperlink) if hyperlink.uri().len() <= MAX_LINK_BYTES => {
+                link_index(&mut into.links, &mut known, &hyperlink)
+            }
+            _ => 0,
+        };
+
         into.cells.push(Cell {
             c,
             fg: resolve(cell.fg),
@@ -186,6 +262,7 @@ pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: 
             underline,
             underline_color: cell.underline_color().map(resolve),
             cluster,
+            link,
         });
     }
 
@@ -214,6 +291,33 @@ pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: 
     };
 }
 
+/// 1 + the index in `links` of a link, which is added unless it is there (by its id
+/// when the program gave one, else by its address) or there are [`MAX_LINKS`]
+/// already; 0 then. `known` finds the links added so far by their address.
+fn link_index(
+    links: &mut Vec<String>,
+    known: &mut HashMap<String, Vec<(Option<String>, u32)>>,
+    hyperlink: &Hyperlink,
+) -> u32 {
+    let id = Some(hyperlink.id()).filter(|id| !id.ends_with(MADE_UP_ID));
+    let uri = hyperlink.uri();
+    if let Some(same) = known.get(uri) {
+        if let Some((_, index)) = same.iter().find(|(known, _)| known.as_deref() == id) {
+            return *index;
+        }
+    }
+    if links.len() >= MAX_LINKS {
+        return 0;
+    }
+    links.push(uri.to_owned());
+    let index = u32::try_from(links.len()).unwrap_or(0);
+    known
+        .entry(uri.to_owned())
+        .or_default()
+        .push((id.map(str::to_owned), index));
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +328,99 @@ mod tests {
     fn shot(bytes: &[u8]) -> Snapshot {
         let palette = Palette::from_config(&Colors::default());
         replay_snapshot(bytes, 20, 5, 100, &palette, CursorConfig::default())
+    }
+
+    fn link_of(s: &Snapshot, col: usize) -> Option<&str> {
+        s.link(s.cell(0, col))
+    }
+
+    #[test]
+    fn osc8_links_come_with_their_cells() {
+        let s = shot(
+            b"\x1b]8;;https://a.test/\x1b\\one\x1b]8;;\x1b\\ two \
+              \x1b]8;id=x;https://b.test/\x1b\\th\x1b]8;;\x1b\\ \
+              \x1b]8;id=x;https://b.test/\x1b\\ree\x1b]8;;\x1b\\",
+        );
+        // one two th ree
+        for col in 0..3 {
+            assert_eq!(link_of(&s, col), Some("https://a.test/"), "at {col}");
+        }
+        for col in 3..8 {
+            assert_eq!(link_of(&s, col), None, "at {col}");
+            assert_eq!(s.cell(0, col).link, 0);
+        }
+        for col in [8, 9, 11, 12, 13] {
+            assert_eq!(link_of(&s, col), Some("https://b.test/"), "at {col}");
+            assert_eq!(s.cell(0, col).link, s.cell(0, 8).link);
+        }
+        assert_ne!(s.cell(0, 0).link, s.cell(0, 8).link);
+        assert_eq!(s.links.len(), 2);
+    }
+
+    #[test]
+    fn links_without_an_id_are_one_link_per_address() {
+        let s = shot(
+            b"\x1b]8;;https://a.test/\x1b\\ab\x1b]8;;\x1b\\ \
+              \x1b]8;;https://a.test/\x1b\\cd\x1b]8;;\x1b\\ \
+              \x1b]8;;https://c.test/\x1b\\ef\x1b]8;;\x1b\\",
+        );
+        assert_eq!(s.cell(0, 0).link, s.cell(0, 3).link);
+        assert_ne!(s.cell(0, 0).link, s.cell(0, 6).link);
+        assert_eq!(s.links.len(), 2);
+        // Two ids on one address are two links.
+        let s = shot(
+            b"\x1b]8;id=1;https://a.test/\x1b\\ab\x1b]8;;\x1b\\ \
+              \x1b]8;id=2;https://a.test/\x1b\\cd\x1b]8;;\x1b\\",
+        );
+        assert_ne!(s.cell(0, 0).link, s.cell(0, 3).link);
+    }
+
+    #[test]
+    fn a_flood_of_links_is_bounded() {
+        let mut bytes = Vec::new();
+        for i in 0..5000 {
+            bytes.extend(format!("\x1b]8;;https://x.test/{i}\x1b\\a\x1b]8;;\x1b\\").bytes());
+        }
+        let palette = Palette::from_config(&Colors::default());
+        let s = replay_snapshot(&bytes, 100, 50, 0, &palette, CursorConfig::default());
+        assert_eq!(s.links.len(), MAX_LINKS);
+        assert_eq!(s.cell(0, 0).link, 1);
+        assert_eq!(s.cell(49, 99).link, 0);
+        let long = format!(
+            "\x1b]8;;https://x.test/{}\x1b\\z\x1b]8;;\x1b\\",
+            "a".repeat(3000)
+        );
+        let s = shot(long.as_bytes());
+        assert_eq!(s.cell(0, 0).c, 'z');
+        assert_eq!(s.cell(0, 0).link, 0);
+    }
+
+    #[test]
+    fn wrapped_rows_make_one_line() {
+        let palette = Palette::from_config(&Colors::default());
+        let letters = "abcdefghijklmnopqrstuvwxyz";
+        let s = replay_snapshot(
+            letters.as_bytes(),
+            10,
+            5,
+            0,
+            &palette,
+            CursorConfig::default(),
+        );
+        assert_eq!(s.wrapped, [true, true, false, false, false]);
+        for row in 0..3 {
+            let (first, chars) = s.line(row);
+            assert_eq!(first, 0);
+            assert_eq!(chars.len(), 30);
+            assert_eq!(chars[..26].iter().collect::<String>(), letters);
+        }
+        assert_eq!(s.line(3), (3, vec![' '; 10]));
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells_in_a_line() {
+        let s = shot("日本".as_bytes());
+        assert_eq!(s.line(0).1[..5], ['日', '\0', '本', '\0', ' ']);
     }
 
     #[test]

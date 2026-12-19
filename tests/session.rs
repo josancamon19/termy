@@ -1151,6 +1151,43 @@ fn a_snapshot_is_taken_without_waiting() {
 }
 
 #[test]
+fn reconfiguring_changes_history_and_cursor() {
+    let (s, _rx) = start("i=0; while [ $i -lt 200 ]; do echo line-$i; i=$((i+1)); done; sleep 30");
+    wait_text(&s, "line-199");
+    let beam = CursorConfig {
+        style: CursorStyle::Beam,
+        blink: false,
+    };
+    s.reconfigure(50, beam);
+    let kept = s.history_text().matches("line-").count();
+    assert!(kept <= 50 + 24, "{kept} lines kept");
+    let mut snapshot = Snapshot::default();
+    s.snapshot(&mut snapshot);
+    assert_eq!(
+        snapshot.cursor.map(|cursor| cursor.style),
+        Some(CursorStyle::Beam)
+    );
+}
+
+#[test]
+fn reconfiguring_while_busy_waits_its_turn() {
+    let (s, _rx) = start("printf ready; sleep 30");
+    wait_text(&s, "ready");
+    let beam = CursorConfig {
+        style: CursorStyle::Beam,
+        blink: false,
+    };
+    let busy = s.term().lock();
+    at_once("reconfigure", || s.reconfigure(50, beam));
+    drop(busy);
+    let mut snapshot = Snapshot::default();
+    until("the cursor is a beam", || {
+        s.snapshot(&mut snapshot);
+        snapshot.cursor.map(|cursor| cursor.style) == Some(CursorStyle::Beam)
+    });
+}
+
+#[test]
 fn the_size_is_answered_while_the_reader_reflows() {
     // 10,000 lines of history, each too long for half the width: a reflow of some
     // milliseconds.
