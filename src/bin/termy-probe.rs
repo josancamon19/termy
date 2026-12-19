@@ -67,6 +67,8 @@ Only the Termy app answers these (a build with the automation feature):
   termy-probe wheel LINES COL ROW [--mods MODS]
                                     turn the wheel over a cell: up when LINES is
                                     positive, down when it is negative
+  termy-probe shot FILE             save what the window server shows of the window,
+                                    as a PNG file
 
 Every command takes --socket PATH; without it the socket is $TERMY_PROBE_SOCKET.
 An argument that starts with -- goes after a single \"--\".
@@ -317,7 +319,7 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         "wheel" => (&["socket", "mods"], &[]),
         "clipboard" => (&["socket", "set"], &[]),
         "send" | "send-hex" | "key" | "paste" | "focus" | "resize" | "modes" | "status" | "png"
-        | "kill" | "window" | "action" => (&["socket"], &[]),
+        | "kill" | "window" | "action" | "shot" => (&["socket"], &[]),
         _ => return Err(format!("unknown command \"{command}\"")),
     };
     let mut parsed = Parsed::of(args, valued, flags)?;
@@ -387,15 +389,14 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         },
         ("modes", []) => Request::Modes,
         ("status", []) => Request::Status,
-        ("png", [file]) => {
-            // The probe has a working directory of its own.
-            let path = std::path::absolute(file)
-                .ok()
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .ok_or_else(|| format!("\"{file}\" is no name for a file"))?;
-            Request::Png { path }
-        }
+        ("png", [file]) => Request::Png {
+            path: absolute(file)?,
+        },
         ("png", _) => return wrong("one argument, the file to write"),
+        ("shot", [file]) => Request::Shot {
+            path: absolute(file)?,
+        },
+        ("shot", _) => return wrong("one argument, the file to write"),
         ("kill", []) => Request::Kill,
         ("window", []) => Request::Window,
         ("ns-key", [code, chars, plain]) => Request::NsKey {
@@ -428,6 +429,15 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
 fn text_of(what: &str, written: &str) -> Result<String, String> {
     String::from_utf8(unescape(written)?)
         .map_err(|_| format!("{what} has to be text, and \"{written}\" is not"))
+}
+
+/// A file named on the command line, as an absolute path: whoever answers has a
+/// working directory of its own.
+fn absolute(file: &str) -> Result<String, String> {
+    std::path::absolute(file)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| format!("\"{file}\" is no name for a file"))
 }
 
 fn hex(bytes: &[u8]) -> String {

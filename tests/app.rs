@@ -17,7 +17,7 @@ use serde_json::Value;
 use termy::config::{Config, parse};
 use termy::control::{Request, Response, request};
 use termy::platform::{Pasteboard, main_display_scale};
-use termy::render::{Renderer, View, write_png};
+use termy::render::{Renderer, View, read_png, write_png};
 use termy::session::palette::Palette;
 use termy::session::{CellFlags, replay_snapshot};
 
@@ -46,6 +46,12 @@ impl App {
 
     /// As [`App::start`], with more in the app's environment.
     fn start_with(config: Option<&str>, env: &[(&str, &str)], program: &[&str]) -> App {
+        App::start_as("--hidden", config, env, program)
+    }
+
+    /// As [`App::start_with`], shown as `how` says: `--hidden`, or `--inactive` for a
+    /// window on the screen that does not take the keyboard.
+    fn start_as(how: &str, config: Option<&str>, env: &[(&str, &str)], program: &[&str]) -> App {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{number}", std::process::id());
@@ -60,7 +66,7 @@ impl App {
         let pasteboard = format!("test-{id}");
         let mut command = Command::new(env!("CARGO_BIN_EXE_termy"));
         command
-            .arg("--hidden")
+            .arg(how)
             .arg("--automation")
             .arg(&socket)
             .args(["--pasteboard", &pasteboard])
@@ -1180,4 +1186,53 @@ fn a_key_is_on_screen_in_time() {
          drawable: median {wait_median:.2} ms, worst {wait_worst:.2} ms; over 200 keys"
     );
     assert!(median <= 5.0, "a key took {median:.2} ms to be shown");
+}
+
+#[test]
+#[ignore = "shows a window for a moment: cargo test --all-features --test app -- --ignored --nocapture the_window_shows"]
+fn the_window_shows_what_is_drawn() {
+    let app = App::start_as(
+        "--inactive",
+        None,
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            r#"printf "hello \033[41m red \033[0m"; sleep 30"#,
+        ],
+    );
+    app.wait("hello");
+    app.wait_for_window(|window| number(&window["frames"]) >= 1);
+    // A moment for the window server to show the last frame.
+    thread::sleep(Duration::from_millis(300));
+    let (shot, drawn) = (app.folder.join("shot.png"), app.folder.join("drawn.png"));
+    app.ok(&Request::Shot {
+        path: shot.to_str().unwrap().into(),
+    });
+    app.ok(&Request::Png {
+        path: drawn.to_str().unwrap().into(),
+    });
+    let (shot, drawn) = (read_png(&shot).unwrap(), read_png(&drawn).unwrap());
+    // The window is its title bar and, under it, the frame.
+    assert_eq!(
+        shot.width, drawn.width,
+        "the window is not as wide as the frame"
+    );
+    let title = shot.height - drawn.height;
+    assert!((1..80).contains(&title), "a title bar of {title} pixels");
+    let (width, height) = (drawn.width as usize, drawn.height as usize);
+    let mut off = 0;
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            let seen = ((y + title as usize) * width + x) * 4;
+            let far = (0..3).any(|part| drawn.bgra[at + part].abs_diff(shot.bgra[seen + part]) > 8);
+            off += usize::from(far);
+        }
+    }
+    assert!(
+        off * 1000 < width * height,
+        "the window does not show the frame: {off} of {} pixels differ",
+        width * height
+    );
 }

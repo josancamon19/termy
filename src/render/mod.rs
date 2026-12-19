@@ -22,7 +22,7 @@ use metal::Gpu;
 
 pub use geometry::Geometry;
 pub use metal::{CommandBuffer, Device, Image, Texture};
-pub use png::write_png;
+pub use png::{pixels_of, read_png, write_png};
 
 /// How long a frame drawn for a window takes at most over the pictures of
 /// characters it has not drawn before: see [`Renderer::draw`]. A screen of a

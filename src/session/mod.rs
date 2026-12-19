@@ -1217,13 +1217,14 @@ fn resize_engine(
     master: BorrowedFd<'_>,
     size: PtySize,
 ) {
-    let mut current = lock(&shared.size);
-    if *current == size {
+    // Not held while the engine reflows its history, which can take a while: the
+    // owner asks for the size without waiting. Resizes keep their order by the
+    // engine's lock, which the caller holds.
+    if *lock(&shared.size) == size {
         return;
     }
     engine.resize(GridSize::of(size));
-    *current = size;
-    drop(current);
+    *lock(&shared.size) = size;
     if let Err(error) = pty::resize(master, size) {
         // Expected once the program has exited.
         log::debug!("cannot tell the program its new size: {error}");

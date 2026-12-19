@@ -1536,7 +1536,7 @@ fn a_font_that_is_not_installed_is_said_and_the_probe_goes_on_with_another() {
 }
 
 /// The requests only the app answers, each with its name on the wire.
-fn the_apps_requests() -> [(Request, &'static str); 5] {
+fn the_apps_requests() -> [(Request, &'static str); 6] {
     [
         (Request::Window, "window"),
         (
@@ -1570,6 +1570,12 @@ fn the_apps_requests() -> [(Request, &'static str); 5] {
                 mods: String::new(),
             },
             "wheel",
+        ),
+        (
+            Request::Shot {
+                path: "/nowhere/shot.png".into(),
+            },
+            "shot",
         ),
     ]
 }
@@ -1893,6 +1899,12 @@ fn the_command_line_sends_the_apps_requests() {
             vec!["mouse", "left", "release", "3", "1"],
             mouse("release", "", ""),
         ),
+        (
+            vec!["shot", "/tmp/termy-shot.png"],
+            Request::Shot {
+                path: "/tmp/termy-shot.png".into(),
+            },
+        ),
     ] {
         let serving = Arc::clone(&listener);
         let app = std::thread::spawn(move || serving.serve(|_| Ok("done".into())).unwrap());
@@ -1931,6 +1943,8 @@ fn the_apps_commands_are_explained_when_misused() {
         &["wheel", "1", "0", "0", "shift"],
         &["mouse", "left", "press", "1", "1", "--side"],
         &["mouse", "left", "press", "1", "1", "--side", "middle"],
+        &["shot"],
+        &["shot", "a.png", "b.png"],
     ] {
         let misused = cli(args, Some(&sock));
         assert_eq!(misused.status.code(), Some(2), "{args:?}");
@@ -1948,6 +1962,7 @@ fn the_apps_commands_are_explained_when_misused() {
         "termy-probe action",
         "termy-probe clipboard",
         "termy-probe wheel",
+        "termy-probe shot",
         "--side",
     ] {
         assert!(help.contains(named), "{named}: {help}");

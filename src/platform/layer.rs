@@ -8,7 +8,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::NSView;
 use objc2_foundation::CGSize;
 use objc2_metal::{MTLCommandBuffer, MTLPixelFormat};
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, kCAGravityBottomLeft, kCAGravityTopLeft};
 
 use crate::render::{CommandBuffer, Device, Texture};
 
@@ -52,6 +52,8 @@ impl Layer {
         // SAFETY: a Metal layer is a layer.
         unsafe { view.setLayer(Some(&self.layer)) };
         view.setWantsLayer(true);
+        // The view has flipped the layer if it is flipped itself.
+        self.keep_frames_at_top_left();
     }
 
     /// Gives the layer another size in pixels and another scale. A size with a
@@ -66,6 +68,23 @@ impl Layer {
         if scale.is_finite() && scale > 0.0 {
             self.layer.setContentsScale(scale);
         }
+        self.keep_frames_at_top_left();
+    }
+
+    /// A frame drawn for another size than the layer's, as the last one is while a
+    /// window is being resized, is shown as it is at the top left, not stretched to
+    /// the layer. A flipped layer, as that of a flipped view (winit's), has its top
+    /// at its smallest y, which Core Animation calls the bottom.
+    fn keep_frames_at_top_left(&self) {
+        // SAFETY: constants of Core Animation.
+        let gravity = unsafe {
+            if self.layer.isGeometryFlipped() {
+                kCAGravityBottomLeft
+            } else {
+                kCAGravityTopLeft
+            }
+        };
+        self.layer.setContentsGravity(gravity);
     }
 
     /// The size in pixels of the textures the layer gives out.
@@ -176,6 +195,23 @@ mod tests {
         };
         assert_ne!(same, 0, "not sRGB");
         assert!(layer.layer.isOpaque());
+    }
+
+    /// A frame is never stretched to the window: while a window is being resized and
+    /// the frame of its new size is not there yet, the last one stays as it was
+    /// drawn, at the top left. A flipped layer (AppKit flips the layer of a flipped
+    /// view, which winit's is) has its top at its smallest y, which Core Animation
+    /// calls the bottom.
+    #[test]
+    fn a_layer_keeps_its_frame_at_the_top_left() {
+        let renderer = renderer();
+        let layer = Layer::new(renderer.device(), (300, 200), 1.0);
+        // SAFETY: constants of Core Animation.
+        let (top_left, bottom_left) = unsafe { (kCAGravityTopLeft, kCAGravityBottomLeft) };
+        assert_eq!(&*layer.layer.contentsGravity(), top_left);
+        layer.layer.setGeometryFlipped(true);
+        layer.resize((400, 200), 1.0);
+        assert_eq!(&*layer.layer.contentsGravity(), bottom_left);
     }
 
     #[test]

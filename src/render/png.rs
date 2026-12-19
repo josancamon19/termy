@@ -9,10 +9,13 @@ use core_foundation::dictionary::CFDictionaryRef;
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::url::{CFURL, CFURLRef};
 use core_graphics::base::{
-    kCGBitmapByteOrder32Little, kCGImageAlphaNoneSkipFirst, kCGRenderingIntentDefault,
+    kCGBitmapByteOrder32Little, kCGImageAlphaNoneSkipFirst, kCGImageAlphaPremultipliedFirst,
+    kCGRenderingIntentDefault,
 };
 use core_graphics::color_space::{CGColorSpace, kCGColorSpaceSRGB};
+use core_graphics::context::CGContext;
 use core_graphics::data_provider::CGDataProvider;
+use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::image::CGImage;
 use foreign_types::ForeignType;
 
@@ -32,6 +35,70 @@ unsafe extern "C" {
         properties: CFDictionaryRef,
     );
     fn CGImageDestinationFinalize(destination: CFTypeRef) -> bool;
+    fn CGImageSourceCreateWithURL(url: CFURLRef, options: CFDictionaryRef) -> CFTypeRef;
+    fn CGImageSourceCreateImageAtIndex(
+        source: CFTypeRef,
+        index: usize,
+        options: CFDictionaryRef,
+    ) -> *mut core_graphics::sys::CGImage;
+}
+
+/// The pixels of the picture in a PNG file, as ImageIO reads it: see [`pixels_of`].
+pub fn read_png(path: &Path) -> io::Result<Image> {
+    let missing = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("no picture in {}", path.display()),
+        )
+    };
+    let url = CFURL::from_path(path, false).ok_or_else(missing)?;
+    // SAFETY: both functions take the objects they are given here, and null for "no
+    // options"; what they give is ours to release, or null.
+    let picture = unsafe {
+        let source = CGImageSourceCreateWithURL(url.as_concrete_TypeRef(), std::ptr::null());
+        if source.is_null() {
+            return Err(missing());
+        }
+        let source = CFType::wrap_under_create_rule(source);
+        let picture = CGImageSourceCreateImageAtIndex(source.as_CFTypeRef(), 0, std::ptr::null());
+        if picture.is_null() {
+            return Err(missing());
+        }
+        CGImage::from_ptr(picture)
+    };
+    Ok(pixels_of(&picture))
+}
+
+/// The pixels of a picture, in blue, green, red and alpha bytes of sRGB: a picture in
+/// another color space (a screen's) is converted, so that it can be compared with what
+/// the renderer draws.
+pub fn pixels_of(picture: &CGImage) -> Image {
+    let (width, height) = (picture.width(), picture.height());
+    // SAFETY: the name of the color space is a constant of CoreGraphics.
+    let space =
+        CGColorSpace::create_with_name(unsafe { kCGColorSpaceSRGB }).expect("the sRGB color space");
+    let layout = kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
+    let mut context =
+        CGContext::create_bitmap_context(None, width, height, 8, width * 4, &space, layout);
+    let all = CGRect::new(
+        &CGPoint::new(0.0, 0.0),
+        &CGSize::new(width as f64, height as f64),
+    );
+    context.draw_image(all, picture);
+    let mut bgra = context.data().to_vec();
+    // A context may pad its rows; the picture has none.
+    let row = context.bytes_per_row();
+    if row != width * 4 {
+        bgra = bgra
+            .chunks(row)
+            .flat_map(|line| line[..width * 4].to_vec())
+            .collect();
+    }
+    Image {
+        width: width as u32,
+        height: height as u32,
+        bgra,
+    }
 }
 
 /// Writes `image` as a PNG file at `path`, in place of what is there. The fourth
@@ -115,20 +182,7 @@ fn encode(image: &Image, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_graphics::base::kCGImageAlphaPremultipliedFirst;
-    use core_graphics::context::CGContext;
-    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
     use std::path::PathBuf;
-
-    #[link(name = "ImageIO", kind = "framework")]
-    unsafe extern "C" {
-        fn CGImageSourceCreateWithURL(url: CFURLRef, options: CFDictionaryRef) -> CFTypeRef;
-        fn CGImageSourceCreateImageAtIndex(
-            source: CFTypeRef,
-            index: usize,
-            options: CFDictionaryRef,
-        ) -> *mut core_graphics::sys::CGImage;
-    }
 
     /// An empty folder of one test's own, gone again when the test is over, however it
     /// ends.
@@ -158,39 +212,6 @@ mod tests {
         }
     }
 
-    /// The pixels of a PNG file, as ImageIO reads them.
-    fn read_png(path: &Path) -> Image {
-        let url = CFURL::from_path(path, false).unwrap();
-        // SAFETY: both functions take the objects they are given here, and null for
-        // "no options"; what they give is ours to release, or null.
-        let picture = unsafe {
-            let source = CGImageSourceCreateWithURL(url.as_concrete_TypeRef(), std::ptr::null());
-            assert!(!source.is_null(), "no picture at {}", path.display());
-            let source = CFType::wrap_under_create_rule(source);
-            let picture =
-                CGImageSourceCreateImageAtIndex(source.as_CFTypeRef(), 0, std::ptr::null());
-            assert!(!picture.is_null(), "no picture in {}", path.display());
-            CGImage::from_ptr(picture)
-        };
-        let (width, height) = (picture.width(), picture.height());
-        // SAFETY: the name of the color space is a constant of CoreGraphics.
-        let space = CGColorSpace::create_with_name(unsafe { kCGColorSpaceSRGB }).unwrap();
-        let layout = kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
-        let mut context =
-            CGContext::create_bitmap_context(None, width, height, 8, width * 4, &space, layout);
-        let all = CGRect::new(
-            &CGPoint::new(0.0, 0.0),
-            &CGSize::new(width as f64, height as f64),
-        );
-        context.draw_image(all, &picture);
-        assert_eq!(context.bytes_per_row(), width * 4);
-        Image {
-            width: width as u32,
-            height: height as u32,
-            bgra: context.data().to_vec(),
-        }
-    }
-
     fn files(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -215,7 +236,7 @@ mod tests {
             (&bytes[16..20], &bytes[20..24]),
             (&[0, 0, 0, 3][..], &[0, 0, 0, 2][..])
         );
-        let back = read_png(&path);
+        let back = read_png(&path).unwrap();
         assert_eq!((back.width, back.height), (3, 2));
         let close = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 1;
         assert!(
@@ -236,7 +257,7 @@ mod tests {
         };
         let path = dir.join("out.png");
         write_png(&image, &path).unwrap();
-        let back = read_png(&path);
+        let back = read_png(&path).unwrap();
         assert_eq!(back.bgra, [18, 17, 15, 255, 200, 100, 50, 255]);
     }
 
@@ -251,7 +272,7 @@ mod tests {
         };
         write_png(&picture(10), &path).unwrap();
         write_png(&picture(250), &path).unwrap();
-        assert_eq!(read_png(&path).bgra, [250, 0, 0, 255]);
+        assert_eq!(read_png(&path).unwrap().bgra, [250, 0, 0, 255]);
         assert_eq!(files(&dir), ["out.png"]);
     }
 

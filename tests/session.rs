@@ -1151,6 +1151,63 @@ fn a_snapshot_is_taken_without_waiting() {
 }
 
 #[test]
+fn the_size_is_answered_while_the_reader_reflows() {
+    // 10,000 lines of history, each too long for half the width: a reflow of some
+    // milliseconds.
+    let mut wide = options(
+        "/bin/sh",
+        &[
+            "-c",
+            "yes \"$(printf '%0150d' 0)\" | head -n 10000; echo done; sleep 30",
+        ],
+    );
+    wide.spawn.size = size(160, 40);
+    wide.scrollback = 10_000;
+    let (events, rx) = mpsc::channel();
+    let s = Arc::new(Session::spawn(wide, Arc::new(events)).unwrap());
+    until("the output is in", || s.screen_text().contains("done"));
+    forget(&rx);
+    // Each round: a resize waits for the engine, which the reader then reflows.
+    // The size is asked for all the while, from another thread.
+    let mut ratios = Vec::new();
+    for round in 0..4 {
+        let cols = if round % 2 == 0 { 80 } else { 160 };
+        let busy = s.term().lock();
+        s.resize(size(cols, 40));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asking = {
+            let (s, stop) = (Arc::clone(&s), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut worst = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    let _ = s.size();
+                    worst = worst.max(asked.elapsed());
+                }
+                worst
+            })
+        };
+        std::thread::sleep(Duration::from_millis(10));
+        let released = Instant::now();
+        drop(busy);
+        // Watched closely: the time the reflow took is what the waits compare with.
+        while s.size().cols != cols {
+            assert!(released.elapsed() < Duration::from_secs(5), "never resized");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let reflowed = released.elapsed();
+        std::thread::sleep(Duration::from_millis(10));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worst = asking.join().unwrap();
+        ratios.push(worst.as_secs_f64() / reflowed.as_secs_f64());
+    }
+    // Waiting for the reflow, `size` would take about as long as it. A thread put
+    // aside for a moment can be slow once; not in every round.
+    let least = ratios.iter().copied().fold(f64::MAX, f64::min);
+    assert!(least < 0.5, "size waited for the reflow: {ratios:?}");
+}
+
+#[test]
 fn nothing_waits_while_the_engine_is_busy() {
     let (s, rx) = start(&format!("{SIXTY_LINES}; printf 'one two three'; sleep 5"));
     wait_text(&s, "one two three");

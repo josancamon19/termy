@@ -171,6 +171,12 @@ pub enum Request {
         #[serde(default)]
         mods: String,
     },
+    /// Save what the window server shows of the window, its title bar included, as a
+    /// PNG file at `path`, which must be absolute: the frame as it reached the screen.
+    /// Only the app answers it.
+    Shot {
+        path: String,
+    },
 }
 
 impl Request {
@@ -198,6 +204,7 @@ impl Request {
             Request::Action { .. } => "action",
             Request::Clipboard { .. } => "clipboard",
             Request::Wheel { .. } => "wheel",
+            Request::Shot { .. } => "shot",
         }
     }
 }
@@ -404,7 +411,8 @@ pub fn answer_session(
         | Request::NsKey { .. }
         | Request::Action { .. }
         | Request::Clipboard { .. }
-        | Request::Wheel { .. } => return None,
+        | Request::Wheel { .. }
+        | Request::Shot { .. } => return None,
     };
     Some(answer)
 }
@@ -661,7 +669,8 @@ impl Probe {
             | Request::NsKey { .. }
             | Request::Action { .. }
             | Request::Clipboard { .. }
-            | Request::Wheel { .. } => Err(format!("only the app answers \"{}\"", request.name())),
+            | Request::Wheel { .. }
+            | Request::Shot { .. } => Err(format!("only the app answers \"{}\"", request.name())),
             // Answered above.
             Request::Send { .. }
             | Request::SendHex { .. }
@@ -992,6 +1001,9 @@ mod tests {
                 row: 5,
                 mods: "ctrl".into(),
             },
+            Request::Shot {
+                path: "/tmp/shot.png".into(),
+            },
             mouse("right"),
             mouse(""),
         ] {
@@ -1106,6 +1118,9 @@ mod tests {
                 col: 0,
                 row: 0,
                 mods: String::new(),
+            },
+            Request::Shot {
+                path: String::new(),
             },
         ] {
             let json = serde_json::to_value(&request).unwrap();

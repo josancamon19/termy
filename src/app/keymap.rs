@@ -665,6 +665,26 @@ pub mod tests {
         unknown_unmodified.unmodified = Logical::Unidentified(NativeKey::Unidentified);
         rows.push(unknown_unmodified);
 
+        // A layout of another alphabet: the key of c types с, with or without Ctrl.
+        rows.push(typed(
+            "ctrl+с on a Russian layout",
+            "с",
+            "с",
+            Some("с"),
+            KeyCode::KeyC,
+            ctrl,
+            input(Key::Char('с'), ctrl, None, None, Some('c')),
+        ));
+        rows.push(typed(
+            "cmd+с on a Russian layout",
+            "с",
+            "с",
+            Some("с"),
+            KeyCode::KeyC,
+            cmd,
+            input(Key::Char('с'), cmd, None, None, Some('c')),
+        ));
+
         // Option as Alt: winit typed the key as if Option were not held.
         let mut as_alt = typed(
             "option+g as alt",

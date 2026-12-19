@@ -5,12 +5,21 @@
 //! itself, with the session the main thread hands it; the rest the main thread
 //! answers, as a user event with a channel for the answer.
 
+use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+use core_graphics::image::CGImage;
+use core_graphics::sys::CGImage as CGImageSys;
+use core_graphics::window::{
+    kCGWindowImageBestResolution, kCGWindowImageBoundsIgnoreFraming,
+    kCGWindowListOptionIncludingWindow,
+};
+use foreign_types::ForeignType;
 use objc2::msg_send;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
 use objc2_foundation::{NSPoint, NSString};
@@ -18,7 +27,7 @@ use serde_json::{Value, json};
 use termy::config::Rgb;
 use termy::control::{EventLog, Listener, Request, answer_session, side_named};
 use termy::input::{Mods, MouseButton, WheelDelta, parse_mods};
-use termy::render::write_png;
+use termy::render::{pixels_of, write_png};
 use termy::session::{EventSink, Mailbox, Session, SessionEvent, Side, ViewPoint};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
@@ -144,6 +153,7 @@ pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: 
         | Request::Status => Reply::Session(Arc::clone(tab.session())),
         Request::Window => Reply::Done(Ok(window_json(window, tab, background).to_string())),
         Request::Png { path } => Reply::Done(png(tab, path)),
+        Request::Shot { path } => Reply::Done(shot(window, path)),
         Request::Resize { cols, rows } => {
             let (width, height) = tab.geometry().size_for((*cols).into(), (*rows).into());
             if let Some(size) = window.request_inner_size(PhysicalSize::new(width, height)) {
@@ -336,6 +346,59 @@ fn window_json(window: &Window, tab: &Tab, background: Option<Rgb>) -> Value {
         "scrolled_back": tab.scrolled_back(),
         "background": background.map(|color| format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)),
     })
+}
+
+/// Saves what the window server shows of the window, its title bar included, as a
+/// PNG file at `path`, and says its size. An app may take pictures of its own
+/// windows without the permission to record the screen.
+fn shot(window: &Window, path: &str) -> Result<String, String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err("the path must be absolute".into());
+    }
+    let view = super::view_of(window).ok_or("the window has no view")?;
+    // SAFETY: the view of a live window; this is the main thread.
+    let view: &NSView = unsafe { view.cast::<NSView>().as_ref() };
+    let ns_window = view.window().ok_or("the view is in no window")?;
+    // SAFETY: reads a property of a live window.
+    let number = unsafe { ns_window.windowNumber() };
+    let picture = window_picture(number as u32).ok_or("the window is not on the screen")?;
+    let image = pixels_of(&picture);
+    write_png(&image, path).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(format!("{}x{}", image.width, image.height))
+}
+
+/// What the window server shows of a window: without its shadow, a pixel for each
+/// pixel of the display it is on (not one for each point). `None` when it shows
+/// nothing of it.
+fn window_picture(window: u32) -> Option<CGImage> {
+    // macOS 15's headers have this function given up for ScreenCaptureKit, which
+    // asks for the permission to record the screen even for an app's own windows.
+    // It is still in CoreGraphics: asked for by name, it is used while it is there.
+    type Capture = unsafe extern "C" fn(CGRect, u32, u32, u32) -> *mut CGImageSys;
+    // SAFETY: looks a name up among the libraries loaded.
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage".as_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: the function of that name has this signature.
+    let capture: Capture = unsafe { std::mem::transmute::<*mut c_void, Capture>(found) };
+    let anywhere = CGRect::new(
+        &CGPoint::new(f64::INFINITY, f64::INFINITY),
+        &CGSize::new(0.0, 0.0),
+    );
+    // SAFETY: the bounds of the window itself (a null rectangle), one window by its
+    // number, and options of CoreGraphics; what it gives is ours, or null.
+    let picture = unsafe {
+        capture(
+            anywhere,
+            kCGWindowListOptionIncludingWindow,
+            window,
+            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution,
+        )
+    };
+    // SAFETY: a picture of our own, or null.
+    (!picture.is_null()).then(|| unsafe { CGImage::from_ptr(picture) })
 }
 
 /// Saves what the window shows as a PNG file at `path`, and says its size.

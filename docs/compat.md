@@ -401,6 +401,18 @@ Versions: zsh 5.9 with oh-my-zsh, Claude Code 2.1.353, Codex 0.178.0.
 - Shown, once: three times for two seconds with `--inactive`. The window was visible and drew
   (two frames each), the app did not become the active one (the front app stayed the same),
   and it ended cleanly.
+- What the window server shows: `shot` asks it for the window's picture, which an app may
+  take of its own windows without the permission to record the screen.
+  `the_window_shows_what_is_drawn` (run on demand: it shows a window, with `--inactive`)
+  finds the frame drawn under the title bar, pixel for pixel within 8 levels in fewer than
+  one in a thousand pixels; it fails when the layer is not attached, or when the picture is
+  taken at another scale. A picture of the shell with the user's zsh files, on the built-in
+  2x display, looked as the frame does.
+- While a window is resized, the last frame stays as it was drawn, at the top left, until
+  the next: the layer's contents are never stretched. AppKit flips the layer of winit's
+  flipped view, and Core Animation's "top" is then the bottom of the window: the gravity
+  follows the flip (a throwaway check put a frame of half the layer's size at the bottom left
+  with "top left", and at the top left with "bottom left").
 - What belongs to the user: the history file kept its size and date, and a marker typed in
   the shell reached the scratch history only; the general pasteboard's change count was the
   same before and after the app's 30 tests; the config folder in the home folder was not
@@ -431,8 +443,10 @@ commit of the frame that shows what it did; the display's own scan-out is not in
 ### For the hands-on list
 
 What a test cannot make: the feel of typing; accents and dead keys (an input method gives
-nothing for key events made by hand); the trackpad and the pointer's shape; live resizing;
-full screen; the weight of the text on the 1x display; Cmd+keys meeting the menu first.
+nothing for key events made by hand), in Claude Code too; the trackpad and the pointer's
+shape; live resizing, with a history of 100,000 lines; full screen, and holding Cmd+Enter;
+the click that brings the window to the front (it reaches the program); the weight of the
+text on a 1x display; Cmd+keys meeting the menu first.
 
 ## Notes for later plans
 

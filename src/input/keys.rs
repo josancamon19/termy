@@ -377,8 +377,13 @@ fn legacy_text(input: &KeyInput, mode: KeyMode) -> Option<Vec<u8>> {
                 None
             };
             // Shift changes which character Ctrl applies to: Ctrl+Shift+2 is Ctrl+@.
+            // A letter with no control code of its own, as in another alphabet, takes
+            // that of the US key at its place: Ctrl+C on a Russian layout is ^C.
             let control = if ctrl {
-                shifted.and_then(control_code).or_else(|| control_code(c))
+                shifted
+                    .and_then(control_code)
+                    .or_else(|| control_code(c))
+                    .or_else(|| input.base.and_then(control_code))
             } else {
                 None
             };
@@ -531,6 +536,35 @@ mod tests {
     }
 
     // ---- the plan's table ----
+
+    #[test]
+    fn ctrl_with_a_letter_of_another_alphabet_is_the_us_key_at_its_place() {
+        let typed = |key: char, mods: Mods, base: Option<char>| KeyInput {
+            base,
+            ..KeyInput::press(Key::Char(key), mods)
+        };
+        // Russian: the key of c types с.
+        assert_eq!(
+            encode_key(&typed('с', Mods::CTRL, Some('c')), legacy()),
+            b("\x03")
+        );
+        assert_eq!(
+            encode_key(&typed('с', Mods::CTRL | Mods::ALT, Some('c')), legacy()),
+            b("\x1b\x03")
+        );
+        // A letter of the layout's own that has a control code keeps it (French: a
+        // where a US keyboard has q).
+        assert_eq!(
+            encode_key(&typed('a', Mods::CTRL, Some('q')), legacy()),
+            b("\x01")
+        );
+        // Without Ctrl, the layout's letter is what is typed.
+        let plain = KeyInput {
+            text: Some("с".into()),
+            ..typed('с', Mods::empty(), Some('c'))
+        };
+        assert_eq!(encode_key(&plain, legacy()), b("с"));
+    }
 
     #[test]
     fn legacy_text_and_control() {

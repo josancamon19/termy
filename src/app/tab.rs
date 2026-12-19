@@ -30,6 +30,10 @@ pub const REFRESH: Duration = Duration::from_micros(16_667);
 /// The longest window title, in characters.
 const MAX_TITLE: usize = 256;
 
+/// How far, in points each way, the presses of a double or triple click may be
+/// from each other.
+const CLICK_SLACK: f64 = 4.0;
+
 /// How often a selection dragged past the top or the bottom scrolls another line.
 const DRAG_SCROLL: Duration = Duration::from_millis(50);
 
@@ -392,7 +396,7 @@ impl Tab {
             if self.taken.remove(&input.key) {
                 return None;
             }
-        } else if let Some(action) = self.bindings.get(input.mods, input.key).cloned() {
+        } else if let Some(action) = self.shortcut(&input) {
             self.taken.insert(input.key);
             return match action {
                 Action::Send(bytes) => {
@@ -405,6 +409,20 @@ impl Tab {
         let bytes = encode_key(&input, self.session.modes().keys)?;
         self.type_in(bytes);
         None
+    }
+
+    /// The shortcut a key is: by its character, or, for a character outside ASCII
+    /// that has none (a letter of another alphabet), by the US key at its place, so
+    /// that Cmd+C copies on a Russian layout and Cmd+0 resets the font on a French one.
+    fn shortcut(&self, input: &KeyInput) -> Option<Action> {
+        let own = self.bindings.get(input.mods, input.key);
+        let at_its_place = || match (input.key, input.base) {
+            (Key::Char(c), Some(base)) if !c.is_ascii() => {
+                self.bindings.get(input.mods, Key::Char(base))
+            }
+            _ => None,
+        };
+        own.or_else(at_its_place).cloned()
     }
 
     /// Writes what was typed, and goes back to the bottom to show what it does. A
@@ -468,6 +486,13 @@ impl Tab {
     /// A button went down or up where the pointer is.
     pub fn button(&mut self, button: MouseButton, pressed: bool, mods: Mods, now: Instant) {
         let (cell, side) = self.cell_at_pointer();
+        // The program hears a button it was told of let go, whatever the modifiers
+        // are by then: it would otherwise drag with it held from then on.
+        if !pressed && self.pointing.reported == Some(button) {
+            self.report(button, MouseKind::Release, mods, cell);
+            self.pointing.reported = None;
+            return;
+        }
         // A selection under way keeps the button until it is let go.
         if self.pointing.selecting.is_none() && self.reporting(mods) {
             let kind = if pressed {
@@ -483,7 +508,10 @@ impl Tab {
             return;
         }
         if pressed {
-            let count = self.pointing.clicks.press(cell.row, cell.col, now);
+            let count = self
+                .pointing
+                .clicks
+                .press(self.pointing.at, CLICK_SLACK * self.scale, now);
             // Shift moves the end of the selection there is; where the program takes
             // the mouse, Shift is what selects at all, and starts a selection.
             let shift = mods.contains(Mods::SHIFT) && !self.session.modes().mouse.any();
@@ -1089,9 +1117,21 @@ mod tests {
             let Some(input) = row.expected else {
                 continue;
             };
+            // A shortcut by the key's character, or for a character outside ASCII by
+            // the US key at its place.
+            let by_place = |input: &KeyInput| match (input.key, input.base) {
+                (Key::Char(c), Some(base)) if !c.is_ascii() => {
+                    bindings.get(input.mods, Key::Char(base))
+                }
+                _ => None,
+            };
             let shortcut = Some(&input)
                 .filter(|input| input.action != termy::input::KeyAction::Release)
-                .and_then(|input| bindings.get(input.mods, input.key));
+                .and_then(|input| {
+                    bindings
+                        .get(input.mods, input.key)
+                        .or_else(|| by_place(input))
+                });
             let (sends, returned) = match shortcut {
                 Some(Action::Send(bytes)) => (Some(bytes.clone()), None),
                 Some(action) => (None, Some(action.clone())),
@@ -1194,6 +1234,25 @@ mod tests {
         let held = recorded(&file, "a\u{1b}[97;1:3u".len());
         let _ = std::fs::remove_file(&file);
         assert_eq!(String::from_utf8_lossy(&held), "a\u{1b}[97;1:3u");
+    }
+
+    #[test]
+    fn shortcuts_work_on_a_layout_of_another_alphabet() {
+        let mut rig = rig("exec sleep 30", SIZE);
+        let typed = |key: char, base: char| KeyInput {
+            base: Some(base),
+            ..KeyInput::press(Key::Char(key), Mods::SUPER)
+        };
+        // Russian: Cmd and the key of c, which types с.
+        assert_eq!(rig.tab.key(typed('с', 'c')), Some(Action::Copy));
+        // French: Cmd and the key of 0, which types à.
+        assert_eq!(rig.tab.key(typed('à', '0')), Some(Action::FontReset));
+        // A shortcut for the layout's own character wins over the US key's.
+        let plus = KeyInput {
+            base: Some(']'),
+            ..KeyInput::press(Key::Char('+'), Mods::SUPER)
+        };
+        assert_eq!(rig.tab.key(plus), Some(Action::FontBigger));
     }
 
     #[test]
@@ -1442,6 +1501,57 @@ mod tests {
         let held = std::fs::read(&file).unwrap_or_default();
         let _ = std::fs::remove_file(&file);
         assert_eq!(String::from_utf8_lossy(&held), "", "the program was told");
+    }
+
+    #[test]
+    fn a_button_the_program_was_told_of_is_let_go_whatever_the_modifiers() {
+        let file = record_file("mouse-let-go");
+        let script = format!(
+            r"printf '\033[?1002h\033[?1006hhello world'; stty raw -echo; exec cat > '{}'",
+            file.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("hello world");
+        let now = Instant::now();
+        for mods in [Mods::SHIFT, Mods::ALT] {
+            to(&mut rig, 0, 0, Left, none(), now);
+            rig.tab.button(MouseButton::Left, true, none(), now);
+            // Shift or Option is pressed before the button is let go.
+            rig.tab.button(MouseButton::Left, false, mods, now);
+            // No button is held now: moving drags nothing.
+            to(&mut rig, 0, 4, Right, none(), now);
+        }
+        // A moment for anything sent to arrive.
+        std::thread::sleep(ms(200));
+        let told = std::fs::read(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            String::from_utf8_lossy(&told),
+            "\x1b[<0;1;1M\x1b[<4;1;1m\x1b[<0;1;1M\x1b[<8;1;1m",
+            "each press is let go, with the modifiers held then, and nothing is dragged"
+        );
+    }
+
+    #[test]
+    fn a_double_click_that_slips_over_the_edge_of_a_cell_selects_a_word() {
+        let mut rig = rig("printf 'hello world'; exec sleep 30", SIZE);
+        rig.shows("hello world");
+        let (left, top, width, height) = rig.tab.geometry().cell_rect(ViewPoint { row: 0, col: 2 });
+        let (edge, y) = (f64::from(left), f64::from(top) + f64::from(height) / 2.0);
+        let now = Instant::now();
+        let click = |rig: &mut Rig, x: f64, at: Instant| {
+            rig.tab.pointer_moved(x, y, none(), at);
+            rig.tab.button(MouseButton::Left, true, none(), at);
+            rig.tab.button(MouseButton::Left, false, none(), at);
+        };
+        // The second press a pixel past the edge of the first one's cell, as a hand
+        // may slip.
+        click(&mut rig, edge - 1.0, now);
+        click(&mut rig, edge + 1.0, now + ms(100));
+        assert_eq!(selected(&rig.tab), "hello\n");
+        // A press a cell and more away is a click of its own, which selects nothing.
+        click(&mut rig, edge + 1.0 + 1.5 * f64::from(width), now + ms(200));
+        assert_eq!(selected(&rig.tab), "");
     }
 
     #[test]
