@@ -1,13 +1,30 @@
 //! The pasteboard: the system's clipboard, and ones of our own for automation.
 
+use std::path::PathBuf;
+
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::NSString;
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
 /// What every name of a pasteboard of our own begins with, so that none of them
 /// can be one of the system's.
 const OURS: &str = "termy.";
+
+/// What a paste would take from a pasteboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clip {
+    /// Files, as Finder copies them: their paths, in order.
+    Files(Vec<PathBuf>),
+    Text(String),
+    /// A picture and nothing a terminal can paste.
+    Image,
+    Empty,
+}
 
 /// A place to copy to and paste from.
 pub struct Pasteboard {
@@ -39,6 +56,98 @@ impl Pasteboard {
             // SAFETY: asks for the string kind by the system's own name for it.
             let text = unsafe { self.board.stringForType(NSPasteboardTypeString) };
             text.map(|text| text.to_string())
+        })
+    }
+
+    /// What a paste takes: the files there, even with text beside them (Finder puts
+    /// their names there too); else the text; else whether a picture is there.
+    pub fn contents(&self) -> Clip {
+        let files = self.files();
+        if !files.is_empty() {
+            return Clip::Files(files);
+        }
+        if let Some(text) = self.text() {
+            return Clip::Text(text);
+        }
+        if self.has_image() {
+            return Clip::Image;
+        }
+        Clip::Empty
+    }
+
+    /// Replaces what is on the pasteboard with these files. False when the system did
+    /// not take them.
+    pub fn set_files(&self, paths: &[PathBuf]) -> bool {
+        autoreleasepool(|_| {
+            let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+                .iter()
+                .map(|path| {
+                    let path = NSString::from_str(&path.to_string_lossy());
+                    // SAFETY: makes the address of a file from its path.
+                    let url = unsafe { NSURL::fileURLWithPath(&path) };
+                    ProtocolObject::from_retained(url)
+                })
+                .collect();
+            let urls = NSArray::from_vec(urls);
+            // SAFETY: clearing makes us the owner, as writing requires; addresses of
+            // files are things a pasteboard holds.
+            unsafe {
+                self.board.clearContents();
+                self.board.writeObjects(&urls)
+            }
+        })
+    }
+
+    /// Replaces what is on the pasteboard with a picture in PNG. False when the
+    /// system did not take it.
+    pub fn set_png(&self, png: &[u8]) -> bool {
+        autoreleasepool(|_| {
+            let data = NSData::with_bytes(png);
+            // SAFETY: clearing makes us the owner, as writing requires; then bytes are
+            // written under the system's name for PNG.
+            unsafe {
+                self.board.clearContents();
+                self.board.setData_forType(Some(&data), NSPasteboardTypePNG)
+            }
+        })
+    }
+
+    /// The paths of the files on the pasteboard: one for each item that holds the
+    /// address of a file.
+    fn files(&self) -> Vec<PathBuf> {
+        autoreleasepool(|_| {
+            // SAFETY: reads what is on a pasteboard: its items, the address of a file
+            // each may hold under the system's name for those, and the path of such
+            // an address (one that names a file by its id gives its path).
+            unsafe {
+                let Some(items) = self.board.pasteboardItems() else {
+                    return Vec::new();
+                };
+                items
+                    .iter()
+                    .filter_map(|item| item.stringForType(NSPasteboardTypeFileURL))
+                    .filter_map(|address| NSURL::URLWithString(&address))
+                    .filter_map(|url| url.filePathURL())
+                    .filter_map(|url| url.path())
+                    .map(|path| PathBuf::from(path.to_string()))
+                    .collect()
+            }
+        })
+    }
+
+    /// Whether a picture is on the pasteboard, as PNG or TIFF.
+    fn has_image(&self) -> bool {
+        autoreleasepool(|_| {
+            // SAFETY: asks what kinds a pasteboard holds, and compares them with the
+            // system's names for the two kinds of picture.
+            unsafe {
+                let Some(kinds) = self.board.types() else {
+                    return false;
+                };
+                kinds
+                    .iter()
+                    .any(|kind| *kind == *NSPasteboardTypePNG || *kind == *NSPasteboardTypeTIFF)
+            }
         })
     }
 
@@ -130,6 +239,43 @@ mod tests {
         // Nothing at all is something too: text of no length.
         assert!(board.set_text(""));
         assert_eq!(board.text().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn files_on_the_pasteboard_win_over_their_names() {
+        let scratch = Scratch::new();
+        let board = scratch.board();
+        assert_eq!(board.contents(), Clip::Empty);
+        let files = vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c")];
+        assert!(board.set_files(&files));
+        assert_eq!(board.contents(), Clip::Files(files.clone()));
+        // Finder puts the names there as text too.
+        // SAFETY: writes a string beside what is there, under the system's name for
+        // strings.
+        let added = unsafe {
+            board
+                .board
+                .setString_forType(&NSString::from_str("a b.txt\nc"), NSPasteboardTypeString)
+        };
+        assert!(added);
+        assert_eq!(board.contents(), Clip::Files(files));
+        assert!(board.set_text("words"));
+        assert_eq!(board.contents(), Clip::Text("words".into()));
+        let png = std::env::temp_dir().join(format!("termy-test-{}-clip.png", std::process::id()));
+        let image = crate::render::Image {
+            width: 1,
+            height: 1,
+            bgra: vec![10, 20, 30, 255],
+        };
+        crate::render::write_png(&image, &png).unwrap();
+        let bytes = std::fs::read(&png).unwrap();
+        let _ = std::fs::remove_file(&png);
+        assert!(board.set_png(&bytes));
+        assert_eq!(board.contents(), Clip::Image);
+        assert_eq!(board.text(), None);
+        // SAFETY: clears a pasteboard of our own.
+        unsafe { board.board.clearContents() };
+        assert_eq!(board.contents(), Clip::Empty);
     }
 
     #[test]

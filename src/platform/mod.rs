@@ -2,22 +2,26 @@
 //! pasteboard, the layer a window shows, and a few settings of the system.
 
 pub mod layer;
+pub mod menu;
 pub mod pasteboard;
+pub mod tabs;
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::time::Duration;
 
 use core_graphics::display::CGDisplay;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSColor, NSColorSpace, NSEvent, NSView};
-use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
+use objc2_app_kit::{NSApplication, NSColor, NSColorSpace, NSEvent, NSView};
+use objc2_foundation::{MainThreadMarker, NSDictionary, NSNumber, NSString, NSUserDefaults};
 
 use crate::config::Rgb;
 
 pub use layer::{Drawable, Layer};
-pub use pasteboard::Pasteboard;
+pub use menu::{install_window_menu, menu_titles};
+pub use pasteboard::{Clip, Pasteboard};
 
 /// The double-click time used when the system's cannot be read.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -60,6 +64,63 @@ pub fn keys_repeat_when_held() {
     // SAFETY: the defaults of the process may be registered from any thread, and
     // the dictionary holds a string for its key and a number for its value.
     unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
+}
+
+/// The folder a process is in: `None` for a process that is gone or not the
+/// user's.
+pub fn process_directory(pid: u32) -> Option<PathBuf> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: the kernel fills at most `size` bytes of a struct of that size.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: the kernel filled all of it.
+    let info = unsafe { info.assume_init() };
+    let path = &info.pvi_cdir.vip_path;
+    // SAFETY: the path's 32 rows of 32 bytes are one array of 1024 bytes.
+    let bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), std::mem::size_of_val(path))
+    };
+    let path = CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Puts `count` on the app's icon in the Dock; at 0 nothing. Does nothing off the
+/// main thread.
+pub fn set_badge(count: usize) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
+    // SAFETY: the Dock tile of this app, on the main thread.
+    unsafe {
+        NSApplication::sharedApplication(main)
+            .dockTile()
+            .setBadgeLabel(label.as_deref())
+    };
+}
+
+/// What the app's icon in the Dock shows; `None` off the main thread.
+pub fn badge() -> Option<String> {
+    let main = MainThreadMarker::new()?;
+    // SAFETY: the Dock tile of this app, on the main thread.
+    let label = unsafe {
+        NSApplication::sharedApplication(main)
+            .dockTile()
+            .badgeLabel()
+    };
+    label.map(|label| label.to_string())
 }
 
 /// Gives the window of `view` a background color: what shows around the layer
@@ -115,6 +176,24 @@ mod tests {
     use objc2_foundation::{NSNumber, NSRegistrationDomain, NSString, NSUserDefaults};
 
     use super::*;
+
+    #[test]
+    fn a_process_folder_is_read() {
+        let dir = std::env::temp_dir().join(format!("termy-test-{}-folder", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .current_dir(&dir)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(process_directory(pid), Some(dir.canonicalize().unwrap()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process_directory(pid), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_main_display_has_a_scale() {

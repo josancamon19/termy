@@ -37,21 +37,30 @@ log = "0.4"
 memchr = "2"
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = [
+    "NSApplication",
     "NSColor",
     "NSColorSpace",
+    "NSDockTile",
     "NSEvent",
     "NSGraphicsContext",
+    "NSMenu",
+    "NSMenuItem",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
     "NSView",
     "NSWindow",
+    "NSWindowTabGroup",
     "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "0.2", features = [
+    "NSArray",
+    "NSData",
     "NSDictionary",
     "NSError",
     "NSGeometry",
     "NSString",
+    "NSURL",
     "NSUserDefaults",
     "NSValue",
 ] }
