@@ -281,8 +281,11 @@ fn keys_typed_at_once_arrive_once() {
     leave_with_ctrl_c(app);
 }
 
+/// What shows that an agent's input is ready.
+type Ready = fn(&str) -> bool;
+
 /// Claude Code full screen and Codex, each with what shows that its input is ready.
-fn both_agents() -> [(Agent, fn(&str) -> bool); 2] {
+fn both_agents() -> [(Agent, Ready); 2] {
     [
         (
             claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]),
@@ -293,7 +296,7 @@ fn both_agents() -> [(Agent, fn(&str) -> bool); 2] {
 }
 
 /// Starts an agent in the app and waits until its input is ready and it said so.
-fn start_ready(agent: &Agent, ready: fn(&str) -> bool) -> App {
+fn start_ready(agent: &Agent, ready: Ready) -> App {
     let app = App::start_agent(agent, None);
     app.wait_until("the input", false, ready);
     app.wait_for_status("Idle");
@@ -364,7 +367,7 @@ fn an_image_path_with_spaces_is_attached() {
         app.wait_until("[Image #1]", false, |s| s.contains("[Image #1]"));
         // Dragged onto the window.
         app.ok(&Request::Drop {
-            paths: vec![png.display().to_string().into()],
+            paths: vec![png.display().to_string()],
         });
         let screen = app.wait_until("[Image #2]", false, |s| s.contains("[Image #2]"));
         assert_nothing_leaked(&screen);
