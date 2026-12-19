@@ -10,9 +10,9 @@ mod tab;
 mod tabs;
 mod trace;
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, ExitCode};
+use std::process::{Command as Process, ExitCode, Stdio};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
@@ -24,6 +24,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use termy::config::{self, Config, ConfigError, KeysConfig, NewTabDirectory, OptionAsAlt, Watcher};
 use termy::input::{Action, Bindings, Mods, MouseButton, WheelDelta};
+use termy::links;
 use termy::platform::tabs as groups;
 use termy::platform::{self, Layer, Pasteboard};
 use termy::pty::PtySize;
@@ -47,7 +48,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use self::keymap::{KeyParts, key_input};
 use self::renderers::Renderers;
 use self::start::{Command, Started};
-use self::tab::{Frame, Pointer, REFRESH, Tab};
+use self::tab::{Frame, Opening, Pointer, REFRESH, Tab};
 use self::tabs::Tabs;
 
 /// The number of the first tab, which its mailbox wakes the app with.
@@ -201,6 +202,9 @@ pub fn run() -> ExitCode {
         proxy,
         message,
         badge: 0,
+        zed: links::find_zed(std::env::var_os("PATH").as_deref(), home().as_deref()),
+        #[cfg(feature = "automation")]
+        opened: Vec::new(),
         watcher: None,
         hidden,
         inactive,
@@ -238,6 +242,12 @@ struct App {
     message: Option<String>,
     /// The number on the Dock badge: the marked tabs.
     badge: usize,
+    /// Where the `zed` command is, if it is anywhere: files open there.
+    zed: Option<PathBuf>,
+    /// What links the app would have opened, said and not run by a build that
+    /// answers the automation socket.
+    #[cfg(feature = "automation")]
+    opened: Vec<String>,
     /// Watches the config file for saves, once the first window is open.
     watcher: Option<Watcher>,
     /// The window is never shown: for tests.
@@ -888,6 +898,49 @@ impl App {
         Ok(())
     }
 
+    /// Opens what a link leads to: an address with `open`, a file with the config's
+    /// command, else zed, else `open` (which shows a file it would run). A build that
+    /// answers the automation socket only says what it would run.
+    fn open_link(&mut self, opening: Opening) {
+        let command: Vec<OsString> = match &opening {
+            Opening::Url(url) => vec!["/usr/bin/open".into(), url.into()],
+            Opening::File { path, line, column } => links::file_command(
+                &self.config.files.open_command,
+                self.zed.as_deref(),
+                path,
+                *line,
+                *column,
+            ),
+        };
+        #[cfg(feature = "automation")]
+        if self.socket.is_some() {
+            let words: Vec<String> = command
+                .iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect();
+            self.opened.push(words.join(" "));
+            return;
+        }
+        let Some((program, args)) = command.split_first() else {
+            return;
+        };
+        let started = Process::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match started {
+            // Collected off this thread.
+            Ok(mut child) => {
+                let _ = thread::Builder::new()
+                    .name("termy-open".into())
+                    .spawn(move || child.wait());
+            }
+            Err(error) => eprintln!("termy: cannot run {}: {error}", program.to_string_lossy()),
+        }
+    }
+
     /// Opens the config file in the user's text editor, writing the commented
     /// defaults first when there is none.
     fn open_config(&self) -> Result<(), String> {
@@ -970,6 +1023,10 @@ impl App {
                 automation::Reply::Done(done.map(|()| String::new()))
             }
             Request::Tabs => automation::Reply::Done(Ok(self.tabs_json().to_string())),
+            Request::Opened => {
+                let opened: Vec<String> = self.opened.drain(..).collect();
+                automation::Reply::Done(Ok(opened.join("\n")))
+            }
             Request::Focus { focused } => match self.tabs.current() {
                 Some(id) => {
                     self.focus(id, *focused);
@@ -998,7 +1055,11 @@ impl App {
                             number,
                             log: &open.log,
                         };
-                        automation::answer(asked, background, request)
+                        let reply = automation::answer(asked, background, request);
+                        if let Some(opening) = open.tab.take_opening() {
+                            self.open_link(opening);
+                        }
+                        reply
                     }
                     _ => automation::Reply::Done(Err("there is no window yet".into())),
                 }
@@ -1107,6 +1168,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
             self.modifiers(modifiers);
+            // Cmd pressed or let go with the pointer still shows a link or not.
+            let cmd = self.mods.contains(Mods::SUPER);
+            if let Some(open) = self.tabs.get_mut(&id) {
+                open.tab.hover(cmd);
+                show_pointer(open);
+            }
             return;
         }
         if let WindowEvent::Focused(focused) = event {
@@ -1146,14 +1213,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 open.tab
                     .pointer_moved(position.x, position.y, mods, Instant::now());
-                let shape = open.tab.pointer();
-                if open.shape != Some(shape) {
-                    open.shape = Some(shape);
-                    open.window.set_cursor(match shape {
-                        Pointer::Text => CursorIcon::Text,
-                        Pointer::Arrow => CursorIcon::Default,
-                    });
-                }
+                show_pointer(open);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
@@ -1164,6 +1224,9 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let pressed = state == ElementState::Pressed;
                 open.tab.button(button, pressed, mods, Instant::now());
+                if let Some(opening) = open.tab.take_opening() {
+                    self.open_link(opening);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let delta = match delta {
@@ -1235,6 +1298,19 @@ impl ApplicationHandler<UserEvent> for App {
             self.said_drawn();
         }
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+/// Gives the pointer over a window the shape its tab wants, if it changed.
+fn show_pointer(open: &mut Open) {
+    let shape = open.tab.pointer();
+    if open.shape != Some(shape) {
+        open.shape = Some(shape);
+        open.window.set_cursor(match shape {
+            Pointer::Text => CursorIcon::Text,
+            Pointer::Arrow => CursorIcon::Default,
+            Pointer::Hand => CursorIcon::Pointer,
+        });
     }
 }
 

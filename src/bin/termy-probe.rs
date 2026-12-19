@@ -71,6 +71,7 @@ Only the Termy app answers these (a build with the automation feature):
                                     as a PNG file
   termy-probe tabs                  list the tabs, window by window
   termy-probe select TAB            make tab TAB (its number) the one the user is in
+  termy-probe opened                say what the app would have run to open links
 
 Every command takes --socket PATH; without it the socket is $TERMY_PROBE_SOCKET.
 An argument that starts with -- goes after a single \"--\".
@@ -321,7 +322,9 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         "wheel" => (&["socket", "mods"], &[]),
         "clipboard" => (&["socket", "set"], &[]),
         "send" | "send-hex" | "key" | "paste" | "focus" | "resize" | "modes" | "status" | "png"
-        | "kill" | "window" | "action" | "shot" | "tabs" | "select" => (&["socket"], &[]),
+        | "kill" | "window" | "action" | "shot" | "tabs" | "select" | "opened" => {
+            (&["socket"], &[])
+        }
         _ => return Err(format!("unknown command \"{command}\"")),
     };
     let mut parsed = Parsed::of(args, valued, flags)?;
@@ -400,6 +403,8 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         },
         ("shot", _) => return wrong("one argument, the file to write"),
         ("tabs", []) => Request::Tabs,
+        ("opened", []) => Request::Opened,
+        ("opened", _) => return wrong("no arguments"),
         ("tabs", _) => return wrong("no arguments"),
         ("select", [tab]) => Request::Select {
             tab: tab

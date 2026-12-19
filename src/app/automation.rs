@@ -227,7 +227,8 @@ pub fn answer(asked: Asked<'_>, background: Option<Rgb>, request: &Request) -> R
         Request::Paste { .. }
         | Request::Clipboard { .. }
         | Request::Tabs
-        | Request::Select { .. } => Reply::Done(Err("not here".into())),
+        | Request::Select { .. }
+        | Request::Opened => Reply::Done(Err("not here".into())),
     }
 }
 
@@ -368,6 +369,7 @@ fn window_json(window: &Window, tab: &Tab, number: u64, background: Option<Rgb>)
         "tab": number,
         "menus": platform::menu_titles(),
         "message": tab.message(),
+        "link": tab.hovered_link(),
         "width": width,
         "height": height,
         "scale": tab.scale(),

@@ -14,7 +14,7 @@ use termy::input::{
     Action, Bindings, Clicks, Key, KeyAction, KeyInput, Mods, MouseButton, MouseInput, MouseKind,
     Wheel, WheelDelta, encode_key, encode_mouse, encode_paste,
 };
-use termy::links;
+use termy::links::{self, Target};
 use termy::platform;
 use termy::platform::Layer;
 use termy::pty::PtySize;
@@ -55,6 +55,37 @@ pub enum Pointer {
     Text,
     /// An arrow: the program takes the mouse.
     Arrow,
+    /// A hand: Cmd is held over a link, which a click opens.
+    Hand,
+}
+
+/// What a link opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opening {
+    /// An address the system opens: web, mail, file transfer.
+    Url(String),
+    /// A file that is there, at a line and column when they were written after it.
+    File {
+        path: PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+}
+
+/// The link the pointer is over while Cmd is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hovered {
+    cells: Underlined,
+    opening: Opening,
+}
+
+/// The cells of a hovered link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Underlined {
+    /// Every cell of the OSC 8 link with this index.
+    Link(u32),
+    /// The cells from the first, as the snapshot holds them, up to the second.
+    Cells(usize, usize),
 }
 
 /// What [`Tab::frame`] did.
@@ -119,6 +150,14 @@ pub struct Tab {
     message: Option<String>,
     /// The program asked for the user while the tab did not have the keyboard.
     marked: bool,
+    /// The link under the pointer while Cmd is held, and where the pointer was and
+    /// whether Cmd was held when it was found.
+    hovered: Option<Hovered>,
+    hovered_at: Option<(ViewPoint, bool)>,
+    /// A link Cmd+clicked, for the app to open.
+    opening: Option<Opening>,
+    /// The left button went down on a link: its letting go is the link's too.
+    swallowed: bool,
     /// What an input method is putting together.
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
@@ -197,6 +236,10 @@ impl Tab {
             directory: None,
             message: None,
             marked: false,
+            hovered: None,
+            hovered_at: None,
+            opening: None,
+            swallowed: false,
             composing: None,
             taken: HashSet::new(),
             pointing: Pointing {
@@ -512,10 +555,24 @@ impl Tab {
             let button = self.pointing.reported.unwrap_or(MouseButton::None);
             self.report(button, MouseKind::Motion, mods, cell);
         }
+        self.hover(mods.contains(Mods::SUPER));
     }
 
     /// A button went down or up where the pointer is.
     pub fn button(&mut self, button: MouseButton, pressed: bool, mods: Mods, now: Instant) {
+        // A press with Cmd on a link opens it, and it and its letting go are the
+        // link's alone.
+        if button == MouseButton::Left {
+            if pressed && mods.contains(Mods::SUPER) {
+                if let Some(opening) = self.link_at_pointer() {
+                    self.opening = Some(opening);
+                    self.swallowed = true;
+                    return;
+                }
+            } else if !pressed && std::mem::take(&mut self.swallowed) {
+                return;
+            }
+        }
         let (cell, side) = self.cell_at_pointer();
         // The program hears a button it was told of let go, whatever the modifiers
         // are by then: it would otherwise drag with it held from then on.
@@ -608,7 +665,9 @@ impl Tab {
 
     /// The shape the pointer should have.
     pub fn pointer(&self) -> Pointer {
-        if self.session.modes().mouse.any() {
+        if self.hovered.is_some() {
+            Pointer::Hand
+        } else if self.session.modes().mouse.any() {
             Pointer::Arrow
         } else {
             Pointer::Text
@@ -696,10 +755,13 @@ impl Tab {
     /// The screen as the window shows it: the snapshot, with what is being composed
     /// over it.
     fn shown(&self) -> Cow<'_, Snapshot> {
-        if self.composing.is_none() && self.message.is_none() {
+        if self.composing.is_none() && self.message.is_none() && self.hovered.is_none() {
             return Cow::Borrowed(&self.snapshot);
         }
         let mut shown = self.snapshot.clone();
+        if let Some(hovered) = &self.hovered {
+            underline(&mut shown, hovered.cells);
+        }
         if let Some(text) = &self.composing {
             compose(&mut shown, text);
         }
@@ -764,6 +826,95 @@ impl Tab {
 
     pub fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    /// Finds the link under the pointer while `cmd` is held: anew only when the
+    /// pointer's cell or Cmd changed.
+    pub fn hover(&mut self, cmd: bool) {
+        let (cell, _) = self.cell_at_pointer();
+        if self.hovered_at == Some((cell, cmd)) {
+            return;
+        }
+        self.hovered_at = Some((cell, cmd));
+        let hovered = if cmd { self.link_at(cell) } else { None };
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            self.wanted = true;
+        }
+    }
+
+    /// What the link under the pointer opens, while Cmd is held over one.
+    pub fn link_at_pointer(&self) -> Option<Opening> {
+        self.hovered.as_ref().map(|hovered| hovered.opening.clone())
+    }
+
+    /// The link Cmd+clicked last, for the app to open; taken once.
+    pub fn take_opening(&mut self) -> Option<Opening> {
+        self.opening.take()
+    }
+
+    /// The link under the pointer, as `window` says it: its address, or its file
+    /// with the line and column.
+    #[cfg_attr(not(feature = "automation"), allow(dead_code))]
+    pub fn hovered_link(&self) -> Option<String> {
+        self.link_at_pointer().map(|opening| match opening {
+            Opening::Url(url) => url,
+            Opening::File { path, line, column } => {
+                let mut said = path.display().to_string();
+                for part in [line, column].into_iter().map_while(|part| part) {
+                    said.push_str(&format!(":{part}"));
+                }
+                said
+            }
+        })
+    }
+
+    /// The link at a cell: the OSC 8 link the cell is part of, else an address or a
+    /// file that exists found in its line.
+    fn link_at(&self, at: ViewPoint) -> Option<Hovered> {
+        let screen = &self.snapshot;
+        if at.row >= screen.rows || at.col >= screen.cols {
+            return None;
+        }
+        let cell = screen.cell(at.row, at.col);
+        if let Some(address) = screen.link(cell) {
+            return Some(Hovered {
+                cells: Underlined::Link(cell.link),
+                opening: self.address(address)?,
+            });
+        }
+        let (first, line) = screen.line(at.row);
+        let found = links::find(&line, (at.row - first) * screen.cols + at.col)?;
+        let opening = match found.target {
+            Target::Url(url) => self.address(&url)?,
+            Target::File { path, line, column } => self.file(&path, line, column)?,
+        };
+        let start = first * screen.cols;
+        Some(Hovered {
+            cells: Underlined::Cells(start + found.start, start + found.end),
+            opening,
+        })
+    }
+
+    /// What an address opens: a `file:` one is a file, a web or mail one goes to the
+    /// system, any other is nothing.
+    fn address(&self, address: &str) -> Option<Opening> {
+        match links::file_url_path(address) {
+            Some(path) => self.file(&path, None, None),
+            None => links::openable(address).then(|| Opening::Url(address.to_owned())),
+        }
+    }
+
+    /// A file that is there: `~/` is the home folder, and a relative path is taken
+    /// from the program's folder.
+    fn file(&self, path: &str, line: Option<u32>, column: Option<u32>) -> Option<Opening> {
+        let path = match path.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+            None if path.starts_with('/') => PathBuf::from(path),
+            None => self.working_directory()?.join(path),
+        };
+        path.exists()
+            .then_some(Opening::File { path, line, column })
     }
 
     /// The window's title: the program's, with `●` before it while the tab is marked
@@ -932,6 +1083,28 @@ fn compose(screen: &mut Snapshot, text: &str) {
     }
     cursor.col = col.min(screen.cols.saturating_sub(1));
     screen.cursor = Some(cursor);
+}
+
+/// Underlines the cells of a hovered link.
+fn underline(screen: &mut Snapshot, cells: Underlined) {
+    match cells {
+        Underlined::Link(index) => {
+            for cell in screen.cells.iter_mut().filter(|cell| cell.link == index) {
+                cell.underline = Underline::Single;
+            }
+        }
+        Underlined::Cells(start, end) => {
+            let end = end.min(screen.cells.len());
+            for cell in screen
+                .cells
+                .get_mut(start.min(end)..end)
+                .into_iter()
+                .flatten()
+            {
+                cell.underline = Underline::Single;
+            }
+        }
+    }
 }
 
 /// Puts `message` on a row of its own under the screen, after a space and without
@@ -1522,6 +1695,98 @@ mod tests {
             clean_title(None, Some("a\u{2028}b\u{200b}c\u{feff}d\u{2060}e\u{2029}")),
             "abcde"
         );
+    }
+
+    /// The tab with its screen taken, and the pointer over cell (0, `col`), with or
+    /// without Cmd.
+    fn hover_over(rig: &mut Rig, col: usize, cmd: bool) {
+        rig.tab.picture().unwrap();
+        let mods = if cmd { Mods::SUPER } else { none() };
+        to(rig, 0, col, Left, mods, Instant::now());
+    }
+
+    fn underlined(tab: &Tab) -> Vec<usize> {
+        let shown = tab.shown();
+        (0..shown.cols)
+            .filter(|&col| shown.cell(0, col).underline != Underline::None)
+            .collect()
+    }
+
+    #[test]
+    fn cmd_hover_underlines_an_address_and_nothing_else() {
+        let mut rig = rig("printf 'see https://example.com/a.'; exec sleep 30", SIZE);
+        rig.shows("example");
+        hover_over(&mut rig, 13, true);
+        assert_eq!(underlined(&rig.tab), (4..25).collect::<Vec<_>>());
+        assert_eq!(rig.tab.pointer(), Pointer::Hand);
+        assert_eq!(
+            rig.tab.link_at_pointer(),
+            Some(Opening::Url("https://example.com/a".into()))
+        );
+        hover_over(&mut rig, 13, false);
+        assert!(underlined(&rig.tab).is_empty());
+        assert_eq!(rig.tab.pointer(), Pointer::Text);
+        assert_eq!(rig.tab.link_at_pointer(), None);
+        // Cmd pressed with the pointer still.
+        rig.tab.hover(true);
+        assert_eq!(underlined(&rig.tab), (4..25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_osc8_link_opens_its_address_not_its_text() {
+        let mut rig = rig(
+            r"printf '\033]8;;https://x.test/\033\\https://y.test\033]8;;\033\\'; exec sleep 30",
+            SIZE,
+        );
+        rig.shows("y.test");
+        hover_over(&mut rig, 2, true);
+        assert_eq!(
+            rig.tab.link_at_pointer(),
+            Some(Opening::Url("https://x.test/".into()))
+        );
+        assert_eq!(underlined(&rig.tab), (0..14).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_file_is_a_link_only_where_it_exists() {
+        let folder = std::env::temp_dir().join(format!("termy-test-{}-links", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Cargo.toml"), "").unwrap();
+        let script = format!(
+            "cd '{}' && printf 'Cargo.toml:3 missing.rs:3'; exec sleep 30",
+            folder.display()
+        );
+        let mut rig = rig(&script, SIZE);
+        rig.shows("missing");
+        hover_over(&mut rig, 2, true);
+        let found = rig.tab.link_at_pointer();
+        let canonical = folder.canonicalize().unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(
+            found,
+            Some(Opening::File {
+                path: canonical.join("Cargo.toml"),
+                line: Some(3),
+                column: None,
+            })
+        );
+        hover_over(&mut rig, 15, true);
+        assert_eq!(rig.tab.link_at_pointer(), None);
+    }
+
+    #[test]
+    fn schemes_that_are_not_for_opening_are_no_links() {
+        let mut rig = rig(
+            r"printf 'x-test://a \033]8;;javascript:alert(1)\033\\js\033]8;;\033\\'; exec sleep 30",
+            SIZE,
+        );
+        rig.shows("js");
+        for col in [3, 12] {
+            hover_over(&mut rig, col, true);
+            assert_eq!(rig.tab.link_at_pointer(), None, "at {col}");
+            assert!(underlined(&rig.tab).is_empty(), "at {col}");
+        }
     }
 
     #[test]

@@ -185,6 +185,10 @@ pub enum Request {
     Select {
         tab: u64,
     },
+    /// The commands the app would have run to open links since this was asked last,
+    /// one a line: a build that answers the socket opens nothing. Only the app
+    /// answers it.
+    Opened,
 }
 
 impl Request {
@@ -215,6 +219,7 @@ impl Request {
             Request::Shot { .. } => "shot",
             Request::Tabs => "tabs",
             Request::Select { .. } => "select",
+            Request::Opened => "opened",
         }
     }
 }
@@ -424,7 +429,8 @@ pub fn answer_session(
         | Request::Wheel { .. }
         | Request::Shot { .. }
         | Request::Tabs
-        | Request::Select { .. } => return None,
+        | Request::Select { .. }
+        | Request::Opened => return None,
     };
     Some(answer)
 }
@@ -684,7 +690,8 @@ impl Probe {
             | Request::Wheel { .. }
             | Request::Shot { .. }
             | Request::Tabs
-            | Request::Select { .. } => Err(format!("only the app answers \"{}\"", request.name())),
+            | Request::Select { .. }
+            | Request::Opened => Err(format!("only the app answers \"{}\"", request.name())),
             // Answered above.
             Request::Send { .. }
             | Request::SendHex { .. }

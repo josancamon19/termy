@@ -1808,3 +1808,89 @@ fn markers_follow_the_config() {
         "{title} {badge}"
     );
 }
+
+/// The commands the app would have run to open links, one a line.
+fn opened(app: &App) -> Vec<String> {
+    app.ok(&Request::Opened)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A click with Cmd on a cell of the first row.
+fn cmd_click(app: &App, col: usize) {
+    for kind in ["press", "release"] {
+        app.ok(&Request::Mouse {
+            button: "left".into(),
+            kind: kind.into(),
+            col,
+            row: 0,
+            mods: "cmd".into(),
+            side: String::new(),
+        });
+    }
+}
+
+#[test]
+fn cmd_click_opens_what_is_under_the_pointer() {
+    let config = "[files]\nopen_command = \"myedit --line {line} {path}\"\n";
+    let app = App::start(
+        Some(config),
+        &[
+            "/bin/sh",
+            "-c",
+            "touch Cargo.toml; printf 'https://example.com/a Cargo.toml:3'; sleep 30",
+        ],
+    );
+    app.wait("Cargo");
+    cmd_click(&app, 3);
+    assert_eq!(opened(&app), ["/usr/bin/open https://example.com/a"]);
+    assert_eq!(app.window()["link"], "https://example.com/a");
+    cmd_click(&app, 24);
+    let folder = app.folder.canonicalize().unwrap();
+    assert_eq!(
+        opened(&app),
+        [format!("myedit --line 3 {}/Cargo.toml", folder.display())]
+    );
+    // Without Cmd a click is a click.
+    app.ok(&mouse("left", "press", 0, 3, "left"));
+    app.ok(&mouse("left", "release", 0, 3, "left"));
+    assert!(opened(&app).is_empty());
+
+    // A program that takes the mouse hears nothing of a click that opens a link.
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033[?1002h\033[?1006hhttps://example.com/a'; stty raw -echo; exec cat > heard",
+        ],
+    );
+    app.wait("example");
+    cmd_click(&app, 3);
+    assert_eq!(opened(&app), ["/usr/bin/open https://example.com/a"]);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(std::fs::read(app.folder.join("heard")).unwrap(), b"");
+}
+
+#[test]
+fn a_link_that_would_run_something_is_shown_in_the_finder() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r#"touch run.command; printf "\033]8;;file://$PWD/run.command\033\\README\033]8;;\033\\"; sleep 30"#,
+        ],
+    );
+    app.wait("README");
+    cmd_click(&app, 2);
+    let file = app.folder.canonicalize().unwrap().join("run.command");
+    // Zed, where it is installed, opens it as text; `open` would run it.
+    let path = std::env::var_os("PATH");
+    let expected = match termy::links::find_zed(path.as_deref(), Some(&app.folder)) {
+        Some(zed) => format!("{} {}", zed.display(), file.display()),
+        None => format!("/usr/bin/open -R {}", file.display()),
+    };
+    assert_eq!(opened(&app), [expected]);
+}

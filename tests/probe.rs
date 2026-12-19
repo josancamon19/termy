@@ -1536,7 +1536,7 @@ fn a_font_that_is_not_installed_is_said_and_the_probe_goes_on_with_another() {
 }
 
 /// The requests only the app answers, each with its name on the wire.
-fn the_apps_requests() -> [(Request, &'static str); 8] {
+fn the_apps_requests() -> [(Request, &'static str); 9] {
     [
         (Request::Window, "window"),
         (
@@ -1579,6 +1579,7 @@ fn the_apps_requests() -> [(Request, &'static str); 8] {
         ),
         (Request::Tabs, "tabs"),
         (Request::Select { tab: 2 }, "select"),
+        (Request::Opened, "opened"),
     ]
 }
 
@@ -1908,6 +1909,7 @@ fn the_command_line_sends_the_apps_requests() {
             },
         ),
         (vec!["tabs"], Request::Tabs),
+        (vec!["opened"], Request::Opened),
         (vec!["select", "2"], Request::Select { tab: 2 }),
     ] {
         let serving = Arc::clone(&listener);
@@ -1950,6 +1952,7 @@ fn the_apps_commands_are_explained_when_misused() {
         &["shot"],
         &["shot", "a.png", "b.png"],
         &["tabs", "more"],
+        &["opened", "more"],
         &["select"],
         &["select", "two"],
     ] {
@@ -1971,6 +1974,7 @@ fn the_apps_commands_are_explained_when_misused() {
         "termy-probe wheel",
         "termy-probe shot",
         "termy-probe tabs",
+        "termy-probe opened",
         "termy-probe select",
         "--side",
     ] {
