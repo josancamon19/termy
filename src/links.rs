@@ -119,7 +119,9 @@ pub fn file_url_path(url: &str) -> Option<String> {
 }
 
 /// Whether `open` would run it rather than show it: an app, a program, an installer,
-/// a script or a shortcut to one.
+/// a script or a shortcut to one; judged by the path as written and by the one it
+/// leads to (through links and `..`), as `open` follows them. A Finder alias counts:
+/// `open` follows it too, to whatever it points at.
 pub fn launches(path: &Path) -> bool {
     const KINDS: [&str; 14] = [
         ".app",
@@ -137,20 +139,31 @@ pub fn launches(path: &Path) -> bool {
         ".inetloc",
         ".fileloc",
     ];
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if KINDS.iter().any(|kind| name.ends_with(kind)) {
-        return true;
-    }
-    runnable(path)
+    let named = |path: &Path| {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        KINDS.iter().any(|kind| name.ends_with(kind))
+    };
+    let resolved = std::fs::canonicalize(path).ok();
+    named(path) || resolved.as_deref().is_some_and(named) || runnable(path) || alias(path)
+}
+
+/// Whether a file is a Finder alias: the bookmark such a file holds begins so.
+fn alias(path: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0u8; 12];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok_and(|()| &start == b"book\0\0\0\0mark")
 }
 
 /// The command that opens a file at a line and column: `open_command`'s words with
 /// `{path}`, `{line}` and `{column}` put in (the path last when no word asks for
-/// it); else zed at the line and column; else `open`, which only shows a file it
-/// would run.
+/// it); else zed at the line and column; else `open`. What `open` would run is
+/// shown in the Finder instead (`open -R` with the path it leads to), also when the
+/// config's command is `open`.
 pub fn file_command(
     open_command: &str,
     zed: Option<&Path>,
@@ -158,8 +171,19 @@ pub fn file_command(
     line: Option<u32>,
     column: Option<u32>,
 ) -> Vec<OsString> {
+    let reveal = || {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        vec![
+            OsString::from("/usr/bin/open"),
+            OsString::from("-R"),
+            resolved.into_os_string(),
+        ]
+    };
     let words: Vec<&str> = open_command.split_whitespace().collect();
-    if !words.is_empty() {
+    if let Some(program) = words.first() {
+        if Path::new(program).file_name() == Some(OsStr::new("open")) && launches(path) {
+            return reveal();
+        }
         let (line, column) = (
             line.unwrap_or(1).to_string(),
             column.unwrap_or(1).to_string(),
@@ -191,12 +215,10 @@ pub fn file_command(
         }
         return vec![zed.as_os_str().to_owned(), at];
     }
-    let mut command = vec![OsString::from("/usr/bin/open")];
     if launches(path) {
-        command.push("-R".into());
+        return reveal();
     }
-    command.push(path.as_os_str().to_owned());
-    command
+    vec![OsString::from("/usr/bin/open"), path.as_os_str().to_owned()]
 }
 
 /// Where the `zed` command is: on `path_var` (as the `PATH` variable), in the home
@@ -580,12 +602,61 @@ mod tests {
             [
                 OsString::from("/usr/bin/open"),
                 "-R".into(),
-                command.clone().into()
+                command.canonicalize().unwrap().into()
             ]
         );
         assert_eq!(
             file_command("  ", None, &notes, Some(3), None),
             [OsString::from("/usr/bin/open"), notes.clone().into()]
+        );
+    }
+
+    #[test]
+    fn what_open_would_run_is_found_behind_links_and_folders() {
+        let scratch = Scratch::new("launches-behind");
+        let app = scratch.0.join("x.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let resolved = app.canonicalize().unwrap();
+        // A link with a harmless name to an app, and a way back up out of one.
+        let disguised = scratch.0.join("notes.md");
+        std::os::unix::fs::symlink(&app, &disguised).unwrap();
+        let upwards = app.join("Contents/..");
+        // A Finder alias, which `open` follows as it would a link.
+        let alias = scratch.0.join("alias");
+        std::fs::write(&alias, b"book\0\0\0\0mark\0\0\0\0rest").unwrap();
+        for path in [&disguised, &upwards, &alias] {
+            assert!(launches(path), "{}", path.display());
+        }
+        for path in [&disguised, &upwards] {
+            assert_eq!(
+                file_command("", None, path, None, None),
+                [
+                    OsString::from("/usr/bin/open"),
+                    "-R".into(),
+                    resolved.clone().into()
+                ],
+                "{}",
+                path.display()
+            );
+            // The config's own `open` keeps the rule.
+            for command in ["open", "/usr/bin/open {path}"] {
+                assert_eq!(
+                    file_command(command, None, path, None, None),
+                    [
+                        OsString::from("/usr/bin/open"),
+                        "-R".into(),
+                        resolved.clone().into()
+                    ],
+                    "{command}"
+                );
+            }
+        }
+        // What runs nothing opens as it is, with the config's command too.
+        let notes = scratch.0.join("real-notes.md");
+        std::fs::write(&notes, "x").unwrap();
+        assert_eq!(
+            file_command("open", None, &notes, None, None),
+            os(&["open", notes.to_str().unwrap()])
         );
     }
 

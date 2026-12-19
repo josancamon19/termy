@@ -1817,6 +1817,19 @@ fn opened(app: &App) -> Vec<String> {
         .collect()
 }
 
+/// Waits until the app says what it would have run to open links, and gives it.
+fn wait_opened(app: &App) -> Vec<String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let opened = opened(app);
+        if !opened.is_empty() {
+            return opened;
+        }
+        assert!(Instant::now() < deadline, "nothing was opened");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A click with Cmd on a cell of the first row.
 fn cmd_click(app: &App, col: usize) {
     for kind in ["press", "release"] {
@@ -1875,24 +1888,36 @@ fn cmd_click_opens_what_is_under_the_pointer() {
 
 #[test]
 fn a_link_that_would_run_something_is_shown_in_the_finder() {
-    let app = App::start(
+    // No zed, whatever this Mac has: files go to `open`.
+    let app = App::start_with(
         None,
+        &[("TERMY_ZED", "")],
         &[
             "/bin/sh",
             "-c",
-            r#"touch run.command; printf "\033]8;;file://$PWD/run.command\033\\README\033]8;;\033\\"; sleep 30"#,
+            r#"touch run.command; mkdir -p x.app; ln -s x.app notes.md; printf "\033]8;;file://$PWD/run.command\033\\README\033]8;;\033\\ notes.md"; sleep 30"#,
         ],
     );
-    app.wait("README");
+    app.wait("notes");
+    let folder = app.folder.canonicalize().unwrap();
     cmd_click(&app, 2);
-    let file = app.folder.canonicalize().unwrap().join("run.command");
-    // Zed, where it is installed, opens it as text; `open` would run it.
-    let path = std::env::var_os("PATH");
-    let expected = match termy::links::find_zed(path.as_deref(), Some(&app.folder)) {
-        Some(zed) => format!("{} {}", zed.display(), file.display()),
-        None => format!("/usr/bin/open -R {}", file.display()),
-    };
-    assert_eq!(opened(&app), [expected]);
+    let opened_now = wait_opened(&app);
+    assert_eq!(
+        opened_now,
+        [format!(
+            "/usr/bin/open -R {}",
+            folder.join("run.command").display()
+        )]
+    );
+    // A harmless name that leads to an app is shown in the Finder too, as the app.
+    cmd_click(&app, 9);
+    assert_eq!(
+        wait_opened(&app),
+        [format!(
+            "/usr/bin/open -R {}",
+            folder.join("x.app").display()
+        )]
+    );
 }
 
 /// A program that turns bracketed paste on and shows what it reads, as `cat -v`.

@@ -202,7 +202,7 @@ pub fn run() -> ExitCode {
         proxy,
         message,
         badge: 0,
-        zed: links::find_zed(std::env::var_os("PATH").as_deref(), home().as_deref()),
+        zed: zed(),
         #[cfg(feature = "automation")]
         opened: Vec::new(),
         watcher: None,
@@ -1318,6 +1318,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
+}
+
+/// Where the `zed` command is: where it is installed. A build with automation takes
+/// `TERMY_ZED` first, when it is set: a path, or nothing for no zed, so that tests
+/// do not depend on what this Mac has.
+fn zed() -> Option<PathBuf> {
+    #[cfg(feature = "automation")]
+    if let Some(zed) = std::env::var_os("TERMY_ZED") {
+        return (!zed.is_empty()).then(|| PathBuf::from(zed));
+    }
+    links::find_zed(std::env::var_os("PATH").as_deref(), home().as_deref())
 }
 
 /// Gives the pointer over a window the shape its tab wants, if it changed.
