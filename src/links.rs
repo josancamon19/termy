@@ -65,11 +65,12 @@ pub fn find(line: &[char], col: usize) -> Option<Found> {
     }
     let (from, to) = file_span(word)?;
     let (from, to) = (start + from, start + to);
+    let written: String = line[from..to].iter().collect();
+    let (path, line_number, column, used) = place(&written);
+    let to = from + used;
     if !(from <= col && col < to) {
         return None;
     }
-    let written: String = line[from..to].iter().collect();
-    let (path, line_number, column) = place(&written);
     looks_like_a_file(&path).then_some(Found {
         start: from,
         end: to,
@@ -307,25 +308,27 @@ fn file_span(word: &[char]) -> Option<(usize, usize)> {
     (from < to).then_some((from, to))
 }
 
-/// A file as written, with `:LINE` or `:LINE:COLUMN` after it taken apart.
-fn place(written: &str) -> (String, Option<u32>, Option<u32>) {
+/// A file as written, the line and the column written after it, and how many of the
+/// characters those take: `PATH`, `PATH:LINE` or `PATH:LINE:COLUMN`. What follows a
+/// further `:` is text of its own, as grep -n and compilers print it.
+fn place(written: &str) -> (String, Option<u32>, Option<u32>, usize) {
     let number = |text: &str| {
         (!text.is_empty() && text.len() <= 9 && text.bytes().all(|b| b.is_ascii_digit()))
             .then(|| text.parse::<u32>().ok())
             .flatten()
     };
-    let Some((before, last)) = written.rsplit_once(':') else {
-        return (written.to_string(), None, None);
+    let mut parts = written.split(':');
+    let path = parts.next().unwrap_or_default();
+    let mut used = path.chars().count();
+    let Some((line, text)) = parts.next().and_then(|text| Some((number(text)?, text))) else {
+        return (path.to_string(), None, None, used);
     };
-    let Some(last) = number(last) else {
-        return (written.to_string(), None, None);
+    used += 1 + text.len();
+    let Some((column, text)) = parts.next().and_then(|text| Some((number(text)?, text))) else {
+        return (path.to_string(), Some(line), None, used);
     };
-    if let Some((path, line)) = before.rsplit_once(':') {
-        if let Some(line) = number(line) {
-            return (path.to_string(), Some(line), Some(last));
-        }
-    }
-    (before.to_string(), Some(last), None)
+    used += 1 + text.len();
+    (path.to_string(), Some(line), Some(column), used)
 }
 
 /// Whether text is written as a file would be.
@@ -481,6 +484,43 @@ mod tests {
         for text in ["v1.2", "hello", "12:30", "and", "~"] {
             assert!(find(&cells(text), 0).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_file_and_its_line_end_where_text_runs_on_after_them() {
+        // As grep -n and compilers print them: what follows is glued to the place.
+        for (text, path, line, column, place) in [
+            (
+                "src/links.rs:36:pub fn find",
+                "src/links.rs",
+                36,
+                None,
+                "src/links.rs:36",
+            ),
+            (
+                "src/x.rs:12:5:error here",
+                "src/x.rs",
+                12,
+                Some(5),
+                "src/x.rs:12:5",
+            ),
+            ("./a.rs:7:x:9", "./a.rs", 7, None, "./a.rs:7"),
+        ] {
+            let found = find(&cells(text), 2).expect(text);
+            assert_eq!(
+                (found.start, found.end),
+                (0, place.chars().count()),
+                "{text}"
+            );
+            assert_eq!(
+                file(Some(found)),
+                Some((path.to_string(), Some(line), column)),
+                "{text}"
+            );
+        }
+        // The pointer on the text after the place is not on the file.
+        let text = "src/links.rs:36:pub";
+        assert!(find(&cells(text), 17).is_none());
     }
 
     #[test]

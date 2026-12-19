@@ -448,6 +448,59 @@ shape; live resizing, with a history of 100,000 lines; full screen, and holding 
 the click that brings the window to the front (it reaches the program); the weight of the
 text on a 1x display; Cmd+keys meeting the menu first.
 
+## Tabs, live config, attention, links, paste and drop
+
+Driven as in the window checks above: the `automation` build, hidden, in the environment an
+app opened from the Dock has, with the user's zsh files through the scratch wrapper (history
+in a scratch file) and a config file of its own; new tabs run the login shell, as a user's
+would. Claude Code 2.1.353 (`--model haiku`) and Codex 0.178.0 (`-m gpt-6-luna`) ran in the
+test folders they already trust; nothing was sent to either.
+
+### What was checked
+
+- Tabs: two more with Cmd+T, each with the user's prompt (titles from oh-my-zsh: the folder,
+  `~`); Cmd+2, Cmd+Shift+[, Ctrl+Tab and Ctrl+Shift+Tab each chose the tab expected; closing
+  the middle one left the tab AppKit then showed as the one the user is in. One picture of a
+  window shown (`--inactive`) with three tabs: AppKit's own tab bar, with the programs' titles.
+- The config live: a new background on save; a broken line put the message on the bottom row,
+  in yellow, while the colors in use stayed; the defaults saved again took the message away.
+- Links: with Cmd over `https://example.com/docs` the address is underlined and Cmd+click runs
+  `/usr/bin/open` with it. Lines of `grep -n` (`src/links.rs:36:pub fn find…`) first were no
+  links: the text glued after the place was read as part of the file's name. Fixed (Task 10:
+  `a_file_and_its_line_end_where_text_runs_on_after_them`): now `src/links.rs:36` is
+  underlined, and Cmd+click opens zed (found in `~/.local/bin`) at that line.
+- Attention: a bell, an `OSC 9` and a `done` status record from a tab without the keyboard gave
+  it `● ` and the Dock badge `1`; the keyboard took both away; a second bell from the
+  background marked it again.
+- Drops: a PNG dropped on Claude Code and on Codex became `[Image #1]` in each one's input: a
+  dropped image's path is what both agents take.
+
+### Times
+
+`cargo test --release --all-features --test app -- --ignored --nocapture in_time`, three
+runs on the M1 Max, the built-in display (2x):
+
+| | Median | Worst | Budget |
+|---|---|---|---|
+| A new tab to its first frame | 20.6 to 22.2 ms | 53 to 67 ms | 50 ms |
+| First frame, from `main` | 97 to 99 ms | 149 to 281 ms (after a build) | 150 ms from launch |
+| A key to the frame that shows it | 0.61 to 0.66 ms | 1.7 to 2.6 ms | 5 ms |
+
+### Seen and left as it is
+
+- oh-my-zsh quotes what is typed after an address (`url-quote-magic`): a line typed key by key
+  with an address first runs as one quoted word. That is zsh's; a paste is not changed.
+- A long message is cut at the window's width, with `…`: its start says what and where.
+- A window shown behind other windows stops drawing while it is covered, so a picture of it
+  from the window server can be a frame old.
+
+### For the hands-on list
+
+Tabs dragged to reorder, torn off and merged back; the Dock badge seen; Cmd pressed and let go
+with the pointer still over a link; Cmd+click opening Zed for real; an image on the real
+clipboard pasted with Cmd+V and with Ctrl+V into both agents (the tests use a pasteboard of
+their own, which the agents do not read); the tab bar has no `+` button (Cmd+T opens a tab).
+
 ## Notes for later plans
 
 - Drawing: both agents hide and show the cursor on every frame. Codex wraps every frame in
