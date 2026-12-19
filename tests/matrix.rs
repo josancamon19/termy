@@ -23,7 +23,7 @@ const LEFT: &str = "\u{f702}";
 const RIGHT: &str = "\u{f703}";
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use regex_lite::Regex;
@@ -1063,4 +1063,170 @@ fn codex_notifies_when_it_is_not_looked_at() {
             assert!(found.iter().any(|one| one == expected), "{name}: {found:?}");
         }
     }
+}
+
+/// What a shell prints once the agent it ran has gone.
+const BACK: &str = "termy-back";
+
+/// The agent under a shell that, once the agent has gone, prints [`BACK`] and waits,
+/// so that what the agent left behind can still be read.
+fn under_a_shell(agent: Agent) -> Agent {
+    let quoted = |arg: &str| format!("'{}'", arg.replace('\'', r"'\''"));
+    let line = std::iter::once(agent.program.to_str().unwrap().to_owned())
+        .chain(agent.args.iter().cloned())
+        .map(|arg| quoted(&arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Agent {
+        name: agent.name,
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), format!("{line}; printf {BACK}; exec cat")],
+        env: agent.env,
+    }
+}
+
+/// No prompt sent.
+#[test]
+fn leaving_an_agent_gives_the_shell_back() {
+    if !wanted("leaving_an_agent_gives_the_shell_back") {
+        return;
+    }
+    let full_screen = || claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]);
+    let classic = || claude(&[], &[("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1")]);
+    let cases: [(&str, Agent, Ready, &str); 6] = [
+        (
+            "claude-full-screen /exit",
+            full_screen(),
+            claude_ready,
+            "/exit",
+        ),
+        (
+            "claude-full-screen ctrl+c",
+            full_screen(),
+            claude_ready,
+            "ctrl+c",
+        ),
+        ("claude-classic /exit", classic(), claude_ready, "/exit"),
+        ("claude-classic ctrl+c", classic(), claude_ready, "ctrl+c"),
+        ("codex /exit", codex(&[]), codex_ready, "/exit"),
+        ("codex ctrl+c", codex(&[]), codex_ready, "ctrl+c"),
+    ];
+    let mut left = Vec::new();
+    for (name, agent, ready, how) in cases {
+        if !only(name) {
+            continue;
+        }
+        let app = App::start_agent(&under_a_shell(agent), None);
+        app.wait_until("the input", false, ready);
+        app.wait_for_status("Idle");
+        if how == "/exit" {
+            type_text(&app, "/exit");
+            app.wait_until_still(Duration::from_millis(500));
+            tap(&app, code::RETURN, "\r", "\r", "");
+        } else {
+            ctrl_c(&app);
+            std::thread::sleep(Duration::from_millis(300));
+            ctrl_c(&app);
+        }
+        let screen = app.wait_until(BACK, false, |s| s.contains(BACK));
+        assert_nothing_leaked(&screen);
+        let modes = modes(&app);
+        let clean = !takes_the_mouse(&modes)
+            && modes["keys"]["kitty"] == 0
+            && modes["bracketed_paste"] == false
+            && modes["alt_screen"] == false
+            && modes["show_cursor"] == true;
+        eprintln!(
+            "{name}: {} {modes}",
+            if clean { "clean" } else { "NOT CLEAN" }
+        );
+        left.push((name, clean, modes));
+    }
+    let unclean: Vec<_> = left.iter().filter(|(_, clean, _)| !clean).collect();
+    assert!(unclean.is_empty(), "{unclean:?}");
+}
+
+/// The numbers from 1 to 60 that stand on lines of their own on the screen.
+fn numbers(screen: &str) -> Vec<u32> {
+    screen
+        .lines()
+        .map(|line| line.trim_start_matches(|c: char| c.is_whitespace() || "⏺●•❯›│".contains(c)))
+        .map(|line| line.trim().trim_end_matches('.'))
+        .filter_map(|text| text.parse::<u32>().ok())
+        .filter(|number| (1..=60).contains(number))
+        .collect()
+}
+
+/// One prompt.
+#[test]
+fn the_wheel_and_clicks_work_in_claude_full_screen() {
+    if !wanted("the_wheel_and_clicks_work_in_claude_full_screen") {
+        return;
+    }
+    let app = start_ready(
+        &claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]),
+        claude_ready,
+    );
+    send_prompt(&app, "List the numbers 1 to 60, one per line.");
+    app.wait_for_status("Done");
+    let screen = app.wait_until("60", false, |s| numbers(s).contains(&60));
+    let lowest = *numbers(&screen).iter().min().unwrap();
+    assert!(takes_the_mouse(&modes(&app)), "{}", modes(&app));
+    let wheel = |lines: i32| {
+        app.ok(&Request::Wheel {
+            lines,
+            col: 10,
+            row: 5,
+            mods: String::new(),
+        })
+    };
+    // Up: earlier numbers come into view.
+    wheel(10);
+    let up = app.wait_until("earlier numbers", false, |s| {
+        numbers(s)
+            .iter()
+            .min()
+            .is_some_and(|number| *number < lowest)
+    });
+    // Down, until 60 is back.
+    let mut turns = 0;
+    while !numbers(&app.ok(&Request::Text { history: false })).contains(&60) {
+        assert!(
+            turns < 6,
+            "60 never came back:\n{}",
+            app.ok(&Request::Text { history: false })
+        );
+        wheel(-10);
+        turns += 1;
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    eprintln!(
+        "claude: the lowest number shown went from {lowest} to {:?} and back to 60 in {turns} turns",
+        numbers(&up).iter().min()
+    );
+    // A click in the transcript changes nothing on the screen.
+    let still = app.wait_until_still(Duration::from_millis(500));
+    app.ok(&Request::Mouse {
+        button: "left".into(),
+        kind: "press".into(),
+        col: 10,
+        row: 5,
+        mods: String::new(),
+        side: "left".into(),
+    });
+    app.ok(&Request::Mouse {
+        button: "left".into(),
+        kind: "release".into(),
+        col: 10,
+        row: 5,
+        mods: String::new(),
+        side: "left".into(),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let after = app.wait_until_still(Duration::from_millis(500));
+    assert_eq!(after, still, "the click changed the screen");
+    assert_nothing_leaked(&after);
+    assert!(takes_the_mouse(&modes(&app)), "{}", modes(&app));
+    keep_picture(&app, "wheel-claude-full-screen.png");
+    leave_with_ctrl_c(app);
 }
