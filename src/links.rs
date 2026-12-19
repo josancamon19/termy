@@ -4,6 +4,10 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// The most cells of a word that are looked at.
 const LONGEST: usize = 2048;
@@ -246,6 +250,90 @@ pub fn find_zed(path_var: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf
     places.into_iter().find(|place| runnable(place))
 }
 
+/// Folders the system mounts from the network when they are looked into: looking
+/// would reach for a server named by what a program printed.
+const NETWORK_MAPS: [&str; 3] = ["/net/", "/Network/", "/home/"];
+
+/// Asks the file system questions without waiting long for the answers: each on a
+/// thread of its own, given up on after a limit, and no more than a few left hanging
+/// at once (on a server that went away, a question can hang for minutes).
+#[derive(Debug)]
+pub struct Checker {
+    hanging: Arc<AtomicUsize>,
+    most: usize,
+    /// How a file is looked for: the file system's own way, but for tests.
+    look: fn(&Path) -> bool,
+}
+
+impl Checker {
+    /// A checker that leaves at most `most` questions hanging.
+    pub fn new(most: usize) -> Checker {
+        Checker::looking(most, |path| path.exists())
+    }
+
+    /// As [`Checker::new`], looking for files with `look`.
+    pub fn looking(most: usize, look: fn(&Path) -> bool) -> Checker {
+        Checker {
+            hanging: Arc::new(AtomicUsize::new(0)),
+            most,
+            look,
+        }
+    }
+
+    /// What `check` says, if it says it within `limit`. `None` when it takes longer,
+    /// or when `most` earlier questions still hang: it is then not asked at all.
+    pub fn check<F>(&self, check: F, limit: Duration) -> Option<bool>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        if self.hanging.fetch_add(1, Ordering::AcqRel) >= self.most {
+            self.hanging.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let hanging = Arc::clone(&self.hanging);
+        let (tell, told) = mpsc::channel();
+        let asked = std::thread::Builder::new()
+            .name("termy-check".into())
+            .spawn(move || {
+                let answer = check();
+                hanging.fetch_sub(1, Ordering::AcqRel);
+                let _ = tell.send(answer);
+            });
+        if asked.is_err() {
+            self.hanging.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        told.recv_timeout(limit).ok()
+    }
+
+    /// Whether `path` is a folder, if that is known within `limit`; never under the
+    /// folders the system mounts from the network, where nothing is looked at.
+    pub fn folder(&self, path: &Path, limit: Duration) -> Option<bool> {
+        if on_network_map(path) {
+            return Some(false);
+        }
+        let path = path.to_owned();
+        self.check(move || path.is_dir(), limit)
+    }
+
+    /// Whether a file or folder is at `path`, if that is known within `limit`. Under
+    /// the folders the system mounts from the network, nothing is: the answer is no,
+    /// without looking.
+    pub fn exists(&self, path: &Path, limit: Duration) -> Option<bool> {
+        if on_network_map(path) {
+            return Some(false);
+        }
+        let (path, look) = (path.to_owned(), self.look);
+        self.check(move || look(&path), limit)
+    }
+}
+
+/// Whether a path is under a folder the system mounts from the network.
+fn on_network_map(path: &Path) -> bool {
+    let written = path.to_string_lossy();
+    NETWORK_MAPS.iter().any(|map| written.starts_with(map))
+}
+
 /// A file, not a folder, that may be run.
 fn runnable(path: &Path) -> bool {
     std::fs::metadata(path)
@@ -377,6 +465,8 @@ fn looks_like_a_file(path: &str) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     fn cells(text: &str) -> Vec<char> {
         text.chars().collect()
@@ -657,6 +747,58 @@ mod tests {
         assert_eq!(
             file_command("open", None, &notes, None, None),
             os(&["open", notes.to_str().unwrap()])
+        );
+    }
+
+    #[test]
+    fn a_slow_check_is_given_up_on_and_hanging_ones_are_bounded() {
+        let checker = Checker::new(2);
+        assert_eq!(checker.check(|| true, Duration::from_secs(1)), Some(true));
+        assert_eq!(checker.check(|| false, Duration::from_secs(1)), Some(false));
+        let asked = Instant::now();
+        let slow = || {
+            std::thread::sleep(Duration::from_secs(2));
+            true
+        };
+        assert_eq!(checker.check(slow, Duration::from_millis(20)), None);
+        assert!(
+            asked.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(checker.check(slow, Duration::from_millis(20)), None);
+        // Two still hang: a third is not even started.
+        let ran = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ran);
+        let asked = Instant::now();
+        let third = move || {
+            seen.store(true, Ordering::SeqCst);
+            true
+        };
+        assert_eq!(checker.check(third, Duration::from_secs(1)), None);
+        assert!(asked.elapsed() < Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn network_folders_are_not_looked_at() {
+        let checker = Checker::new(4);
+        for path in [
+            "/net/termy-test-host/a.txt",
+            "/Network/Servers/x/a.txt",
+            "/home/a/b.txt",
+        ] {
+            let asked = Instant::now();
+            assert_eq!(
+                checker.exists(Path::new(path), Duration::from_secs(1)),
+                Some(false)
+            );
+            assert!(asked.elapsed() < Duration::from_millis(20), "{path}");
+        }
+        assert_eq!(
+            checker.exists(Path::new("/usr/bin/env"), Duration::from_secs(1)),
+            Some(true)
         );
     }
 

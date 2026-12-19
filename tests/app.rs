@@ -1857,17 +1857,18 @@ fn cmd_click_opens_what_is_under_the_pointer() {
     );
     app.wait("Cargo");
     cmd_click(&app, 3);
-    assert_eq!(opened(&app), ["/usr/bin/open https://example.com/a"]);
+    assert_eq!(wait_opened(&app), ["/usr/bin/open https://example.com/a"]);
     assert_eq!(app.window()["link"], "https://example.com/a");
     cmd_click(&app, 24);
     let folder = app.folder.canonicalize().unwrap();
     assert_eq!(
-        opened(&app),
+        wait_opened(&app),
         [format!("myedit --line 3 {}/Cargo.toml", folder.display())]
     );
     // Without Cmd a click is a click.
     app.ok(&mouse("left", "press", 0, 3, "left"));
     app.ok(&mouse("left", "release", 0, 3, "left"));
+    thread::sleep(Duration::from_millis(200));
     assert!(opened(&app).is_empty());
 
     // A program that takes the mouse hears nothing of a click that opens a link.
@@ -1881,7 +1882,7 @@ fn cmd_click_opens_what_is_under_the_pointer() {
     );
     app.wait("example");
     cmd_click(&app, 3);
-    assert_eq!(opened(&app), ["/usr/bin/open https://example.com/a"]);
+    assert_eq!(wait_opened(&app), ["/usr/bin/open https://example.com/a"]);
     thread::sleep(Duration::from_millis(200));
     assert_eq!(std::fs::read(app.folder.join("heard")).unwrap(), b"");
 }

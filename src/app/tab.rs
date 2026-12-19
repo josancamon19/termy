@@ -3,8 +3,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,6 +47,14 @@ const BLINK: Duration = Duration::from_millis(600);
 
 /// The smallest and the largest font a tab is zoomed to.
 const FONT_SIZES: (f32, f32) = (6.0, 72.0);
+
+/// How long the main thread waits to learn whether a file a program named is there,
+/// and how long an answer is kept.
+const LOOK_WAIT: Duration = Duration::from_millis(15);
+const KNOWN_FOR: Duration = Duration::from_secs(2);
+
+/// How many answers about files are kept at most.
+const MOST_KNOWN: usize = 64;
 
 /// The shape the pointer has over the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +166,10 @@ pub struct Tab {
     opening: Option<Opening>,
     /// The left button went down on a link: its letting go is the link's too.
     swallowed: bool,
+    /// Asks whether files a program named are there, never waiting long.
+    checker: links::Checker,
+    /// What was learnt of files lately: whether each is there, and when.
+    known: RefCell<HashMap<PathBuf, (bool, Instant)>>,
     /// What an input method is putting together.
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
@@ -240,6 +252,8 @@ impl Tab {
             hovered_at: None,
             opening: None,
             swallowed: false,
+            checker: links::Checker::new(4),
+            known: RefCell::new(HashMap::new()),
             composing: None,
             taken: HashSet::new(),
             pointing: Pointing {
@@ -931,8 +945,28 @@ impl Tab {
             None if path.starts_with('/') => PathBuf::from(path),
             None => self.working_directory()?.join(path),
         };
-        path.exists()
+        self.present(&path)
             .then_some(Opening::File { path, line, column })
+    }
+
+    /// Whether a file is there, as far as can be learnt at once: a file system that
+    /// takes long to answer (a server gone away) is taken to have nothing.
+    fn present(&self, path: &Path) -> bool {
+        let now = Instant::now();
+        if let Some((there, when)) = self.known.borrow().get(path) {
+            if now.duration_since(*when) < KNOWN_FOR {
+                return *there;
+            }
+        }
+        let Some(there) = self.checker.exists(path, LOOK_WAIT) else {
+            return false;
+        };
+        let mut known = self.known.borrow_mut();
+        if known.len() >= MOST_KNOWN {
+            known.clear();
+        }
+        known.insert(path.to_owned(), (there, now));
+        there
     }
 
     /// The window's title: the program's, with `●` before it while the tab is marked
@@ -1009,7 +1043,7 @@ impl Tab {
             links::file_url_path(said).or_else(|| said.starts_with('/').then(|| said.to_owned()))
         });
         said.map(PathBuf::from)
-            .filter(|folder| folder.is_dir())
+            .filter(|folder| self.checker.folder(folder, LOOK_WAIT) == Some(true))
             .or_else(|| platform::process_directory(self.session.pid()))
     }
 
@@ -1805,6 +1839,22 @@ mod tests {
             assert_eq!(rig.tab.link_at_pointer(), None, "at {col}");
             assert!(underlined(&rig.tab).is_empty(), "at {col}");
         }
+    }
+
+    #[test]
+    fn a_slow_file_check_does_not_hold_the_window() {
+        let mut rig = rig("printf 'slow/a.txt'; exec sleep 30", SIZE);
+        rig.shows("slow");
+        fn slow(_: &std::path::Path) -> bool {
+            std::thread::sleep(Duration::from_secs(2));
+            true
+        }
+        rig.tab.checker = links::Checker::looking(4, slow);
+        let asked = Instant::now();
+        hover_over(&mut rig, 2, true);
+        assert!(asked.elapsed() < ms(200), "{:?}", asked.elapsed());
+        assert_eq!(rig.tab.link_at_pointer(), None);
+        assert_ne!(rig.tab.pointer(), Pointer::Hand);
     }
 
     #[test]

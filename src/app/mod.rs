@@ -204,7 +204,7 @@ pub fn run() -> ExitCode {
         badge: 0,
         zed: zed(),
         #[cfg(feature = "automation")]
-        opened: Vec::new(),
+        opened: Arc::default(),
         watcher: None,
         hidden,
         inactive,
@@ -247,7 +247,7 @@ struct App {
     /// What links the app would have opened, said and not run by a build that
     /// answers the automation socket.
     #[cfg(feature = "automation")]
-    opened: Vec<String>,
+    opened: Arc<std::sync::Mutex<Vec<String>>>,
     /// Watches the config file for saves, once the first window is open.
     watcher: Option<Watcher>,
     /// The window is never shown: for tests.
@@ -905,45 +905,55 @@ impl App {
     }
 
     /// Opens what a link leads to: an address with `open`, a file with the config's
-    /// command, else zed, else `open` (which shows a file it would run). A build that
-    /// answers the automation socket only says what it would run.
+    /// command, else zed, else `open` (which shows a file it would run). All of it on
+    /// a thread of its own: the file is looked at (where it leads, what it is), and a
+    /// file system can take long to answer. A build that answers the automation
+    /// socket only says what it would run.
     fn open_link(&mut self, opening: Opening) {
-        let command: Vec<OsString> = match &opening {
-            Opening::Url(url) => vec!["/usr/bin/open".into(), url.into()],
-            Opening::File { path, line, column } => links::file_command(
-                &self.config.files.open_command,
-                self.zed.as_deref(),
-                path,
-                *line,
-                *column,
-            ),
-        };
+        let open_command = self.config.files.open_command.clone();
+        let zed = self.zed.clone();
         #[cfg(feature = "automation")]
-        if self.socket.is_some() {
-            let words: Vec<String> = command
-                .iter()
-                .map(|word| word.to_string_lossy().into_owned())
-                .collect();
-            self.opened.push(words.join(" "));
-            return;
-        }
-        let Some((program, args)) = command.split_first() else {
-            return;
-        };
-        let started = Process::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match started {
-            // Collected off this thread.
-            Ok(mut child) => {
-                let _ = thread::Builder::new()
-                    .name("termy-open".into())
-                    .spawn(move || child.wait());
-            }
-            Err(error) => eprintln!("termy: cannot run {}: {error}", program.to_string_lossy()),
+        let record = self.socket.is_some().then(|| Arc::clone(&self.opened));
+        let opened = thread::Builder::new()
+            .name("termy-open".into())
+            .spawn(move || {
+                let command: Vec<OsString> = match &opening {
+                    Opening::Url(url) => vec!["/usr/bin/open".into(), url.into()],
+                    Opening::File { path, line, column } => {
+                        links::file_command(&open_command, zed.as_deref(), path, *line, *column)
+                    }
+                };
+                #[cfg(feature = "automation")]
+                if let Some(record) = record {
+                    let words: Vec<String> = command
+                        .iter()
+                        .map(|word| word.to_string_lossy().into_owned())
+                        .collect();
+                    if let Ok(mut record) = record.lock() {
+                        record.push(words.join(" "));
+                    }
+                    return;
+                }
+                let Some((program, args)) = command.split_first() else {
+                    return;
+                };
+                let started = Process::new(program)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                match started {
+                    Ok(mut child) => {
+                        let _ = child.wait();
+                    }
+                    Err(error) => {
+                        eprintln!("termy: cannot run {}: {error}", program.to_string_lossy())
+                    }
+                }
+            });
+        if let Err(error) = opened {
+            eprintln!("termy: cannot open a link: {error}");
         }
     }
 
@@ -1038,7 +1048,10 @@ impl App {
                 None => automation::Reply::Done(Err("there is no window yet".into())),
             },
             Request::Opened => {
-                let opened: Vec<String> = self.opened.drain(..).collect();
+                let opened = match self.opened.lock() {
+                    Ok(mut opened) => std::mem::take(&mut *opened),
+                    Err(_) => Vec::new(),
+                };
                 automation::Reply::Done(Ok(opened.join("\n")))
             }
             Request::Focus { focused } => match self.tabs.current() {
