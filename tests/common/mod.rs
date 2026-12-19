@@ -653,3 +653,30 @@ pub fn pixel(image: &termy::render::Image, x: u64, y: u64) -> [u8; 3] {
     let bgra = &image.bgra[at..at + 4];
     [bgra[2], bgra[1], bgra[0]]
 }
+
+/// The tab with this number as `tabs` lists it, with its title and whether it is
+/// marked, and the badge.
+pub fn tab_of(app: &App, number: u64) -> (String, bool, Value) {
+    let tabs = app.tabs();
+    let tab = tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["tab"] == number)
+        .unwrap_or_else(|| panic!("no tab {number}: {tabs}"))
+        .clone();
+    (
+        tab["title"].as_str().unwrap().to_owned(),
+        tab["marked"].as_bool().unwrap(),
+        tabs["badge"].clone(),
+    )
+}
+
+/// Waits until `what` holds of the tabs.
+pub fn wait_for_tabs(app: &App, what: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !what(app) {
+        assert!(Instant::now() < deadline, "never so: {}", app.tabs());
+        thread::sleep(Duration::from_millis(20));
+    }
+}

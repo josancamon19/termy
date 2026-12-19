@@ -1376,33 +1376,6 @@ fn new_tabs_take_the_saved_shell() {
     assert!(!text.contains("saved-shell"), "{text}");
 }
 
-/// The tab with this number as `tabs` lists it, with its title and whether it is
-/// marked, and the badge.
-fn tab_of(app: &App, number: u64) -> (String, bool, Value) {
-    let tabs = app.tabs();
-    let tab = tabs["tabs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tab| tab["tab"] == number)
-        .unwrap_or_else(|| panic!("no tab {number}: {tabs}"))
-        .clone();
-    (
-        tab["title"].as_str().unwrap().to_owned(),
-        tab["marked"].as_bool().unwrap(),
-        tabs["badge"].clone(),
-    )
-}
-
-/// Waits until `what` holds of the tabs.
-fn wait_for_tabs(app: &App, what: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + PATIENCE;
-    while !what(app) {
-        assert!(Instant::now() < deadline, "never so: {}", app.tabs());
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn a_background_tab_that_rings_is_marked_until_chosen() {
     let app = App::start(

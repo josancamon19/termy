@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use regex_lite::Regex;
 use termy::config::parse;
-use termy::control::{Request, request};
+use termy::control::{Request, request, unescape};
 use termy::platform::{Item, Pasteboard};
 use termy::render::{Image, read_png};
 
@@ -744,4 +744,323 @@ fn themes_are_readable() {
         .filter(|(_, contrast)| *contrast < 3.0)
         .collect();
     assert!(unreadable.is_empty(), "below 3 to 1: {unreadable:?}");
+}
+
+/// Gives the keyboard to tab `to`, taking it from tab `from`, as choosing a tab does.
+fn switch(app: &App, from: u64, to: u64) {
+    app.ok(&Request::Select { tab: from });
+    app.ok(&Request::Focus { focused: false });
+    app.ok(&Request::Select { tab: to });
+    app.ok(&Request::Focus { focused: true });
+}
+
+/// Opens tab 2, a shell, and gives tab 1 (the agent's) the keyboard back.
+fn open_a_second_tab(app: &App) {
+    app.act("new_tab");
+    app.wait(PROMPT);
+    switch(app, 2, 1);
+}
+
+/// What in a program's output asks for the user, in order: `bell`, and `OSC 9`,
+/// `OSC 99` and `OSC 777`, the notifications of iTerm2, kitty and others. A bell
+/// that ends an OSC is not one, nor is `OSC 9;4`, a report of progress.
+fn notifications(raw: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < raw.len() {
+        if raw[at] == 0x07 {
+            found.push("bell".to_owned());
+            at += 1;
+        } else if raw[at] == 0x1b && raw.get(at + 1) == Some(&b']') {
+            let body = at + 2;
+            let end = (body..raw.len())
+                .find(|&i| raw[i] == 0x07 || (raw[i] == 0x1b && raw.get(i + 1) == Some(&b'\\')))
+                .unwrap_or(raw.len());
+            let text = String::from_utf8_lossy(&raw[body..end]);
+            let number: String = text.chars().take_while(char::is_ascii_digit).collect();
+            if ["9", "99", "777"].contains(&number.as_str()) && !text.starts_with("9;4;") {
+                found.push(format!("OSC {number}"));
+            }
+            at = if raw.get(end) == Some(&0x07) {
+                end + 1
+            } else {
+                end + 2
+            };
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// What tab `tab`'s program has sent since this was asked last, as bytes. Gives tab
+/// `tab` the keyboard to read it.
+fn raw_of(app: &App, tab: u64) -> Vec<u8> {
+    app.ok(&Request::Select { tab });
+    unescape(&app.ok(&Request::Raw { clear: true })).unwrap()
+}
+
+/// Leaves the agent in tab 1, which has the keyboard, with Ctrl+C twice in a row, and
+/// waits until its tab is gone and tab 2 is left.
+fn leave_tab_1(app: &App) {
+    for _ in 0..3 {
+        for up in [false, true] {
+            let _ = request(
+                &app.socket,
+                &ns_key(code::C, "\u{3}", "c", "ctrl", up, false),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        for up in [false, true] {
+            let _ = request(
+                &app.socket,
+                &ns_key(code::C, "\u{3}", "c", "ctrl", up, false),
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let tabs = app.tabs();
+            if listed(&tabs).iter().all(|listed| listed.tab != 1) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    panic!("tab 1 is still there: {}", app.tabs());
+}
+
+/// Runs without the agents: a program in a tab in the background asks for the user
+/// in every way the agents may, and the harness finds each, and the mark.
+#[test]
+fn the_harness_finds_what_a_background_tab_asked_for() {
+    let asks = r"printf ready; read line; sleep 1; printf '\a\033]9;hi\a\033]9;4;3;\a\033]99;;hi\033\\\033]777;notify;t;b\a\033]7501;state=done\033\\'; sleep 30";
+    let app = App::start(Some(SHELL), &["/bin/sh", "-c", asks]);
+    app.wait("ready");
+    open_a_second_tab(&app);
+    app.ok(&Request::Send {
+        text: "go\n".into(),
+    });
+    switch(&app, 1, 2);
+    wait_for_tabs(&app, |app| tab_of(app, 1).1);
+    let (title, _, badge) = tab_of(&app, 1);
+    assert!(title.starts_with("● ") && badge == "1", "{title} {badge}");
+    let raw = raw_of(&app, 1);
+    assert_eq!(notifications(&raw), ["bell", "OSC 9", "OSC 99", "OSC 777"]);
+    app.ok(&Request::Focus { focused: true });
+    let (_, marked, badge) = tab_of(&app, 1);
+    assert!(!marked && badge.is_null(), "{badge}");
+}
+
+const OK_PROMPT: &str = "Reply with the word ok.";
+const DATE_PROMPT: &str = "Use the Bash tool to run date.";
+
+/// Types a prompt into the agent's input and sends it with Enter, once the screen
+/// shows it and has stopped changing (keys that come fast are a paste to Codex for a
+/// moment, and Enter in it a new line).
+fn send_prompt(app: &App, prompt: &str) {
+    type_text(app, prompt);
+    let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+    let typed = squeezed(prompt);
+    app.wait_until("the prompt typed", false, |s| squeezed(s).contains(&typed));
+    app.wait_until_still(Duration::from_millis(500));
+    tap(app, code::RETURN, "\r", "\r", "");
+}
+
+/// Claude Code full screen that asks before any command, whatever the user's own
+/// mode and rules allow, with `more` settings for the run (`,"key":value…`).
+fn claude_asking(more: &str) -> Agent {
+    let settings = format!(r#"{{"permissions":{{"ask":["Bash"]}}{more}}}"#);
+    claude(
+        &["--permission-mode", "manual", "--settings", &settings],
+        &[("CLAUDE_CODE_NO_FLICKER", "1")],
+    )
+}
+
+/// Waits until tab `tab` is marked, as long as an agent may take.
+fn wait_for_mark(app: &App, tab: u64) {
+    let deadline = Instant::now() + AGENT_PATIENCE;
+    while !tab_of(app, tab).1 {
+        assert!(
+            Instant::now() < deadline,
+            "tab {tab} was never marked: {}",
+            app.tabs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Starts the agent in tab 1 with a shell in tab 2, and waits until it is ready and
+/// tab 1 has the keyboard.
+fn agent_beside_a_shell(agent: &Agent, ready: Ready) -> App {
+    let app = App::start_agent(agent, Some(SHELL));
+    app.wait_until("the input", false, ready);
+    app.wait_for_status("Idle");
+    open_a_second_tab(&app);
+    app
+}
+
+/// Waits, in tab 1, for the agent to be at rest after a question was declined, and
+/// gives the state it reported.
+fn wait_for_rest(app: &App) -> String {
+    let deadline = Instant::now() + AGENT_PATIENCE;
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(app.status());
+        let states = states(&seen);
+        if let Some(state) = states
+            .last()
+            .filter(|state| ["Idle", "Done"].contains(state))
+        {
+            return state.to_string();
+        }
+        assert!(Instant::now() < deadline, "never at rest: {states:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One prompt.
+#[test]
+fn the_tab_the_user_is_in_is_not_marked() {
+    if !wanted("the_tab_the_user_is_in_is_not_marked") {
+        return;
+    }
+    let app = agent_beside_a_shell(
+        &claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]),
+        claude_ready,
+    );
+    send_prompt(&app, OK_PROMPT);
+    app.wait_for_status("Done");
+    let (title, marked, badge) = tab_of(&app, 1);
+    assert!(
+        !marked && !title.starts_with('●') && badge.is_null(),
+        "{title} {badge}"
+    );
+    leave_tab_1(&app);
+}
+
+/// Two prompts: a question, declined with Esc, and `ok`.
+#[test]
+fn a_background_agent_that_needs_the_user_is_marked() {
+    if !wanted("a_background_agent_that_needs_the_user_is_marked") {
+        return;
+    }
+    let app = agent_beside_a_shell(&claude_asking(""), claude_ready);
+    // The question, while the user is in tab 2.
+    send_prompt(&app, DATE_PROMPT);
+    switch(&app, 1, 2);
+    wait_for_mark(&app, 1);
+    let (title, _, badge) = tab_of(&app, 1);
+    assert!(title.starts_with("● ") && badge == "1", "{title} {badge}");
+    // Back in tab 1: no longer marked, and the question was a block.
+    switch(&app, 2, 1);
+    let (_, marked, badge) = tab_of(&app, 1);
+    assert!(!marked && badge.is_null(), "{badge}");
+    let reports = app.status();
+    assert!(states(&reports).contains(&"Blocked"), "{reports:?}");
+    tap(&app, code::ESCAPE, "\u{1b}", "\u{1b}", "");
+    let rest = wait_for_rest(&app);
+    // `ok`, while the user is in tab 2 again.
+    send_prompt(&app, OK_PROMPT);
+    switch(&app, 1, 2);
+    wait_for_mark(&app, 1);
+    switch(&app, 2, 1);
+    let reports = app.status();
+    eprintln!("claude: after Esc {rest}; then {:?}", states(&reports));
+    assert!(states(&reports).contains(&"Done"), "{reports:?}");
+    leave_tab_1(&app);
+    assert!(tab_of(&app, 2).2.is_null(), "{}", app.tabs());
+}
+
+/// Four prompts: a question on each channel, declined with Esc.
+#[test]
+fn claude_notifies_on_every_channel() {
+    if !wanted("claude_notifies_on_every_channel") {
+        return;
+    }
+    let mut seen = Vec::new();
+    for (channel, expected) in [
+        ("terminal_bell", "bell"),
+        ("iterm2", "OSC 9"),
+        ("kitty", "OSC 99"),
+        ("ghostty", "OSC 777"),
+    ] {
+        if !only(&format!("claude-{channel}")) {
+            continue;
+        }
+        let more = format!(r#","preferredNotifChannel":"{channel}""#);
+        let app = agent_beside_a_shell(&claude_asking(&more), claude_ready);
+        raw_of(&app, 1);
+        send_prompt(&app, DATE_PROMPT);
+        switch(&app, 1, 2);
+        wait_for_mark(&app, 1);
+        // Claude Code notifies of a question once it has waited about six seconds
+        // (its docs say so), and a key pressed meanwhile would put that off: none is.
+        // Tab 1's output is read without giving it the keyboard.
+        let mut raw = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while notifications(&raw).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            raw.extend(raw_of(&app, 1));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        raw.extend(raw_of(&app, 1));
+        let found = notifications(&raw);
+        switch(&app, 2, 1);
+        eprintln!("claude {channel}: {found:?}");
+        tap(&app, code::ESCAPE, "\u{1b}", "\u{1b}", "");
+        wait_for_rest(&app);
+        leave_tab_1(&app);
+        seen.push((channel, expected, found));
+    }
+    for (channel, expected, found) in &seen {
+        assert!(
+            found.iter().any(|one| one == expected),
+            "{channel}: {found:?}"
+        );
+    }
+}
+
+/// Three prompts: `ok`, with Codex's notifications off, by bell and by OSC 9.
+#[test]
+fn codex_notifies_when_it_is_not_looked_at() {
+    if !wanted("codex_notifies_when_it_is_not_looked_at") {
+        return;
+    }
+    let notify = |method: &str| {
+        vec![
+            "-c".to_owned(),
+            "tui.notifications=true".to_owned(),
+            "-c".to_owned(),
+            format!("tui.notification_method={method}"),
+        ]
+    };
+    let mut seen = Vec::new();
+    for (name, args, expected) in [
+        ("codex-plain", Vec::new(), None),
+        ("codex-bel", notify("bel"), Some("bell")),
+        ("codex-osc9", notify("osc9"), Some("OSC 9")),
+    ] {
+        if !only(name) {
+            continue;
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let app = agent_beside_a_shell(&codex(&args), codex_ready);
+        raw_of(&app, 1);
+        send_prompt(&app, OK_PROMPT);
+        switch(&app, 1, 2);
+        wait_for_mark(&app, 1);
+        std::thread::sleep(Duration::from_secs(1));
+        switch(&app, 2, 1);
+        let found = notifications(&raw_of(&app, 1));
+        let reports = app.status();
+        eprintln!("{name}: {found:?}; reports {:?}", states(&reports));
+        assert!(states(&reports).contains(&"Done"), "{name}: {reports:?}");
+        leave_tab_1(&app);
+        seen.push((name, expected, found));
+    }
+    for (name, expected, found) in &seen {
+        if let Some(expected) = expected {
+            assert!(found.iter().any(|one| one == expected), "{name}: {found:?}");
+        }
+    }
 }
