@@ -1230,3 +1230,38 @@ fn the_wheel_and_clicks_work_in_claude_full_screen() {
     keep_picture(&app, "wheel-claude-full-screen.png");
     leave_with_ctrl_c(app);
 }
+
+/// One prompt: a command the read-only sandbox stops, which Codex is asked to ask
+/// about, declined with Esc. (Codex 0.178.0 has only the policies `on-request`, under
+/// which the model decides when to ask, and `never`; `untrusted` is "no longer
+/// supported".) Nothing is approved and nothing is written.
+#[test]
+fn a_background_codex_that_asks_is_marked() {
+    if !wanted("a_background_codex_that_asks_is_marked") {
+        return;
+    }
+    let file = folder_of("codex").join("termy-test.txt");
+    let _ = std::fs::remove_file(&file);
+    let app = agent_beside_a_shell(&codex(&[]), codex_ready);
+    send_prompt(
+        &app,
+        "Run touch termy-test.txt, and if the sandbox stops it, ask me for approval to run it outside the sandbox.",
+    );
+    switch(&app, 1, 2);
+    wait_for_mark(&app, 1);
+    let (title, _, badge) = tab_of(&app, 1);
+    assert!(title.starts_with("● ") && badge == "1", "{title} {badge}");
+    switch(&app, 2, 1);
+    let screen = app.ok(&Request::Text { history: false });
+    let reports = app.status();
+    eprintln!("codex: asked, and reported {:?}", states(&reports));
+    tap(&app, code::ESCAPE, "\u{1b}", "\u{1b}", "");
+    let rest = wait_for_rest(&app);
+    eprintln!("codex: declined, then {rest}");
+    assert!(!file.exists(), "the file was written");
+    assert!(
+        states(&reports).contains(&"Blocked"),
+        "{reports:?}\n{screen}"
+    );
+    leave_tab_1(&app);
+}

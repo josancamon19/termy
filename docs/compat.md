@@ -519,6 +519,85 @@ background stops drawing while an agent streams in it; Cmd+click on a link to an
   link is opened on a thread of its own.
 
 
+## The agent matrix
+
+Plan 5 ran the spec's matrix (section 9.4) in the real app on 2026-12-19: Claude Code
+2.1.353 with `--model haiku`, Codex 0.178.0 with `-m gpt-6-luna -c
+model_reasoning_effort=low -s read-only -a on-request` (it offered 0.179.0, which was left
+alone), macOS 15.7.3. The tests are in `tests/matrix.rs`; they use the user's sign-in, the
+cheapest models and one-sentence prompts, and run only when asked:
+
+```text
+TERMY_AGENT_TESTS=1 cargo test --all-features --test matrix -- --nocapture --test-threads 1
+```
+
+Each test's comment says how many prompts it sends; a whole run sends 16. Settings are given
+for the run only (`claude --settings`, `codex -c`). `TERMY_MATRIX_ONLY=<start of a case's
+name>` runs only those cases (and sends only their prompts); `TERMY_MATRIX_PICTURES=<folder>`
+keeps a copy of every picture taken.
+
+### Results
+
+| Area | Claude Code | Codex |
+|---|---|---|
+| Start, idle screen | Full screen (the default here) and classic: ready, nothing leaked, the modes of each renderer. The trust question was answered in plan 1; the folders stay trusted. | Full screen and inline (`--no-alt-screen`): ready, nothing leaked. |
+| Themes | `light`, `dark-ansi`, `light-ansi` and `auto`, under Termy Dark and under a light palette: the input's `❯` at 13.4:1 and 15.1:1. `auto` takes the dark theme under Termy Dark and the light one under the light palette. By eye: below. | Under both: its `›` at 9.8:1 and 13.9:1; it reads the light background. |
+| Typing | Shift+Enter and Ctrl+J for new lines, Option+Backspace, Cmd+Left and Cmd+Right, Option+Left and Option+Right; the `/` and `@` menus open and close; keys typed before its keyboard protocol was on arrive once; Up brings the last prompt back. | The same (its keyboard protocol was already on when the first keys came). |
+| Streaming | A table and a code block, made 80 columns wide and 120 again while it worked, in both renderers: whole, nothing leaked. | The same. |
+| Paste | 400 lines: `[Pasted text #1 +399 lines]`; Ctrl+C clears it. | `[Pasted Content 3491 chars]`; the same. |
+| Images | `my shot.png` copied as a file and pasted with Cmd+V: `[Image #1]`; dropped: `[Image #2]`. Ctrl+V and Cmd+V with a picture on the clipboard: needs the user's clipboard. | The same for the file; `-i shot.png` with no prompt sends the picture at once (Codex's way). Ctrl+V: needs the user's clipboard. |
+| Attention | Default settings, in a background tab: a question reports `blocked`, marks the tab (`● `) and the badge says 1; back in the tab, both go; `ok` reports `done` and marks it. In the tab the user is in: no mark, no badge. Channels: below. | Default settings: `done` marks the tab. Asked to ask before a command the sandbox stops: `blocked`, marked; declined with Esc, nothing written. Channels: below. |
+| Mouse | Full screen: the wheel scrolls the transcript (the lowest number shown went from 32 to 14, then back to 60); a click changes nothing; the mouse modes stay on. | n/a |
+| Exit | `/exit` and Ctrl+C twice, in both renderers: the shell gets a clean terminal back (no mouse, no keyboard protocol, bracketed paste off, the main screen, the cursor shown, no focus reports). | `/exit` and Ctrl+C twice: the same. |
+
+### What each notification channel sent
+
+- Claude Code, `preferredNotifChannel` set for the run: `terminal_bell` a bell, `iterm2` an
+  OSC 9, `kitty` an OSC 99 in three parts, `ghostty` an OSC 777. Each came about six seconds
+  after its question was up: Claude Code's docs say a question notifies after about six
+  seconds and an answer only after 60 seconds of idle input. With the default `auto` it
+  sends nothing in a terminal it does not know; Termy marks the tab from its status reports.
+- Codex: with the user's own settings, a bell; `tui.notifications=true` with
+  `tui.notification_method=bel` a bell, with `osc9` an OSC 9; each only once its tab had
+  lost the keyboard.
+- Every time, the tab was marked by the status report before any of these came.
+
+### Pictures looked at
+
+- Each finished answer after the resize: the tables whole, their lines joined, the code
+  highlighted, nothing drawn twice.
+- The themes: everything readable under Termy Dark. Under the light palette, `light` and
+  `auto` are readable; `dark-ansi`, and `light-ansi` under a light palette that keeps Termy
+  Dark's sixteen colours, show pale yellow and pink lines. A light palette needs sixteen
+  colours of its own, not only a background and a foreground.
+- The transcript after the wheel: scrolled, nothing doubled.
+
+### Fixes
+
+The app needed no change. The tests needed:
+
+- The leak check took the agents' labels (`[Image #1]`, `[Pasted text …]`) for escape
+  sequences shown as text: `the_leak_check_tells_the_agents_labels_from_leaked_sequences`.
+- Automation builds can save and restore every item of a pasteboard, for the one test that
+  borrows the user's clipboard: `what_was_on_a_pasteboard_can_be_put_back`.
+- Reading a tab in the background: `the_harness_finds_what_a_background_tab_asked_for`.
+
+### Seen and left as it is
+
+- Codex 0.178.0 has two approval policies, `on-request` (the model decides when to ask) and
+  `never`; `approval_policy = "untrusted"` is "no longer supported". Its question came when
+  the prompt asked it to ask.
+- Claude Code draws its `❯` in the terminal's own text colour in every theme.
+- Codex given `-i` and no prompt sends the picture at once.
+
+### For the hands-on list
+
+- The real clipboard: a picture copied with Cmd+Ctrl+Shift+4, then Ctrl+V and Cmd+V in each
+  agent; or the gated test (`TERMY_CLIPBOARD_TESTS=1` with `TERMY_AGENT_TESTS=1`), which
+  saves the clipboard and puts it back.
+- A bell in a background tab: no sound (by design), the dot and the badge.
+- The Dock badge seen in the real Dock (the tests read it through the app).
+
 ## Notes for later plans
 
 - Drawing: both agents hide and show the cursor on every frame. Codex wraps every frame in
