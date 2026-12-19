@@ -343,6 +343,10 @@ pub mod code {
     pub const BACKSPACE: u16 = 51;
     pub const LEFT: u16 = 123;
     pub const RIGHT: u16 = 124;
+    pub const J: u16 = 38;
+    pub const ESCAPE: u16 = 53;
+    pub const DOWN: u16 = 125;
+    pub const UP: u16 = 126;
 }
 
 pub const LEFT: &str = "\u{f702}";
@@ -367,6 +371,27 @@ impl App {
             }
             assert!(Instant::now() < deadline, "never saw {what}:\n{screen}");
             thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until the screen has not changed for `quiet`, and gives it.
+    pub fn wait_until_still(&self, quiet: Duration) -> String {
+        let deadline = Instant::now() + AGENT_PATIENCE;
+        let mut last = self.ok(&Request::Text { history: false });
+        let mut since = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let screen = self.ok(&Request::Text { history: false });
+            if screen != last {
+                last = screen;
+                since = Instant::now();
+            } else if since.elapsed() >= quiet {
+                return last;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the screen never stood still:\n{last}"
+            );
         }
     }
 
@@ -463,7 +488,7 @@ fn on_path(program: &str) -> PathBuf {
 }
 
 /// The folder an agent runs in: the one plan 1 made, which it already trusts.
-fn folder_of(agent: &str) -> PathBuf {
+pub fn folder_of(agent: &str) -> PathBuf {
     let folder = std::env::temp_dir().join("termy-agent-tests").join(agent);
     std::fs::create_dir_all(&folder).unwrap();
     folder
@@ -538,4 +563,74 @@ fn parameters_and_final(text: &str) -> Option<usize> {
 fn number_and_semicolon(text: &str) -> Option<usize> {
     let last = text.trim_start_matches(|c: char| c.is_ascii_digit());
     (last.len() < text.len() && last.starts_with(';')).then(|| text.len() - last.len() + 1)
+}
+
+/// The Mac's virtual key code of each character a test types on a US keyboard, and
+/// whether it takes Shift.
+fn us_key(c: char) -> Option<(u16, bool)> {
+    let letter_codes: &[(char, u16)] = &[
+        ('a', 0),
+        ('s', 1),
+        ('d', 2),
+        ('f', 3),
+        ('h', 4),
+        ('g', 5),
+        ('z', 6),
+        ('x', 7),
+        ('c', 8),
+        ('v', 9),
+        ('b', 11),
+        ('q', 12),
+        ('w', 13),
+        ('e', 14),
+        ('r', 15),
+        ('y', 16),
+        ('t', 17),
+        ('o', 31),
+        ('u', 32),
+        ('i', 34),
+        ('p', 35),
+        ('l', 37),
+        ('j', 38),
+        ('k', 40),
+        ('n', 45),
+        ('m', 46),
+    ];
+    let others: &[(char, u16, bool)] = &[
+        ('1', 18, false),
+        ('2', 19, false),
+        ('3', 20, false),
+        ('4', 21, false),
+        ('6', 22, false),
+        ('5', 23, false),
+        ('9', 25, false),
+        ('7', 26, false),
+        ('8', 28, false),
+        ('0', 29, false),
+        ('-', 27, false),
+        ('.', 47, false),
+        ('/', 44, false),
+        (' ', 49, false),
+        ('@', 19, true),
+        ('_', 27, true),
+    ];
+    if let Some((_, code)) = letter_codes
+        .iter()
+        .find(|(letter, _)| *letter == c.to_ascii_lowercase())
+    {
+        return Some((*code, c.is_ascii_uppercase()));
+    }
+    others
+        .iter()
+        .find(|(other, _, _)| *other == c)
+        .map(|(_, code, shift)| (*code, *shift))
+}
+
+/// Types `text` key by key, as a US keyboard would.
+pub fn type_text(app: &App, text: &str) {
+    for c in text.chars() {
+        let (code, shift) = us_key(c).unwrap_or_else(|| panic!("no key for {c:?}"));
+        let typed = c.to_string();
+        tap(app, code, &typed, &typed, if shift { "shift" } else { "" });
+    }
 }
