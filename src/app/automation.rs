@@ -5,6 +5,7 @@
 //! itself, with the session the main thread hands it; the rest the main thread
 //! answers, as a user event with a channel for the answer.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,14 +28,15 @@ use serde_json::{Value, json};
 use termy::config::Rgb;
 use termy::control::{EventLog, Listener, Request, answer_session, side_named};
 use termy::input::{Mods, MouseButton, WheelDelta, parse_mods};
+use termy::platform;
 use termy::render::{pixels_of, write_png};
 use termy::session::{EventSink, Mailbox, Session, SessionEvent, Side, ViewPoint};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
-use super::UserEvent;
 use super::tab::Tab;
+use super::{MIN_GRID, UserEvent};
 
 /// How much of the program's output is kept for `raw`, as the probe keeps.
 pub const CAPTURE: usize = 16 << 20;
@@ -68,8 +70,13 @@ pub struct Call {
 pub enum Reply {
     /// The answer.
     Done(Result<String, String>),
-    /// The request concerns only the session: the socket's thread answers it.
-    Session(Arc<Session>),
+    /// The request concerns only the session of tab `tab`: the socket's thread
+    /// answers it, with what that session reported to `log`.
+    Session {
+        tab: u64,
+        session: Arc<Session>,
+        log: Arc<EventLog>,
+    },
     /// The window was asked for the size of a grid: the answer is the grid the
     /// program has once it has that one, or after a while.
     Resizing(Arc<Session>, (u16, u16)),
@@ -77,13 +84,14 @@ pub enum Reply {
 
 /// Answers requests on `listener` on a thread of its own, for as long as the app
 /// runs. After it has answered `kill`, it tells the app to end.
-pub fn serve(listener: Listener, log: Arc<EventLog>, proxy: EventLoopProxy<UserEvent>) {
+pub fn serve(listener: Listener, proxy: EventLoopProxy<UserEvent>) {
     let served = thread::Builder::new()
         .name("termy-automation".into())
         .spawn(move || {
-            let mut raw = Vec::new();
+            // The output of each tab's program that no `raw` has cleared yet.
+            let mut raw = HashMap::new();
             loop {
-                match listener.serve(|request| ask(&proxy, &log, &mut raw, request)) {
+                match listener.serve(|request| ask(&proxy, &mut raw, request)) {
                     Ok(Some(Request::Kill)) => {
                         let _ = proxy.send_event(UserEvent::Quit);
                     }
@@ -104,8 +112,7 @@ pub fn serve(listener: Listener, log: Arc<EventLog>, proxy: EventLoopProxy<UserE
 /// over.
 fn ask(
     proxy: &EventLoopProxy<UserEvent>,
-    log: &EventLog,
-    raw: &mut Vec<u8>,
+    raw: &mut HashMap<u64, Vec<u8>>,
     request: &Request,
 ) -> Result<String, String> {
     let (reply, replied) = mpsc::channel();
@@ -118,8 +125,10 @@ fn ask(
         .map_err(|_| "the app is ending".to_string())?;
     match replied.recv_timeout(PATIENCE) {
         Ok(Reply::Done(answer)) => answer,
-        Ok(Reply::Session(session)) => answer_session(&session, log, raw, request)
-            .unwrap_or_else(|| Err(format!("\"{}\" went unanswered", request.name()))),
+        Ok(Reply::Session { tab, session, log }) => {
+            answer_session(&session, &log, raw.entry(tab).or_default(), request)
+                .unwrap_or_else(|| Err(format!("\"{}\" went unanswered", request.name())))
+        }
         Ok(Reply::Resizing(session, grid)) => Ok(resized(&session, grid)),
         Err(_) => Err("the app did not answer".into()),
     }
@@ -138,9 +147,24 @@ fn resized(session: &Session, (cols, rows): (u16, u16)) -> String {
     }
 }
 
+/// The tab a request is for: its window, itself, its number and the log of what
+/// its session reported.
+pub struct Asked<'a> {
+    pub window: &'a Window,
+    pub tab: &'a mut Tab,
+    pub number: u64,
+    pub log: &'a Arc<EventLog>,
+}
+
 /// Answers on the main thread what is not the session's alone. `background` is the
 /// window's own color, as AppKit has it.
-pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: &Request) -> Reply {
+pub fn answer(asked: Asked<'_>, background: Option<Rgb>, request: &Request) -> Reply {
+    let Asked {
+        window,
+        tab,
+        number,
+        log,
+    } = asked;
     match request {
         Request::Send { .. }
         | Request::SendHex { .. }
@@ -150,11 +174,19 @@ pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: 
         | Request::Raw { .. }
         | Request::Modes
         | Request::Events { .. }
-        | Request::Status => Reply::Session(Arc::clone(tab.session())),
-        Request::Window => Reply::Done(Ok(window_json(window, tab, background).to_string())),
+        | Request::Status => Reply::Session {
+            tab: number,
+            session: Arc::clone(tab.session()),
+            log: Arc::clone(log),
+        },
+        Request::Window => {
+            Reply::Done(Ok(window_json(window, tab, number, background).to_string()))
+        }
         Request::Png { path } => Reply::Done(png(tab, path)),
         Request::Shot { path } => Reply::Done(shot(window, path)),
         Request::Resize { cols, rows } => {
+            // No smaller than a window can be dragged to.
+            let (cols, rows) = (&(*cols).max(MIN_GRID.0), &(*rows).max(MIN_GRID.1));
             let (width, height) = tab.geometry().size_for((*cols).into(), (*rows).into());
             if let Some(size) = window.request_inner_size(PhysicalSize::new(width, height)) {
                 // Taken at once, and no word of it comes later.
@@ -192,7 +224,10 @@ pub fn answer(window: &Window, tab: &mut Tab, background: Option<Rgb>, request: 
             row,
             mods,
         } => Reply::Done(wheel(tab, *lines, (*row, *col), mods)),
-        Request::Paste { .. } | Request::Clipboard { .. } => Reply::Done(Err("not here".into())),
+        Request::Paste { .. }
+        | Request::Clipboard { .. }
+        | Request::Tabs
+        | Request::Select { .. } => Reply::Done(Err("not here".into())),
     }
 }
 
@@ -325,11 +360,13 @@ fn send_key(
     Ok(String::new())
 }
 
-fn window_json(window: &Window, tab: &Tab, background: Option<Rgb>) -> Value {
+fn window_json(window: &Window, tab: &Tab, number: u64, background: Option<Rgb>) -> Value {
     let (cols, rows) = tab.grid();
     let (width, height) = tab.size();
     let geometry = tab.geometry();
     json!({
+        "tab": number,
+        "menus": platform::menu_titles(),
         "width": width,
         "height": height,
         "scale": tab.scale(),

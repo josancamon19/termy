@@ -52,3 +52,9 @@ pub fn selected_tab(window: &NSWindow) -> Retained<NSWindow> {
         .and_then(|group| unsafe { group.selectedWindow() })
         .unwrap_or_else(|| window.retain())
 }
+
+/// Brings `window` to the front of the app's windows and gives it the keyboard,
+/// without making the app the active one (as winit's `focus_window` would).
+pub fn show(window: &NSWindow) {
+    window.makeKeyAndOrderFront(None);
+}

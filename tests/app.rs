@@ -73,6 +73,8 @@ impl App {
             .arg("--")
             .args(program)
             .env("TERMY_CONFIG", &config_path)
+            // Nothing a test runs starts in the user's home folder.
+            .env("HOME", &folder)
             .env_remove("TERMY_TRACE_STARTUP")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -127,6 +129,26 @@ impl App {
 
     fn window(&self) -> Value {
         serde_json::from_str(&self.ok(&Request::Window)).unwrap()
+    }
+
+    fn tabs(&self) -> Value {
+        serde_json::from_str(&self.ok(&Request::Tabs)).unwrap()
+    }
+
+    /// Does what a shortcut's action names, in the tab the user is in.
+    fn act(&self, name: &str) {
+        self.ok(&Request::Action { name: name.into() });
+    }
+
+    /// The tab the user is in.
+    fn current(&self) -> u64 {
+        let tabs = self.tabs();
+        let current = listed(&tabs)
+            .into_iter()
+            .filter(|tab| tab.current)
+            .collect::<Vec<_>>();
+        assert_eq!(current.len(), 1, "{tabs}");
+        current[0].tab
     }
 
     /// Waits until the screen matches `pattern`, and gives the screen.
@@ -197,6 +219,48 @@ fn renderer(config: &Config) -> Renderer {
     Renderer::new(config, main_display_scale() as f32)
         .unwrap()
         .0
+}
+
+/// A config whose shell, for the tabs a test opens, is `/bin/sh` and not the user's.
+const SHELL: &str = "[shell]\nprogram = \"/bin/sh\"\nargs = []\n";
+
+/// A shell's prompt at the end of a line: rows are read without their trailing
+/// spaces.
+const PROMPT: &str = "(?m)\\$$";
+
+/// One tab as `tabs` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listed {
+    tab: u64,
+    window: u64,
+    selected: bool,
+    current: bool,
+}
+
+fn listed(tabs: &Value) -> Vec<Listed> {
+    tabs["tabs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tabs: {tabs}"))
+        .iter()
+        .map(|tab| Listed {
+            tab: number(&tab["tab"]),
+            window: number(&tab["window"]),
+            selected: tab["selected"].as_bool().unwrap(),
+            current: tab["current"].as_bool().unwrap(),
+        })
+        .collect()
+}
+
+/// The tabs of each window, in the order the windows and their tab bars show them.
+fn windows(tabs: &Value) -> Vec<Vec<u64>> {
+    let mut windows: Vec<(u64, Vec<u64>)> = Vec::new();
+    for tab in listed(tabs) {
+        match windows.iter_mut().find(|(window, _)| *window == tab.window) {
+            Some((_, tabs)) => tabs.push(tab.tab),
+            None => windows.push((tab.window, vec![tab.tab])),
+        }
+    }
+    windows.into_iter().map(|(_, tabs)| tabs).collect()
 }
 
 fn number(value: &Value) -> u64 {
@@ -1071,24 +1135,10 @@ fn a_blinking_cursor_blinks_and_an_idle_window_draws_nothing() {
 }
 
 #[test]
-fn plan_four_actions_do_nothing_yet() {
+fn a_hidden_window_does_not_go_full_screen() {
     let app = App::start(None, &["/bin/sh", "-c", "printf ready; sleep 30"]);
     app.wait("ready");
-    let before = app.window();
-    for name in [
-        "new_window",
-        "new_tab",
-        "next_tab",
-        "previous_tab",
-        "go_to_tab_1",
-    ] {
-        app.ok(&Request::Action { name: name.into() });
-    }
-    let after = app.window();
-    for what in ["cols", "rows", "width", "height", "title"] {
-        assert_eq!(after[what], before[what], "{what}");
-    }
-    // A window never shown does not go full screen, which would show it.
+    // Full screen would show the window.
     app.ok(&Request::Action {
         name: "toggle_full_screen".into(),
     });
@@ -1235,4 +1285,234 @@ fn the_window_shows_what_is_drawn() {
         "the window does not show the frame: {off} of {} pixels differ",
         width * height
     );
+}
+
+#[test]
+fn new_tabs_join_the_window_and_new_windows_stand_alone() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.act("new_tab");
+    app.act("new_tab");
+    let tabs = app.tabs();
+    assert_eq!(windows(&tabs), [vec![1, 2, 3]], "{tabs}");
+    let third = listed(&tabs).into_iter().find(|tab| tab.tab == 3).unwrap();
+    assert!(third.current && third.selected, "{tabs}");
+    app.wait(PROMPT);
+    app.ok(&Request::Send {
+        text: "echo tab-three\n".into(),
+    });
+    app.wait("tab-three");
+    app.ok(&Request::Select { tab: 1 });
+    assert_eq!(app.current(), 1);
+    let text = app.ok(&Request::Text { history: true });
+    assert!(!text.contains("tab-three"), "{text}");
+    app.act("new_window");
+    let tabs = app.tabs();
+    assert_eq!(windows(&tabs), [vec![1, 2, 3], vec![4]], "{tabs}");
+    assert_eq!(app.current(), 4);
+}
+
+#[test]
+fn tabs_are_chosen_by_next_previous_and_number() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.act("new_tab");
+    app.act("new_tab");
+    assert_eq!(app.current(), 3);
+    for (action, current) in [
+        ("previous_tab", 2),
+        ("next_tab", 3),
+        ("next_tab", 1),
+        ("previous_tab", 3),
+        ("go_to_tab_1", 1),
+        ("go_to_tab_3", 3),
+        ("go_to_tab_9", 3),
+    ] {
+        app.act(action);
+        assert_eq!(app.current(), current, "after {action}");
+        let tabs = app.tabs();
+        let shown = listed(&tabs).into_iter().find(|tab| tab.selected).unwrap();
+        assert_eq!(shown.tab, current, "{tabs}");
+    }
+}
+
+#[test]
+fn closing_tabs_in_any_order_leaves_the_shown_one_current() {
+    // The first tab's program ends when the test says so.
+    let mut app = App::start(
+        Some(SHELL),
+        &[
+            "/bin/sh",
+            "-c",
+            "while [ ! -e trigger ]; do sleep 0.05; done",
+        ],
+    );
+    app.act("new_tab");
+    app.act("new_tab");
+    app.act("new_window");
+    assert_eq!(windows(&app.tabs()), [vec![1, 2, 3], vec![4]]);
+
+    // The tab the user is in, in the middle.
+    app.ok(&Request::Select { tab: 2 });
+    app.act("close_tab");
+    let tabs = app.tabs();
+    assert_eq!(windows(&tabs), [vec![1, 3], vec![4]], "{tabs}");
+    let current = app.current();
+    let shown = listed(&tabs)
+        .into_iter()
+        .find(|tab| tab.window == listed(&tabs)[0].window && tab.selected)
+        .unwrap();
+    assert_eq!(current, shown.tab, "{tabs}");
+
+    // A tab in the background whose program ends.
+    app.ok(&Request::Select { tab: 3 });
+    std::fs::write(app.folder.join("trigger"), "").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while windows(&app.tabs()) != [vec![3], vec![4]] {
+        assert!(Instant::now() < deadline, "{}", app.tabs());
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.current(), 3);
+
+    // The last tab of a window.
+    app.ok(&Request::Select { tab: 4 });
+    app.act("close_tab");
+    assert_eq!(windows(&app.tabs()), [vec![3]]);
+    assert_eq!(app.current(), 3);
+
+    // The last of all.
+    let _ = app.ask(&Request::Action {
+        name: "close_tab".into(),
+    });
+    let status = app.ended_within(PATIENCE).expect("the app ended");
+    assert_eq!(status.code(), Some(0));
+    assert!(!app.stderr().contains("termy:"), "{}", app.stderr());
+}
+
+#[test]
+fn a_new_tab_starts_where_the_config_says() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    let home = app.folder.file_name().unwrap().to_str().unwrap().to_owned();
+    app.act("new_tab");
+    app.wait(PROMPT);
+    app.ok(&Request::Send {
+        text: "pwd\n".into(),
+    });
+    app.wait(&format!("{home}\\n"));
+
+    let current = format!("{SHELL}new_tab_directory = \"current\"\n");
+    let app = App::start(
+        Some(&current),
+        &["/bin/sh", "-c", "mkdir -p sub && cd sub && exec /bin/sh"],
+    );
+    let home = app.folder.file_name().unwrap().to_str().unwrap().to_owned();
+    app.wait(PROMPT);
+    app.act("new_tab");
+    app.wait(PROMPT);
+    app.ok(&Request::Send {
+        text: "pwd\n".into(),
+    });
+    app.wait(&format!("{home}/sub\\n"));
+}
+
+#[test]
+fn a_new_tabs_program_gets_nothing_of_the_app() {
+    // What `ls` lists for a program that has only its standard descriptors (ls opens
+    // two of its own).
+    let list = "ls /dev/fd | tr '\\n' ' '";
+    let baseline = Command::new("/bin/sh")
+        .args(["-c", list])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let baseline = String::from_utf8_lossy(&baseline.stdout).trim().to_string();
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.act("new_tab");
+    app.wait(PROMPT);
+    app.ok(&Request::Send {
+        text: format!("{list}; echo E''ND\n"),
+    });
+    let screen = app.wait("(?m)^([0-9]+ )+END$");
+    let listing = screen.lines().find(|line| line.ends_with(" END")).unwrap();
+    assert_eq!(listing.trim_end_matches("END").trim(), baseline);
+}
+
+#[test]
+fn the_window_menu_is_there() {
+    let app = App::start(None, &["/bin/sh", "-c", "sleep 30"]);
+    let window = app.window();
+    let menus: Vec<&str> = window["menus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap())
+        .collect();
+    assert!(menus.contains(&"Window: Minimize ⌘M"), "{menus:?}");
+}
+
+#[test]
+fn a_window_is_never_smaller_than_twenty_by_five() {
+    let app = App::start(None, &["/bin/sh", "-c", "sleep 30"]);
+    app.ok(&Request::Resize { cols: 5, rows: 2 });
+    let window = app.wait_for_window(|window| number(&window["cols"]) == 20);
+    assert_eq!(number(&window["rows"]), 5);
+}
+
+#[test]
+#[ignore = "shows a window for a moment: cargo test --all-features --test app -- --ignored --nocapture the_tabs_show"]
+fn the_tabs_show_in_one_window() {
+    let app = App::start_as("--inactive", Some(SHELL), &[], &["/bin/sh"]);
+    app.wait(PROMPT);
+    let bars = |app: &App| {
+        let (shot, drawn) = (app.folder.join("shot.png"), app.folder.join("drawn.png"));
+        thread::sleep(Duration::from_millis(400));
+        app.ok(&Request::Shot {
+            path: shot.to_str().unwrap().into(),
+        });
+        app.ok(&Request::Png {
+            path: drawn.to_str().unwrap().into(),
+        });
+        let (shot, drawn) = (read_png(&shot).unwrap(), read_png(&drawn).unwrap());
+        shot.height - drawn.height
+    };
+    let alone = bars(&app);
+    app.act("new_tab");
+    app.act("new_tab");
+    app.wait(PROMPT);
+    let tabbed = bars(&app);
+    assert!(
+        tabbed > alone + 10,
+        "the bars over the frame: {alone} alone, {tabbed} with tabs"
+    );
+}
+
+#[test]
+#[ignore = "a measurement, in release: cargo test --release --all-features --test app -- --ignored --nocapture in_time"]
+fn a_new_tab_is_drawn_in_time() {
+    let app = App::start_with(Some(SHELL), &[("TERMY_TRACE_STARTUP", "1")], &["/bin/sh"]);
+    app.wait(PROMPT);
+    for _ in 0..10 {
+        app.act("new_tab");
+    }
+    let said = app.wait_for_stderr("[new tab 11]");
+    let mut times: Vec<f64> = said
+        .lines()
+        .filter(|line| line.starts_with("[new tab "))
+        .map(|line| {
+            let ms = line
+                .split("] ")
+                .nth(1)
+                .unwrap()
+                .split(" ms")
+                .next()
+                .unwrap();
+            ms.trim().parse().unwrap()
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    assert_eq!(times.len(), 10, "{said}");
+    let median = (times[4] + times[5]) / 2.0;
+    eprintln!(
+        "new tab to its first frame: median {median:.1} ms, worst {:.1} ms",
+        times[9]
+    );
+    assert!(median < 50.0, "median {median:.1} ms");
 }

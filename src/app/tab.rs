@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use termy::input::{
     Action, Bindings, Clicks, Key, KeyAction, KeyInput, Mods, MouseButton, MouseInput, MouseKind,
     Wheel, WheelDelta, encode_key, encode_mouse, encode_paste,
 };
+use termy::links;
 use termy::platform;
 use termy::platform::Layer;
 use termy::pty::PtySize;
@@ -105,6 +107,8 @@ pub struct Tab {
     /// The titles the program set: the window's, and the tab's.
     title: Option<String>,
     tab_title: Option<String>,
+    /// The folder the shell said it is in (OSC 7), as it said it.
+    directory: Option<String>,
     /// What an input method is putting together.
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
@@ -180,6 +184,7 @@ impl Tab {
             frames: 0,
             title: None,
             tab_title: None,
+            directory: None,
             composing: None,
             taken: HashSet::new(),
             pointing: Pointing {
@@ -217,6 +222,9 @@ impl Tab {
         if let Some(tab_title) = mail.tab_title {
             self.tab_title = Some(tab_title).filter(|title| !title.is_empty());
             retitled = true;
+        }
+        if let Some(directory) = mail.working_directory {
+            self.directory = Some(directory);
         }
         Changes {
             title: retitled.then(|| clean_title(self.tab_title.as_deref(), self.title.as_deref())),
@@ -725,6 +733,17 @@ impl Tab {
 
     pub fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    /// The folder the program is in: where the shell said it is (OSC 7), else the
+    /// folder of its process.
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        let said = self.directory.as_deref().and_then(|said| {
+            links::file_url_path(said).or_else(|| said.starts_with('/').then(|| said.to_owned()))
+        });
+        said.map(PathBuf::from)
+            .filter(|folder| folder.is_dir())
+            .or_else(|| platform::process_directory(self.session.pid()))
     }
 
     /// The drawing area in pixels.

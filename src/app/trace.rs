@@ -1,6 +1,7 @@
 //! What the app says about itself when asked, on standard error: each step of its
-//! start with `TERMY_TRACE_STARTUP=1`, after the milliseconds since `main` began; and
-//! with `TERMY_TRACE_KEYS=1`, how long each key took to be on screen.
+//! start with `TERMY_TRACE_STARTUP=1`, after the milliseconds since `main` began, and
+//! how long each new tab took to its first frame; and with `TERMY_TRACE_KEYS=1`, how
+//! long each key took to be on screen.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -43,5 +44,16 @@ pub fn step(step: &str) {
     if let Some(clock) = CLOCK.get().filter(|clock| clock.on) {
         let ms = clock.started.elapsed().as_secs_f64() * 1000.0;
         eprintln!("[{ms:7.2} ms] {step}");
+    }
+}
+
+/// Says, when the trace is on, how long tab `number` took from the action that made
+/// it to its first frame.
+pub fn tab_drawn(number: u64, took: Duration) {
+    if CLOCK.get().is_some_and(|clock| clock.on) {
+        eprintln!(
+            "[new tab {number}] {:.1} ms to its first frame",
+            took.as_secs_f64() * 1000.0
+        );
     }
 }

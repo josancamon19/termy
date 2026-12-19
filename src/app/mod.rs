@@ -7,11 +7,10 @@ mod keymap;
 mod renderers;
 mod start;
 mod tab;
+mod tabs;
 mod trace;
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 use std::ptr::NonNull;
@@ -21,10 +20,15 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use termy::config::{self, Config, KeysConfig, OptionAsAlt};
+use objc2::rc::Retained;
+use objc2_app_kit::NSWindow;
+use termy::config::{self, Config, KeysConfig, NewTabDirectory, OptionAsAlt};
 use termy::input::{Action, Bindings, Mods, MouseButton, WheelDelta};
+use termy::platform::tabs as groups;
 use termy::platform::{self, Layer, Pasteboard};
-use termy::session::{EventSink, Mailbox};
+use termy::pty::PtySize;
+use termy::render::Renderer;
+use termy::session::{EventSink, Mailbox, Session, SessionOptions};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
@@ -33,7 +37,8 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersKeyState;
 use winit::platform::macos::{
-    ActivationPolicy, EventLoopBuilderExtMacOS, OptionAsAlt as AltKeys, WindowAttributesExtMacOS,
+    ActivationPolicy, ActiveEventLoopExtMacOS, EventLoopBuilderExtMacOS, OptionAsAlt as AltKeys,
+    WindowAttributesExtMacOS,
 };
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -43,9 +48,30 @@ use self::keymap::{KeyParts, key_input};
 use self::renderers::Renderers;
 use self::start::{Command, Started};
 use self::tab::{Frame, Pointer, REFRESH, Tab};
+use self::tabs::Tabs;
 
 /// The number of the first tab, which its mailbox wakes the app with.
 const FIRST: u64 = 1;
+
+/// The smallest grid a window can be made, in columns and rows.
+pub const MIN_GRID: (u16, u16) = (20, 5);
+
+/// What groups the app's windows as tabs: one name for all, so that a tab may be
+/// dragged from any window to any other.
+const TABBING: &str = "termy";
+
+/// How far right and down a new window is put from the one it was opened from, in
+/// points.
+const CASCADE: f64 = 22.0;
+
+/// Where a new tab goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The last tab of the window the user is in.
+    Tab,
+    /// A window of its own.
+    Window,
+}
 
 /// What wakes the event loop besides the system.
 pub enum UserEvent {
@@ -143,7 +169,7 @@ pub fn run() -> ExitCode {
     let _ = proxy.set(event_loop.create_proxy());
     #[cfg(feature = "automation")]
     if let Some(listener) = listener {
-        automation::serve(listener, log, event_loop.create_proxy());
+        automation::serve(listener, event_loop.create_proxy());
     }
 
     #[cfg(feature = "automation")]
@@ -157,8 +183,15 @@ pub fn run() -> ExitCode {
         config: Rc::new(config),
         config_path,
         bindings: Rc::new(bindings),
-        first: Some((mailbox, started)),
+        first: Some(First {
+            mailbox,
+            started,
+            #[cfg(feature = "automation")]
+            log,
+        }),
         tabs: Tabs::default(),
+        renderers: None,
+        proxy,
         hidden,
         inactive,
         pasteboard,
@@ -184,10 +217,13 @@ struct App {
     /// Where the config was read from.
     config_path: PathBuf,
     bindings: Rc<Bindings>,
-    /// The first tab's mailbox, and what the starter thread hands over, until the
-    /// first window is open.
-    first: Option<(Arc<Mailbox>, Receiver<Started>)>,
+    /// What the first tab is made of, until its window is open.
+    first: Option<First>,
     tabs: Tabs<WindowId, Open>,
+    /// What draws, made with the first window and shared by every tab.
+    renderers: Option<Rc<Renderers>>,
+    /// What wakes the event loop for a tab's news.
+    proxy: Arc<OnceLock<EventLoopProxy<UserEvent>>>,
     /// The window is never shown: for tests.
     hidden: bool,
     /// The window is shown, and the app is not made the active one.
@@ -209,29 +245,40 @@ struct App {
     socket: Option<PathBuf>,
 }
 
+/// What the first tab is made of: its mailbox, what the starter thread hands over,
+/// and the log the automation socket reads.
+struct First {
+    mailbox: Arc<Mailbox>,
+    started: Receiver<Started>,
+    #[cfg(feature = "automation")]
+    log: Arc<termy::control::EventLog>,
+}
+
 /// A window and the tab in it.
 struct Open {
     window: Window,
     tab: Tab,
+    /// The window as AppKit has it: what its tab group is asked about.
+    ns_window: Retained<NSWindow>,
     /// The shape the pointer was given last.
     shape: Option<Pointer>,
+    /// When the action that made the tab came, until its first frame is drawn.
+    made: Option<Instant>,
+    /// What the tab's session reported, for the automation socket.
+    #[cfg(feature = "automation")]
+    log: Arc<termy::control::EventLog>,
 }
 
 impl App {
     /// Opens the first window, once the starter thread has handed over the program
     /// and what draws: the window is shown with its first frame drawn.
-    fn open(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        mailbox: Arc<Mailbox>,
-        started: Receiver<Started>,
-    ) -> Result<(), String> {
-        let session = match started.recv() {
+    fn open(&mut self, event_loop: &ActiveEventLoop, first: First) -> Result<(), String> {
+        let session = match first.started.recv() {
             Ok(Started::Session(session)) => session,
             Ok(Started::Failed(error)) => return Err(error),
             _ => return Err("the program was not started".into()),
         };
-        let (renderer, scale, warning) = match started.recv() {
+        let (renderer, scale, warning) = match first.started.recv() {
             Ok(Started::Renderer(renderer, scale, warning)) => (renderer, scale, warning),
             Ok(Started::Failed(error)) => return Err(error),
             _ => return Err("there is nothing to draw with".into()),
@@ -242,42 +289,25 @@ impl App {
         let config = Rc::clone(&self.config);
         let (width, height) =
             renderer.size_for(config.window.columns.into(), config.window.rows.into());
-        let cell = renderer.geometry().cell;
-        let mut attributes = Window::default_attributes()
-            .with_title("termy")
-            .with_inner_size(PhysicalSize::new(width, height))
-            .with_resize_increments(PhysicalSize::new(cell.0, cell.1))
-            .with_visible(false)
-            .with_option_as_alt(alt_keys(config.keys.option_as_alt));
-        if self.hidden || self.inactive {
-            attributes = attributes.with_active(false);
-        }
-        let window = event_loop
-            .create_window(attributes)
-            .map_err(|error| format!("cannot open a window: {error}"))?;
+        let (window, ns_window, layer) = self.window_for(
+            event_loop,
+            &renderer,
+            PhysicalSize::new(width, height),
+            None,
+        )?;
         trace::step("window");
-        window.set_ime_allowed(true);
-        let view = view_of(&window).ok_or("the window has no view")?;
-        let window_scale = window.scale_factor();
-        let inner = window.inner_size();
-        let size = (inner.width, inner.height);
-        let layer = Layer::new(renderer.device(), size, window_scale);
-        // SAFETY: the view of a window that is open, on the main thread.
-        unsafe {
-            layer.attach(view);
-            platform::set_window_background(view, config.colors.background);
-        }
         let renderers = Rc::new(Renderers::new(Rc::clone(&config), *renderer, scale));
-        let bindings = Rc::clone(&self.bindings);
+        self.renderers = Some(Rc::clone(&renderers));
+        let inner = window.inner_size();
         let mut tab = Tab::new(
             session,
-            mailbox,
+            first.mailbox,
             renderers,
-            bindings,
+            Rc::clone(&self.bindings),
             config,
             layer,
-            size,
-            window_scale,
+            (inner.width, inner.height),
+            window.scale_factor(),
         )?;
         tab.set_refresh(refresh(&window));
         // What the session said before there was a window to say it to.
@@ -294,19 +324,246 @@ impl App {
             window.set_visible(true);
         }
         let id = window.id();
-        self.tabs.insert(
-            FIRST,
+        let number = self.tabs.insert(
             id,
             Open {
                 window,
                 tab,
+                ns_window,
                 shape: None,
+                made: None,
+                #[cfg(feature = "automation")]
+                log: first.log,
             },
         );
+        debug_assert_eq!(number, FIRST);
+        self.tabs.set_current(id);
         if changes.close {
             self.close(event_loop, id);
         }
         Ok(())
+    }
+
+    /// A window for a tab, not shown yet, of `size` pixels (inside), with the layer
+    /// it shows: at `position` (its top left on the screen) when given.
+    fn window_for(
+        &self,
+        event_loop: &ActiveEventLoop,
+        renderer: &Renderer,
+        size: PhysicalSize<u32>,
+        position: Option<PhysicalPosition<i32>>,
+    ) -> Result<(Window, Retained<NSWindow>, Layer), String> {
+        let cell = renderer.geometry().cell;
+        let (least_width, least_height) = renderer.size_for(MIN_GRID.0.into(), MIN_GRID.1.into());
+        let mut attributes = Window::default_attributes()
+            .with_title("termy")
+            .with_inner_size(size)
+            .with_min_inner_size(PhysicalSize::new(least_width, least_height))
+            .with_resize_increments(PhysicalSize::new(cell.0, cell.1))
+            .with_visible(false)
+            .with_option_as_alt(alt_keys(self.config.keys.option_as_alt))
+            .with_tabbing_identifier(TABBING);
+        if let Some(position) = position {
+            attributes = attributes.with_position(position);
+        }
+        if self.hidden || self.inactive {
+            attributes = attributes.with_active(false);
+        }
+        let window = event_loop
+            .create_window(attributes)
+            .map_err(|error| format!("cannot open a window: {error}"))?;
+        window.set_ime_allowed(true);
+        let view = view_of(&window).ok_or("the window has no view")?;
+        let inner = window.inner_size();
+        let layer = Layer::new(
+            renderer.device(),
+            (inner.width, inner.height),
+            window.scale_factor(),
+        );
+        // SAFETY: the view of a window that is open, on the main thread.
+        let ns_window = unsafe {
+            layer.attach(view);
+            platform::set_window_background(view, self.config.colors.background);
+            groups::window_of(view)
+        };
+        let ns_window = ns_window.ok_or("the window's view is in no window")?;
+        Ok((window, ns_window, layer))
+    }
+
+    /// Opens a tab running the config's shell: the last tab of the window the user
+    /// is in, or a window of its own. It becomes the tab the user is in.
+    fn open_tab(&mut self, event_loop: &ActiveEventLoop, place: Place) -> Result<WindowId, String> {
+        let asked = Instant::now();
+        let renderers = self.renderers.clone().ok_or("there is no window yet")?;
+        let config = Rc::clone(&self.config);
+        let from = self.tabs.current().and_then(|id| self.tabs.get(&id));
+        let scale = from.map_or_else(platform::main_display_scale, |open| {
+            open.window.scale_factor()
+        });
+        let group = from.map(|open| Retained::clone(&open.ns_window));
+        let renderer = renderers.get(config.font.size, scale)?;
+        let size = match (place, from) {
+            (Place::Tab, Some(open)) => open.window.inner_size(),
+            _ => {
+                let (width, height) = renderer
+                    .borrow()
+                    .size_for(config.window.columns.into(), config.window.rows.into());
+                PhysicalSize::new(width, height)
+            }
+        };
+        let position = match (place, from) {
+            (Place::Window, Some(open)) => open.window.outer_position().ok().map(|at| {
+                let step = (CASCADE * scale).round() as i32;
+                PhysicalPosition::new(at.x + step, at.y + step)
+            }),
+            _ => None,
+        };
+        let folder = match config.shell.new_tab_directory {
+            NewTabDirectory::Home => home(),
+            NewTabDirectory::Current => from
+                .and_then(|open| open.tab.working_directory())
+                .or_else(home),
+        };
+        let (window, ns_window, layer) =
+            self.window_for(event_loop, &renderer.borrow(), size, position)?;
+        drop(renderer);
+
+        // The program, told the grid of the window.
+        let number = self.tabs.next_number();
+        let mailbox = Arc::new(Mailbox::new(wake(&self.proxy, number)));
+        #[cfg(feature = "automation")]
+        let log = Arc::new(termy::control::EventLog::default());
+        let mut sink: Arc<dyn EventSink> = Arc::clone(&mailbox) as Arc<dyn EventSink>;
+        let mut capture = 0;
+        #[cfg(feature = "automation")]
+        if self.socket.is_some() {
+            sink = Arc::new(automation::Both {
+                mailbox: Arc::clone(&mailbox),
+                log: Arc::clone(&log),
+            });
+            capture = automation::CAPTURE;
+        }
+        #[cfg(not(feature = "automation"))]
+        let _ = (&mut sink, &mut capture);
+        let inner = window.inner_size();
+        let geometry = renderers
+            .get(config.font.size, window.scale_factor())?
+            .borrow()
+            .geometry();
+        let (cols, rows) = geometry.grid_for(inner.width, inner.height);
+        let pixels = |size: u32| u16::try_from(size).unwrap_or(u16::MAX);
+        let grid = PtySize {
+            cols,
+            rows,
+            cell_width: pixels(geometry.cell.0),
+            cell_height: pixels(geometry.cell.1),
+        };
+        let mut options = SessionOptions::for_window(&config, grid, folder, None);
+        options.capture_raw = capture;
+        let name = options.spawn.program.clone();
+        let session = Session::spawn(options, sink)
+            .map(Arc::new)
+            .map_err(|error| format!("cannot start {name}: {error}"))?;
+
+        let mut tab = Tab::new(
+            session,
+            mailbox,
+            renderers,
+            Rc::clone(&self.bindings),
+            config,
+            layer,
+            (inner.width, inner.height),
+            window.scale_factor(),
+        )?;
+        tab.set_refresh(refresh(&window));
+        let changes = tab.mail();
+        if let Some(title) = &changes.title {
+            window.set_title(title);
+        }
+        let drawn = tab.frame(Instant::now()) == Frame::Drawn;
+        if let (Place::Tab, Some(group)) = (place, &group) {
+            groups::add_tab(group, &ns_window);
+        }
+        groups::select_tab(&ns_window);
+        if !self.hidden {
+            window.set_visible(true);
+            groups::show(&ns_window);
+        }
+        let id = window.id();
+        let made = (!drawn).then_some(asked);
+        let number = self.tabs.insert(
+            id,
+            Open {
+                window,
+                tab,
+                ns_window,
+                shape: None,
+                made,
+                #[cfg(feature = "automation")]
+                log,
+            },
+        );
+        if drawn {
+            trace::tab_drawn(number, asked.elapsed());
+            self.said_drawn();
+        }
+        self.tabs.set_current(id);
+        if changes.close {
+            self.close(event_loop, id);
+        }
+        Ok(id)
+    }
+
+    /// Makes tab `id` the one the user is in, shown in its window, which gets the
+    /// keyboard when the app shows windows.
+    fn select(&mut self, id: WindowId) {
+        let Some(open) = self.tabs.get(&id) else {
+            return;
+        };
+        groups::select_tab(&open.ns_window);
+        if !self.hidden {
+            groups::show(&open.ns_window);
+        }
+        self.tabs.set_current(id);
+    }
+
+    /// The tabs of the window that holds tab `id`, as its tab bar orders them.
+    fn group_of(&self, id: WindowId) -> Vec<WindowId> {
+        let Some(open) = self.tabs.get(&id) else {
+            return Vec::new();
+        };
+        groups::tabs_of(&open.ns_window)
+            .iter()
+            .filter_map(|window| self.id_of(window))
+            .collect()
+    }
+
+    /// The tab whose window AppKit has as `window`.
+    fn id_of(&self, window: &NSWindow) -> Option<WindowId> {
+        self.tabs.keys().into_iter().find(|id| {
+            self.tabs
+                .get(id)
+                .is_some_and(|open| std::ptr::eq(&*open.ns_window, window))
+        })
+    }
+
+    /// Selects the tab `by` places after tab `from` in its window, going round.
+    fn step(&mut self, from: WindowId, by: isize) {
+        let group = self.group_of(from);
+        let Some(at) = group.iter().position(|id| *id == from) else {
+            return;
+        };
+        let count = group.len() as isize;
+        let to = (at as isize + by).rem_euclid(count) as usize;
+        self.select(group[to]);
+    }
+
+    /// Selects the `nth` tab (from 1) of tab `from`'s window, if it has one.
+    fn go_to(&mut self, from: WindowId, nth: u8) {
+        let group = self.group_of(from);
+        if let Some(id) = usize::from(nth).checked_sub(1).and_then(|at| group.get(at)) {
+            self.select(*id);
+        }
     }
 
     /// Takes a tab's news.
@@ -333,6 +590,15 @@ impl App {
     /// Closes a window, and hangs up on its program; with no window left the app
     /// ends. Closing a window that is gone is nothing.
     fn close(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let Some(open) = self.tabs.get(&id) else {
+            return;
+        };
+        let was_current = self.tabs.current() == Some(id);
+        // The other tabs of its window: AppKit shows one of them once it is gone.
+        let others: Vec<Retained<NSWindow>> = groups::tabs_of(&open.ns_window)
+            .into_iter()
+            .filter(|window| !std::ptr::eq(&**window, &*open.ns_window))
+            .collect();
         let Some(open) = self.tabs.remove(&id) else {
             return;
         };
@@ -345,6 +611,16 @@ impl App {
             .spawn(move || drop(session));
         if self.tabs.is_empty() {
             event_loop.exit();
+            return;
+        }
+        if was_current {
+            let shown = others
+                .first()
+                .map(|window| groups::selected_tab(window))
+                .and_then(|window| self.id_of(&window));
+            if let Some(next) = shown.or_else(|| self.tabs.keys().last().copied()) {
+                self.tabs.set_current(next);
+            }
         }
     }
 
@@ -367,19 +643,29 @@ impl App {
         }
     }
 
-    /// Does what a shortcut's action asks: the tab's actions in the tab, the rest
-    /// here. Tabs and windows of their own are for the next version: those actions
-    /// do nothing.
-    fn perform(&mut self, event_loop: &ActiveEventLoop, action: Action) -> Result<(), String> {
+    /// Does what a shortcut's action asks, for the tab of window `id`: the tab's
+    /// actions in the tab, the rest here.
+    fn perform(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        action: Action,
+    ) -> Result<(), String> {
         let hidden = self.hidden;
-        let Some(open) = self.tabs.first_mut() else {
-            return Err("there is no window".into());
+        let Some(open) = self.tabs.get_mut(&id) else {
+            return Err("there is no such window".into());
         };
         if open.tab.perform(&action) {
-            // A new font size: the window grows and shrinks by its cells.
-            let (width, height) = open.tab.geometry().cell;
+            // A new font size: the window grows and shrinks by its cells, and is
+            // never smaller than its smallest grid.
+            let geometry = open.tab.geometry();
+            let (width, height) = geometry.cell;
             open.window
                 .set_resize_increments(Some(PhysicalSize::new(width, height)));
+            let (least_width, least_height) =
+                geometry.size_for(MIN_GRID.0.into(), MIN_GRID.1.into());
+            open.window
+                .set_min_inner_size(Some(PhysicalSize::new(least_width, least_height)));
             return Ok(());
         }
         match action {
@@ -396,15 +682,18 @@ impl App {
                     .set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
             }
             Action::OpenConfig => self.open_config()?,
-            Action::CloseTab => {
-                let id = open.window.id();
-                self.close(event_loop, id);
+            Action::CloseTab => self.close(event_loop, id),
+            Action::NewTab | Action::NewWindow => {
+                let place = match action {
+                    Action::NewTab => Place::Tab,
+                    _ => Place::Window,
+                };
+                self.tabs.set_current(id);
+                self.open_tab(event_loop, place)?;
             }
-            Action::NewWindow
-            | Action::NewTab
-            | Action::NextTab
-            | Action::PreviousTab
-            | Action::GoToTab(_) => {}
+            Action::NextTab => self.step(id, 1),
+            Action::PreviousTab => self.step(id, -1),
+            Action::GoToTab(nth) => self.go_to(id, nth),
             action => return Err(format!("\"{}\" is not done here", action.name())),
         }
         Ok(())
@@ -475,7 +764,7 @@ impl App {
                 }
                 automation::Reply::Done(Ok(self.pasteboard.text().unwrap_or_default()))
             }
-            Request::Paste { text } => match self.tabs.first_mut() {
+            Request::Paste { text } => match self.tabs.current_mut() {
                 Some(open) => {
                     open.tab.paste(text);
                     automation::Reply::Done(Ok(String::new()))
@@ -484,18 +773,40 @@ impl App {
             },
             Request::Action { name } => {
                 let action = Action::named(name).ok_or(format!("there is no action \"{name}\""));
-                let done = action.and_then(|action| self.perform(event_loop, action));
+                let current = self
+                    .tabs
+                    .current()
+                    .ok_or("there is no window yet".to_string());
+                let done = action.and_then(|action| self.perform(event_loop, current?, action));
                 automation::Reply::Done(done.map(|()| String::new()))
             }
-            request => match self.tabs.first_mut() {
-                Some(open) => {
-                    // SAFETY: the view of a window that is open, on the main thread.
-                    let background = view_of(&open.window)
-                        .and_then(|view| unsafe { platform::window_background(view) });
-                    automation::answer(&open.window, &mut open.tab, background, request)
+            Request::Tabs => automation::Reply::Done(Ok(self.tabs_json().to_string())),
+            Request::Select { tab } => match self.tabs.find(*tab) {
+                Some(id) => {
+                    self.select(id);
+                    automation::Reply::Done(Ok(String::new()))
                 }
-                None => automation::Reply::Done(Err("there is no window yet".into())),
+                None => automation::Reply::Done(Err(format!("there is no tab {tab}"))),
             },
+            request => {
+                let current = self.tabs.current();
+                let number = current.and_then(|id| self.tabs.number(&id));
+                match (current.and_then(|id| self.tabs.get_mut(&id)), number) {
+                    (Some(open), Some(number)) => {
+                        // SAFETY: the view of a window that is open, on the main thread.
+                        let background = view_of(&open.window)
+                            .and_then(|view| unsafe { platform::window_background(view) });
+                        let asked = automation::Asked {
+                            window: &open.window,
+                            tab: &mut open.tab,
+                            number,
+                            log: &open.log,
+                        };
+                        automation::answer(asked, background, request)
+                    }
+                    _ => automation::Reply::Done(Err("there is no window yet".into())),
+                }
+            }
         };
         let _ = call.reply.send(reply);
     }
@@ -507,12 +818,47 @@ impl App {
         for chord in chords {
             let (mods, key) = termy::input::parse_chord(chord)?;
             let input = termy::input::KeyInput::press(key, mods);
-            let open = self.tabs.first_mut().ok_or("there is no window yet")?;
+            let id = self.tabs.current().ok_or("there is no window yet")?;
+            let open = self.tabs.get_mut(&id).ok_or("there is no window yet")?;
             if let Some(action) = open.tab.key(input) {
-                self.perform(event_loop, action)?;
+                self.perform(event_loop, id, action)?;
             }
         }
         Ok(String::new())
+    }
+
+    /// The tabs window by window, as their tab bars order them, and the Dock badge.
+    #[cfg(feature = "automation")]
+    fn tabs_json(&self) -> serde_json::Value {
+        let current = self.tabs.current();
+        let mut listed = Vec::new();
+        let mut seen: Vec<WindowId> = Vec::new();
+        let mut windows = 0;
+        for id in self.tabs.keys() {
+            if seen.contains(&id) {
+                continue;
+            }
+            windows += 1;
+            for member in self.group_of(id) {
+                seen.push(member);
+                let (Some(open), Some(number)) =
+                    (self.tabs.get(&member), self.tabs.number(&member))
+                else {
+                    continue;
+                };
+                let shown = groups::selected_tab(&open.ns_window);
+                listed.push(serde_json::json!({
+                    "tab": number,
+                    "window": windows,
+                    "title": open.window.title(),
+                    "selected": std::ptr::eq(&*shown, &*open.ns_window),
+                    "focused": open.tab.focused(),
+                    "current": current == Some(member),
+                    "marked": false,
+                }));
+            }
+        }
+        serde_json::json!({ "tabs": listed, "badge": platform::badge() })
     }
 
     /// After the event loop: every program left is hung up, and nothing is waited
@@ -533,11 +879,14 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let Some((mailbox, started)) = self.first.take() else {
+        let Some(first) = self.first.take() else {
             return;
         };
         trace::step("resumed");
-        if let Err(error) = self.open(event_loop, mailbox, started) {
+        // Tabs are made by the app alone: a window shown is not made a tab of another.
+        event_loop.set_allows_automatic_window_tabbing(false);
+        platform::install_window_menu();
+        if let Err(error) = self.open(event_loop, first) {
             eprintln!("termy: {error}");
             self.code = 1;
             event_loop.exit();
@@ -562,6 +911,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
             self.modifiers(modifiers);
             return;
+        }
+        if let WindowEvent::Focused(true) = event {
+            self.tabs.set_current(id);
         }
         let hidden = self.hidden;
         let (mods, option_is_alt) = (self.mods, self.option_is_alt());
@@ -588,7 +940,7 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let action = key_input(&parts, mods).and_then(|input| open.tab.key(input));
                 if let Some(action) = action {
-                    if let Err(error) = self.perform(event_loop, action) {
+                    if let Err(error) = self.perform(event_loop, id, action) {
                         eprintln!("termy: {error}");
                     }
                 }
@@ -656,7 +1008,11 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut drawn = false;
-        for open in self.tabs.values_mut() {
+        for id in self.tabs.keys() {
+            let number = self.tabs.number(&id);
+            let Some(open) = self.tabs.get_mut(&id) else {
+                continue;
+            };
             // A selection dragged past an edge scrolls on its own; a blinking cursor
             // blinks.
             for at in [open.tab.drag_tick(now), open.tab.blink(now)]
@@ -668,6 +1024,9 @@ impl ApplicationHandler<UserEvent> for App {
             let mut frame = open.tab.frame(now);
             if frame == Frame::Drawn {
                 drawn = true;
+                if let (Some(made), Some(number)) = (open.made.take(), number) {
+                    trace::tab_drawn(number, made.elapsed());
+                }
                 // And when the next is due, if this one left something out.
                 frame = open.tab.frame(now);
             }
@@ -679,67 +1038,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.said_drawn();
         }
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-    }
-}
-
-/// The open tabs, each in a window of its own, by the window's key; and the key of
-/// each tab by its number, which its mailbox wakes the app with.
-struct Tabs<K, T> {
-    by_key: HashMap<K, T>,
-    keys: HashMap<u64, K>,
-}
-
-impl<K, T> Default for Tabs<K, T> {
-    fn default() -> Self {
-        Tabs {
-            by_key: HashMap::new(),
-            keys: HashMap::new(),
-        }
-    }
-}
-
-impl<K: Copy + Eq + Hash, T> Tabs<K, T> {
-    fn insert(&mut self, number: u64, key: K, tab: T) {
-        self.keys.insert(number, key);
-        self.by_key.insert(key, tab);
-    }
-
-    /// Takes a tab out. One that is gone already is nothing.
-    fn remove(&mut self, key: &K) -> Option<T> {
-        let tab = self.by_key.remove(key)?;
-        self.keys.retain(|_, kept| kept != key);
-        Some(tab)
-    }
-
-    /// The key of the tab with this number, while it is open.
-    fn find(&self, number: u64) -> Option<K> {
-        self.keys.get(&number).copied()
-    }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut T> {
-        self.by_key.get_mut(key)
-    }
-
-    /// The tab the user is in: in this version there is one.
-    fn first_mut(&mut self) -> Option<&mut T> {
-        self.by_key.values_mut().next()
-    }
-
-    fn values(&self) -> impl Iterator<Item = &T> {
-        self.by_key.values()
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.by_key.values_mut()
-    }
-
-    #[cfg(feature = "automation")]
-    fn keys(&self) -> Vec<K> {
-        self.by_key.keys().copied().collect()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.by_key.is_empty()
     }
 }
 
@@ -863,22 +1161,5 @@ mod tests {
         assert_eq!(command.get_program(), "/usr/bin/open");
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["-t", "/somewhere/termy/config.toml"]);
-    }
-
-    #[test]
-    fn closing_twice_is_closing_once() {
-        let mut tabs: Tabs<char, &str> = Tabs::default();
-        tabs.insert(1, 'a', "first");
-        tabs.insert(2, 'b', "second");
-        assert_eq!(tabs.find(1), Some('a'));
-        assert_eq!(tabs.remove(&'a'), Some("first"));
-        // Closed again: nothing happens, and the other is left.
-        assert_eq!(tabs.remove(&'a'), None);
-        assert!(!tabs.is_empty());
-        // News for the tab that is gone finds no window.
-        assert_eq!(tabs.find(1), None);
-        assert_eq!(tabs.find(2), Some('b'));
-        assert_eq!(tabs.remove(&'b'), Some("second"));
-        assert!(tabs.is_empty());
     }
 }

@@ -69,6 +69,8 @@ Only the Termy app answers these (a build with the automation feature):
                                     positive, down when it is negative
   termy-probe shot FILE             save what the window server shows of the window,
                                     as a PNG file
+  termy-probe tabs                  list the tabs, window by window
+  termy-probe select TAB            make tab TAB (its number) the one the user is in
 
 Every command takes --socket PATH; without it the socket is $TERMY_PROBE_SOCKET.
 An argument that starts with -- goes after a single \"--\".
@@ -319,7 +321,7 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
         "wheel" => (&["socket", "mods"], &[]),
         "clipboard" => (&["socket", "set"], &[]),
         "send" | "send-hex" | "key" | "paste" | "focus" | "resize" | "modes" | "status" | "png"
-        | "kill" | "window" | "action" | "shot" => (&["socket"], &[]),
+        | "kill" | "window" | "action" | "shot" | "tabs" | "select" => (&["socket"], &[]),
         _ => return Err(format!("unknown command \"{command}\"")),
     };
     let mut parsed = Parsed::of(args, valued, flags)?;
@@ -397,6 +399,14 @@ fn client_request(command: &str, args: &[String]) -> Result<(PathBuf, Request), 
             path: absolute(file)?,
         },
         ("shot", _) => return wrong("one argument, the file to write"),
+        ("tabs", []) => Request::Tabs,
+        ("tabs", _) => return wrong("no arguments"),
+        ("select", [tab]) => Request::Select {
+            tab: tab
+                .parse()
+                .map_err(|_| format!("\"{tab}\" is not the number of a tab"))?,
+        },
+        ("select", _) => return wrong("one argument, the number of a tab"),
         ("kill", []) => Request::Kill,
         ("window", []) => Request::Window,
         ("ns-key", [code, chars, plain]) => Request::NsKey {

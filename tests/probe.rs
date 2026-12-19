@@ -1536,7 +1536,7 @@ fn a_font_that_is_not_installed_is_said_and_the_probe_goes_on_with_another() {
 }
 
 /// The requests only the app answers, each with its name on the wire.
-fn the_apps_requests() -> [(Request, &'static str); 6] {
+fn the_apps_requests() -> [(Request, &'static str); 8] {
     [
         (Request::Window, "window"),
         (
@@ -1577,6 +1577,8 @@ fn the_apps_requests() -> [(Request, &'static str); 6] {
             },
             "shot",
         ),
+        (Request::Tabs, "tabs"),
+        (Request::Select { tab: 2 }, "select"),
     ]
 }
 
@@ -1905,6 +1907,8 @@ fn the_command_line_sends_the_apps_requests() {
                 path: "/tmp/termy-shot.png".into(),
             },
         ),
+        (vec!["tabs"], Request::Tabs),
+        (vec!["select", "2"], Request::Select { tab: 2 }),
     ] {
         let serving = Arc::clone(&listener);
         let app = std::thread::spawn(move || serving.serve(|_| Ok("done".into())).unwrap());
@@ -1945,6 +1949,9 @@ fn the_apps_commands_are_explained_when_misused() {
         &["mouse", "left", "press", "1", "1", "--side", "middle"],
         &["shot"],
         &["shot", "a.png", "b.png"],
+        &["tabs", "more"],
+        &["select"],
+        &["select", "two"],
     ] {
         let misused = cli(args, Some(&sock));
         assert_eq!(misused.status.code(), Some(2), "{args:?}");
@@ -1963,8 +1970,27 @@ fn the_apps_commands_are_explained_when_misused() {
         "termy-probe clipboard",
         "termy-probe wheel",
         "termy-probe shot",
+        "termy-probe tabs",
+        "termy-probe select",
         "--side",
     ] {
         assert!(help.contains(named), "{named}: {help}");
     }
+}
+
+#[test]
+fn tabs_and_select_go_over_the_wire() {
+    for (asked, json) in [
+        (Request::Tabs, r#"{"cmd":"tabs"}"#),
+        (Request::Select { tab: 2 }, r#"{"cmd":"select","tab":2}"#),
+    ] {
+        let written = serde_json::to_value(&asked).unwrap();
+        assert_eq!(
+            written,
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+        let read: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(read, asked);
+    }
+    assert!(serde_json::from_str::<Request>(r#"{"cmd":"select"}"#).is_err());
 }

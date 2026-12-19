@@ -121,6 +121,7 @@ impl Pty {
         }
 
         finish_notification_setup();
+        keep_descriptors_from_children();
         let child = command.spawn().map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -135,6 +136,53 @@ impl Pty {
             master: Arc::new(master),
             child,
         })
+    }
+}
+
+/// Marks every descriptor of this process from 3 up close-on-exec, so that the
+/// program started next gets none of them: AppKit, Metal and other libraries leave
+/// some without the flag, and a forked child keeps whatever has none. Descriptors are
+/// listed with the kernel rather than tried one by one up to the limit.
+fn keep_descriptors_from_children() {
+    let one = std::mem::size_of::<libc::proc_fdinfo>();
+    // SAFETY: getpid cannot fail.
+    let pid = unsafe { libc::getpid() };
+    // SAFETY: with no buffer, the call says how many bytes the list takes.
+    let needed =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    let Ok(needed) = usize::try_from(needed) else {
+        return;
+    };
+    // Room for some opened meanwhile.
+    let room = needed / one + 16;
+    let mut listed: Vec<libc::proc_fdinfo> = Vec::with_capacity(room);
+    let Ok(bytes) = c_int::try_from(room * one) else {
+        return;
+    };
+    // SAFETY: the buffer has room for `bytes` bytes, and the kernel fills at most that.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            listed.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    let Ok(filled) = usize::try_from(filled) else {
+        return;
+    };
+    // SAFETY: the kernel filled this many whole entries.
+    unsafe { listed.set_len((filled / one).min(room)) };
+    for fd in listed.iter().map(|info| info.proc_fd).filter(|&fd| fd >= 3) {
+        // SAFETY: reads and sets the flags of a descriptor; one closed meanwhile only
+        // fails.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
     }
 }
 
@@ -1016,6 +1064,43 @@ mod tests {
             "on a terminal the child sees {:?}, otherwise {:?}",
             last.0, last.1
         );
+    }
+
+    #[test]
+    fn descriptors_without_close_on_exec_stay_with_us() {
+        // In a process of its own: while such a descriptor is open, any program
+        // another test starts would get it.
+        let scenario = "pty::tests::scenario_a_descriptor_without_close_on_exec";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", scenario, "--ignored"])
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a process of its own by descriptors_without_close_on_exec_stay_with_us"]
+    fn scenario_a_descriptor_without_close_on_exec() {
+        // As AppKit and Metal leave some: a descriptor without the flag, far from
+        // the ones a child opens for itself.
+        let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(null >= 0);
+        let far = unsafe { libc::fcntl(null, libc::F_DUPFD, 100) };
+        assert!(far >= 100);
+        let seen = read_all(&sh("ls /dev/fd | tr '\\n' ' '"), 5);
+        let listed: Vec<&str> = seen.split_whitespace().collect();
+        assert!(
+            !listed.contains(&far.to_string().as_str()),
+            "the program got {far}: {seen}"
+        );
+        unsafe {
+            libc::close(far);
+            libc::close(null);
+        }
     }
 
     #[test]

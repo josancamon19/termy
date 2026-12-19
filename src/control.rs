@@ -177,6 +177,14 @@ pub enum Request {
     Shot {
         path: String,
     },
+    /// List the tabs, window by window, as their tab bars order them, and the Dock
+    /// badge. Only the app answers it.
+    Tabs,
+    /// Make the tab with this number the one the user is in, shown in its window.
+    /// Only the app answers it.
+    Select {
+        tab: u64,
+    },
 }
 
 impl Request {
@@ -205,6 +213,8 @@ impl Request {
             Request::Clipboard { .. } => "clipboard",
             Request::Wheel { .. } => "wheel",
             Request::Shot { .. } => "shot",
+            Request::Tabs => "tabs",
+            Request::Select { .. } => "select",
         }
     }
 }
@@ -412,7 +422,9 @@ pub fn answer_session(
         | Request::Action { .. }
         | Request::Clipboard { .. }
         | Request::Wheel { .. }
-        | Request::Shot { .. } => return None,
+        | Request::Shot { .. }
+        | Request::Tabs
+        | Request::Select { .. } => return None,
     };
     Some(answer)
 }
@@ -670,7 +682,9 @@ impl Probe {
             | Request::Action { .. }
             | Request::Clipboard { .. }
             | Request::Wheel { .. }
-            | Request::Shot { .. } => Err(format!("only the app answers \"{}\"", request.name())),
+            | Request::Shot { .. }
+            | Request::Tabs
+            | Request::Select { .. } => Err(format!("only the app answers \"{}\"", request.name())),
             // Answered above.
             Request::Send { .. }
             | Request::SendHex { .. }
