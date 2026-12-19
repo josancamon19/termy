@@ -3,10 +3,13 @@
 //! The file is TOML. Every table and key is optional; whatever a file does not name keeps
 //! its default. Unknown keys are errors, so a typo is reported instead of ignored.
 
+pub mod watch;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+pub use watch::Watcher;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
