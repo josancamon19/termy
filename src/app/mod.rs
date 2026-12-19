@@ -200,6 +200,7 @@ pub fn run() -> ExitCode {
         renderers: None,
         proxy,
         message,
+        badge: 0,
         watcher: None,
         hidden,
         inactive,
@@ -235,6 +236,8 @@ struct App {
     proxy: Arc<OnceLock<EventLoopProxy<UserEvent>>>,
     /// What every window says on its bottom row: what is wrong with the config.
     message: Option<String>,
+    /// The number on the Dock badge: the marked tabs.
+    badge: usize,
     /// Watches the config file for saves, once the first window is open.
     watcher: Option<Watcher>,
     /// The window is never shown: for tests.
@@ -353,6 +356,9 @@ impl App {
         );
         debug_assert_eq!(number, FIRST);
         self.tabs.set_current(id);
+        if changes.attention {
+            self.attend(id);
+        }
         self.watch();
         if changes.close {
             self.close(event_loop, id);
@@ -455,7 +461,10 @@ impl App {
                 // SAFETY: the view of a window that is open, on the main thread.
                 unsafe { platform::set_window_background(view, config.colors.background) };
             }
+            // The marker may have been turned on or off.
+            open.window.set_title(&open.tab.title());
         }
+        self.count_marked();
         warning
     }
 
@@ -634,6 +643,9 @@ impl App {
             self.said_drawn();
         }
         self.tabs.set_current(id);
+        if changes.attention {
+            self.attend(id);
+        }
         if changes.close {
             self.close(event_loop, id);
         }
@@ -708,8 +720,58 @@ impl App {
         let focused = open.tab.focused();
         self.clipboard(&changes, focused);
         self.wrote |= changes.redraw;
+        if changes.attention {
+            self.attend(id);
+        }
         if changes.close {
             self.close(event_loop, id);
+        }
+    }
+
+    /// The program of tab `id` asked for the user: the tab is marked unless it has
+    /// the keyboard, or the config wants neither the marker nor the badge.
+    fn attend(&mut self, id: WindowId) {
+        let attention = &self.config.attention;
+        let wanted = attention.tab_marker || attention.dock_badge;
+        let focused = self.tabs.get(&id).is_some_and(|open| open.tab.focused());
+        if wanted && !focused {
+            self.mark(id, true);
+        }
+    }
+
+    /// Marks tab `id`, or not, and puts the count of marked tabs on the Dock.
+    fn mark(&mut self, id: WindowId, marked: bool) {
+        if let Some(open) = self.tabs.get_mut(&id) {
+            if let Some(title) = open.tab.set_marked(marked) {
+                open.window.set_title(&title);
+            }
+        }
+        self.count_marked();
+    }
+
+    /// Puts the number of marked tabs on the Dock, when the config asks for it and
+    /// the number changed.
+    fn count_marked(&mut self) {
+        let count = if self.config.attention.dock_badge {
+            self.tabs.values().filter(|open| open.tab.marked()).count()
+        } else {
+            0
+        };
+        if count != self.badge {
+            self.badge = count;
+            platform::set_badge(count);
+        }
+    }
+
+    /// Tab `id` gets the keyboard, or loses it. A tab that gets it is the one the
+    /// user is in, and is no longer marked.
+    fn focus(&mut self, id: WindowId, focused: bool) {
+        if let Some(open) = self.tabs.get_mut(&id) {
+            open.tab.set_focused(focused);
+        }
+        if focused {
+            self.tabs.set_current(id);
+            self.mark(id, false);
         }
     }
 
@@ -739,6 +801,7 @@ impl App {
             event_loop.exit();
             return;
         }
+        self.count_marked();
         if was_current {
             let shown = others
                 .first()
@@ -907,6 +970,13 @@ impl App {
                 automation::Reply::Done(done.map(|()| String::new()))
             }
             Request::Tabs => automation::Reply::Done(Ok(self.tabs_json().to_string())),
+            Request::Focus { focused } => match self.tabs.current() {
+                Some(id) => {
+                    self.focus(id, *focused);
+                    automation::Reply::Done(Ok(String::new()))
+                }
+                None => automation::Reply::Done(Err("there is no window yet".into())),
+            },
             Request::Select { tab } => match self.tabs.find(*tab) {
                 Some(id) => {
                     self.select(id);
@@ -980,7 +1050,7 @@ impl App {
                     "selected": std::ptr::eq(&*shown, &*open.ns_window),
                     "focused": open.tab.focused(),
                     "current": current == Some(member),
-                    "marked": false,
+                    "marked": open.tab.marked(),
                 }));
             }
         }
@@ -1039,8 +1109,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.modifiers(modifiers);
             return;
         }
-        if let WindowEvent::Focused(true) = event {
-            self.tabs.set_current(id);
+        if let WindowEvent::Focused(focused) = event {
+            self.focus(id, focused);
+            return;
         }
         let hidden = self.hidden;
         let (mods, option_is_alt) = (self.mods, self.option_is_alt());
@@ -1124,7 +1195,6 @@ impl ApplicationHandler<UserEvent> for App {
                 open.tab.set_refresh(refresh(&open.window));
             }
             WindowEvent::Moved(_) => open.tab.set_refresh(refresh(&open.window)),
-            WindowEvent::Focused(focused) => open.tab.set_focused(focused),
             // A hidden window draws all the same: tests read its pictures.
             WindowEvent::Occluded(occluded) if !hidden => open.tab.set_shown(!occluded),
             _ => {}

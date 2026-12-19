@@ -1661,3 +1661,150 @@ fn new_tabs_take_the_saved_shell() {
     let text = app.ok(&Request::Text { history: true });
     assert!(!text.contains("saved-shell"), "{text}");
 }
+
+/// The tab with this number as `tabs` lists it, with its title and whether it is
+/// marked, and the badge.
+fn tab_of(app: &App, number: u64) -> (String, bool, Value) {
+    let tabs = app.tabs();
+    let tab = tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["tab"] == number)
+        .unwrap_or_else(|| panic!("no tab {number}: {tabs}"))
+        .clone();
+    (
+        tab["title"].as_str().unwrap().to_owned(),
+        tab["marked"].as_bool().unwrap(),
+        tabs["badge"].clone(),
+    )
+}
+
+/// Waits until `what` holds of the tabs.
+fn wait_for_tabs(app: &App, what: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !what(app) {
+        assert!(Instant::now() < deadline, "never so: {}", app.tabs());
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_background_tab_that_rings_is_marked_until_chosen() {
+    let app = App::start(
+        Some(SHELL),
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf ready; read line; printf '\a'; sleep 30",
+        ],
+    );
+    app.wait("ready");
+    // No tab of a hidden app has the keyboard until it is said to.
+    app.ok(&Request::Send {
+        text: "go\n".into(),
+    });
+    wait_for_tabs(&app, |app| tab_of(app, 1).1);
+    let (title, _, badge) = tab_of(&app, 1);
+    assert!(title.starts_with("● "), "{title}");
+    assert_eq!(badge, "1");
+    app.ok(&Request::Focus { focused: true });
+    let (title, marked, badge) = tab_of(&app, 1);
+    assert!(!marked && !title.starts_with('●'), "{title}");
+    assert!(badge.is_null(), "{badge}");
+    // A tab that has the keyboard and rings is not marked.
+    app.act("new_tab");
+    app.ok(&Request::Focus { focused: true });
+    app.wait(PROMPT);
+    app.ok(&Request::Send {
+        text: "printf '\\a'; echo rang\n".into(),
+    });
+    app.wait("(?m)^rang$");
+    assert!(!tab_of(&app, 2).1);
+}
+
+#[test]
+fn status_reports_mark_when_blocked_done_or_failed() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf ready; read a; printf '\033]7501;state=working\033\\working '; read b; printf '\033]7501;state=done\033\\'; sleep 30",
+        ],
+    );
+    app.wait("ready");
+    app.ok(&Request::Send { text: "a\n".into() });
+    app.wait("working");
+    assert!(!tab_of(&app, 1).1, "marked while working");
+    app.ok(&Request::Send { text: "b\n".into() });
+    wait_for_tabs(&app, |app| tab_of(app, 1).1);
+}
+
+#[test]
+fn noise_marks_once_and_the_badge_counts_tabs() {
+    let ring = r#"i=0; while [ $i -lt 10000 ]; do printf '\a'; i=$((i+1)); done; echo rung"#;
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.act("new_tab");
+    app.act("new_tab");
+    for tab in [1, 2, 3] {
+        app.ok(&Request::Select { tab });
+        app.wait(PROMPT);
+        if tab == 3 {
+            app.ok(&Request::Send {
+                text: "printf '\\033]0;● mine\\007'\n".into(),
+            });
+        }
+        app.ok(&Request::Send {
+            text: format!("{ring}\n"),
+        });
+        // The window answers while the bells ring.
+        let asked = Instant::now();
+        app.window();
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+    for tab in [1, 2, 3] {
+        app.ok(&Request::Select { tab });
+        app.wait("(?m)^rung$");
+    }
+    wait_for_tabs(&app, |app| tab_of(app, 1).2 == "3");
+    assert_eq!(tab_of(&app, 3).0, "● ● mine");
+    for tab in [1, 2] {
+        let (title, marked, _) = tab_of(&app, tab);
+        assert!(
+            marked && title.starts_with("● ") && !title[4..].starts_with('●'),
+            "{title}"
+        );
+    }
+    // A marked tab closed counts no more.
+    app.ok(&Request::Select { tab: 2 });
+    app.act("close_tab");
+    wait_for_tabs(&app, |app| tab_of(app, 1).2 == "2");
+    for tab in [1, 3] {
+        app.ok(&Request::Select { tab });
+        app.ok(&Request::Focus { focused: true });
+    }
+    wait_for_tabs(&app, |app| tab_of(app, 1).2.is_null());
+}
+
+#[test]
+fn markers_follow_the_config() {
+    let ring = ["/bin/sh", "-c", r"printf '\a'; printf ready; sleep 30"];
+    let app = App::start(Some("[attention]\ntab_marker = false\n"), &ring);
+    app.wait("ready");
+    wait_for_tabs(&app, |app| tab_of(app, 1).1);
+    let (title, _, badge) = tab_of(&app, 1);
+    assert_eq!((title.as_str(), badge), ("termy", Value::from("1")));
+    let app = App::start(Some("[attention]\ndock_badge = false\n"), &ring);
+    app.wait("ready");
+    wait_for_tabs(&app, |app| tab_of(app, 1).1);
+    let (title, _, badge) = tab_of(&app, 1);
+    assert!(
+        title.starts_with("● ") && badge.is_null(),
+        "{title} {badge}"
+    );
+}

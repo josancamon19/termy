@@ -21,7 +21,9 @@ use termy::pty::PtySize;
 use termy::render::{Geometry, Image, Renderer, View};
 use termy::session::palette::Palette;
 use termy::session::snapshot::{Cell, CellFlags, Underline};
-use termy::session::{Mailbox, Scroll, SelectionKind, Session, Side, Snapshot, ViewPoint};
+use termy::session::{
+    Mailbox, ProgramState, ProgramStatus, Scroll, SelectionKind, Session, Side, Snapshot, ViewPoint,
+};
 use unicode_width::UnicodeWidthChar;
 
 use super::renderers::Renderers;
@@ -80,6 +82,9 @@ pub struct Changes {
     pub clipboard: Option<String>,
     /// The program wrote something.
     pub redraw: bool,
+    /// The program asked for the user: it rang, asked for attention, or said it is
+    /// blocked on the user, done or failed.
+    pub attention: bool,
 }
 
 /// One window's terminal.
@@ -112,6 +117,8 @@ pub struct Tab {
     directory: Option<String>,
     /// The message on the bottom row, which the grid gives up while it is there.
     message: Option<String>,
+    /// The program asked for the user while the tab did not have the keyboard.
+    marked: bool,
     /// What an input method is putting together.
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
@@ -189,6 +196,7 @@ impl Tab {
             tab_title: None,
             directory: None,
             message: None,
+            marked: false,
             composing: None,
             taken: HashSet::new(),
             pointing: Pointing {
@@ -230,12 +238,23 @@ impl Tab {
         if let Some(directory) = mail.working_directory {
             self.directory = Some(directory);
         }
+        let wants_the_user = |status: &Option<ProgramStatus>| {
+            status.as_ref().is_some_and(|status| {
+                matches!(
+                    status.state,
+                    ProgramState::Blocked(_) | ProgramState::Done | ProgramState::Error
+                )
+            })
+        };
         Changes {
-            title: retitled.then(|| clean_title(self.tab_title.as_deref(), self.title.as_deref())),
+            title: retitled.then(|| self.title()),
             close: mail.exited.is_some(),
             copied: mail.copied,
             clipboard: mail.clipboard,
             redraw: mail.redraw,
+            attention: mail.bell
+                || mail.attention.is_some()
+                || mail.status.as_ref().is_some_and(wants_the_user),
         }
     }
 
@@ -747,6 +766,30 @@ impl Tab {
         &self.session
     }
 
+    /// The window's title: the program's, with `●` before it while the tab is marked
+    /// (when the config has the marker).
+    pub fn title(&self) -> String {
+        let title = clean_title(self.tab_title.as_deref(), self.title.as_deref());
+        if self.marked && self.config.attention.tab_marker {
+            format!("● {title}")
+        } else {
+            title
+        }
+    }
+
+    /// Marks the tab, or not: the program asked for the user while it was not the
+    /// one the user is in. The window's new title, when that changes.
+    pub fn set_marked(&mut self, marked: bool) -> Option<String> {
+        let before = self.title();
+        self.marked = marked;
+        let after = self.title();
+        (after != before).then_some(after)
+    }
+
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
     /// Shows `message` on the bottom row, which the grid gives up while it is
     /// there; `None` gives the row back.
     pub fn set_message(&mut self, message: Option<&str>) {
@@ -837,7 +880,7 @@ pub fn clean_title(tab_title: Option<&str>, title: Option<&str>) -> String {
     let clean = |title: &str| -> String {
         title
             .chars()
-            .filter(|c| !c.is_control() && !turns_text(*c))
+            .filter(|c| !c.is_control() && !turns_text(*c) && !unseen(*c))
             .take(MAX_TITLE)
             .collect()
     };
@@ -948,6 +991,12 @@ fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
     screen.cells.extend(row);
     screen.rows += 1;
     screen.wrapped.push(false);
+}
+
+/// Whether `c` takes no room and shows nothing, or breaks a line: a title could
+/// hide text in it, or not be one line.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
 /// Whether `c` sets the direction text is laid out in: a title could show other
@@ -1414,6 +1463,65 @@ mod tests {
         assert_eq!(rig.tab.grid(), (cols, rows));
         rig.tab.picture().unwrap();
         assert_eq!(rig.tab.shown().rows, usize::from(rows));
+    }
+
+    /// Whether what `script` prints asks for the user's attention, as the news of
+    /// the tab says.
+    fn asks_for_attention(script: &str) -> bool {
+        let mut rig = rig(&format!("{script}; printf ready; exec sleep 30"), SIZE);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut asked = false;
+        loop {
+            asked |= rig.tab.mail().attention;
+            if rig.tab.session().screen_text().contains("ready") {
+                std::thread::sleep(ms(100));
+                return asked | rig.tab.mail().attention;
+            }
+            assert!(Instant::now() < deadline, "never ready: {script}");
+            std::thread::sleep(ms(10));
+        }
+    }
+
+    #[test]
+    fn attention_is_asked_for_by_bells_and_some_states() {
+        let record = |state: &str| format!(r"printf '\033]7501;state={state}\033\\'");
+        for script in [
+            r"printf '\a'".to_string(),
+            r"printf '\033]9;done here\033\\'".to_string(),
+            r"printf '\033]777;notify;title;body\033\\'".to_string(),
+            record("done"),
+            record("blocked"),
+            record("error"),
+        ] {
+            assert!(asks_for_attention(&script), "{script}");
+        }
+        for script in ["true".to_string(), record("working"), record("idle")] {
+            assert!(!asks_for_attention(&script), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_marked_tab_wears_the_marker() {
+        let mut rig = rig("exec sleep 30", SIZE);
+        assert!(!rig.tab.marked());
+        assert_eq!(rig.tab.set_marked(true).as_deref(), Some("● termy"));
+        assert!(rig.tab.marked());
+        assert_eq!(rig.tab.set_marked(true), None);
+        assert_eq!(rig.tab.set_marked(false).as_deref(), Some("termy"));
+        // Without the marker in the title, a tab is still marked, for the badge.
+        let mut quiet = config();
+        quiet.attention.tab_marker = false;
+        let mut rig = rig_with("exec sleep 30", SIZE, quiet);
+        assert_eq!(rig.tab.set_marked(true), None);
+        assert!(rig.tab.marked());
+    }
+
+    #[test]
+    fn titles_lose_invisible_characters() {
+        assert_eq!(
+            clean_title(None, Some("a\u{2028}b\u{200b}c\u{feff}d\u{2060}e\u{2029}")),
+            "abcde"
+        );
     }
 
     #[test]
