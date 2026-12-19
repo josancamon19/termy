@@ -199,7 +199,7 @@ impl Pasteboard {
                         item.types()
                             .iter()
                             .filter_map(|kind| {
-                                let data = item.dataForType(&kind)?;
+                                let data = item.dataForType(kind)?;
                                 Some((kind.to_string(), data.bytes().to_vec()))
                             })
                             .collect()
