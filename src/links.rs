@@ -1,0 +1,611 @@
+//! Links in what a program printed: web addresses and files, found in one line of
+//! cells; and the command that opens a file.
+
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// The most cells of a word that are looked at.
+const LONGEST: usize = 2048;
+
+/// What a link leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// An address, as written, without what closes around it.
+    Url(String),
+    /// A file as written: absolute, in the home folder (`~/`), or relative to the
+    /// program's folder; with the line and the column written after it.
+    File {
+        path: String,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+}
+
+/// A link in a line, and the cells it takes: from `start` up to `end`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub start: usize,
+    pub end: usize,
+    pub target: Target,
+}
+
+/// The address or the file under cell `col` of `line`, which has one character for
+/// each cell (`'\0'` for a cell that holds none of its own, as the second half of a
+/// wide one). Only the word under `col` is looked at.
+pub fn find(line: &[char], col: usize) -> Option<Found> {
+    if col >= line.len() || separates(line[col]) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && !separates(line[start - 1]) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end < line.len() && !separates(line[end]) && end - start < LONGEST {
+        end += 1;
+    }
+    if col >= end {
+        return None;
+    }
+    let word = &line[start..end];
+    // A word with an address in it is that address or nothing.
+    if let Some(from) = address_start(word) {
+        let to = from + address_length(&word[from..]);
+        // Punctuation after a scheme is not an address.
+        if address_start(&word[from..to]) != Some(0) {
+            return None;
+        }
+        let (from, to) = (start + from, start + to);
+        return (from <= col && col < to).then(|| Found {
+            start: from,
+            end: to,
+            target: Target::Url(line[from..to].iter().collect()),
+        });
+    }
+    let (from, to) = file_span(word)?;
+    let (from, to) = (start + from, start + to);
+    if !(from <= col && col < to) {
+        return None;
+    }
+    let written: String = line[from..to].iter().collect();
+    let (path, line_number, column) = place(&written);
+    looks_like_a_file(&path).then_some(Found {
+        start: from,
+        end: to,
+        target: Target::File {
+            path,
+            line: line_number,
+            column,
+        },
+    })
+}
+
+/// Whether an address may be given to the system to open: web, mail and file
+/// transfer addresses, and no other kind.
+pub fn openable(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" | "ftp" => rest.len() > 2 && rest.starts_with("//"),
+        "mailto" => !rest.is_empty(),
+        _ => false,
+    }
+}
+
+/// The path of a `file:` address, its `%` escapes read; any host is taken (a shell
+/// says its own). `None` for another kind of address or a path that is not text.
+pub fn file_url_path(url: &str) -> Option<String> {
+    let scheme = url.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &url[7..];
+    let path = &rest[rest.find('/')?..];
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut input = path.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let high = (input.next()? as char).to_digit(16)?;
+            let low = (input.next()? as char).to_digit(16)?;
+            bytes.push((high * 16 + low) as u8);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether `open` would run it rather than show it: an app, a program, an installer,
+/// a script or a shortcut to one.
+pub fn launches(path: &Path) -> bool {
+    const KINDS: [&str; 14] = [
+        ".app",
+        ".command",
+        ".tool",
+        ".terminal",
+        ".jar",
+        ".pkg",
+        ".mpkg",
+        ".workflow",
+        ".action",
+        ".scpt",
+        ".applescript",
+        ".webloc",
+        ".inetloc",
+        ".fileloc",
+    ];
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if KINDS.iter().any(|kind| name.ends_with(kind)) {
+        return true;
+    }
+    runnable(path)
+}
+
+/// The command that opens a file at a line and column: `open_command`'s words with
+/// `{path}`, `{line}` and `{column}` put in (the path last when no word asks for
+/// it); else zed at the line and column; else `open`, which only shows a file it
+/// would run.
+pub fn file_command(
+    open_command: &str,
+    zed: Option<&Path>,
+    path: &Path,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Vec<OsString> {
+    let words: Vec<&str> = open_command.split_whitespace().collect();
+    if !words.is_empty() {
+        let (line, column) = (
+            line.unwrap_or(1).to_string(),
+            column.unwrap_or(1).to_string(),
+        );
+        let shown = path.to_string_lossy();
+        let mut command: Vec<OsString> = words
+            .iter()
+            .map(|word| match *word {
+                "{path}" => path.as_os_str().to_owned(),
+                word => word
+                    .replace("{path}", &shown)
+                    .replace("{line}", &line)
+                    .replace("{column}", &column)
+                    .into(),
+            })
+            .collect();
+        if !words.iter().any(|word| word.contains("{path}")) {
+            command.push(path.as_os_str().to_owned());
+        }
+        return command;
+    }
+    if let Some(zed) = zed {
+        let mut at = path.as_os_str().to_owned();
+        if let Some(line) = line {
+            at.push(format!(":{line}"));
+            if let Some(column) = column {
+                at.push(format!(":{column}"));
+            }
+        }
+        return vec![zed.as_os_str().to_owned(), at];
+    }
+    let mut command = vec![OsString::from("/usr/bin/open")];
+    if launches(path) {
+        command.push("-R".into());
+    }
+    command.push(path.as_os_str().to_owned());
+    command
+}
+
+/// Where the `zed` command is: on `path_var` (as the `PATH` variable), in the home
+/// folder's `.local/bin`, where Homebrew puts it, or in Zed's own app.
+pub fn find_zed(path_var: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    let mut places: Vec<PathBuf> = path_var
+        .map(|var| {
+            std::env::split_paths(var)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .map(|folder| folder.join("zed"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(home) = home {
+        places.push(home.join(".local/bin/zed"));
+    }
+    places.extend(
+        [
+            "/opt/homebrew/bin/zed",
+            "/usr/local/bin/zed",
+            "/Applications/Zed.app/Contents/MacOS/cli",
+        ]
+        .map(PathBuf::from),
+    );
+    places.into_iter().find(|place| runnable(place))
+}
+
+/// A file, not a folder, that may be run.
+fn runnable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// What ends a word.
+fn separates(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\0' | '"' | '\'' | '`' | '<' | '>' | '|' | '{' | '}')
+}
+
+fn in_scheme(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')
+}
+
+/// Where an address begins in a word: a scheme and `://`, or `mailto:`.
+fn address_start(word: &[char]) -> Option<usize> {
+    (0..word.len()).find(|&at| {
+        if !word[at].is_ascii_alphabetic() || (at > 0 && in_scheme(word[at - 1])) {
+            return false;
+        }
+        if starts_with(&word[at..], "mailto:") {
+            return word.len() > at + 7;
+        }
+        let mut end = at;
+        while end < word.len() && in_scheme(word[end]) {
+            end += 1;
+        }
+        starts_with(&word[end..], "://") && word.len() > end + 3
+    })
+}
+
+fn starts_with(chars: &[char], text: &str) -> bool {
+    chars.len() >= text.len()
+        && chars
+            .iter()
+            .zip(text.chars())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+}
+
+/// How much of what follows the start of an address is the address: not the
+/// punctuation after it, nor a bracket that closes something opened before it.
+fn address_length(address: &[char]) -> usize {
+    let mut length = address.len();
+    while length > 0 {
+        let part = &address[..length];
+        let unopened = |open: char, close: char| {
+            let count = |c: char| part.iter().filter(|&&each| each == c).count();
+            count(close) > count(open)
+        };
+        let trailing = match part[length - 1] {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => unopened('(', ')'),
+            ']' => unopened('[', ']'),
+            _ => false,
+        };
+        if !trailing {
+            break;
+        }
+        length -= 1;
+    }
+    length
+}
+
+/// The cells of a word that may be a file: without the brackets around it, the
+/// punctuation after it and a last `:`.
+fn file_span(word: &[char]) -> Option<(usize, usize)> {
+    let (mut from, mut to) = (0, word.len());
+    loop {
+        if from < to && matches!(word[from], '(' | '[') {
+            from += 1;
+        } else if from < to && matches!(word[to - 1], ')' | ']' | '.' | ',' | ';' | '!' | '?') {
+            to -= 1;
+        } else {
+            break;
+        }
+    }
+    while from < to && word[to - 1] == ':' {
+        to -= 1;
+    }
+    (from < to).then_some((from, to))
+}
+
+/// A file as written, with `:LINE` or `:LINE:COLUMN` after it taken apart.
+fn place(written: &str) -> (String, Option<u32>, Option<u32>) {
+    let number = |text: &str| {
+        (!text.is_empty() && text.len() <= 9 && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u32>().ok())
+            .flatten()
+    };
+    let Some((before, last)) = written.rsplit_once(':') else {
+        return (written.to_string(), None, None);
+    };
+    let Some(last) = number(last) else {
+        return (written.to_string(), None, None);
+    };
+    if let Some((path, line)) = before.rsplit_once(':') {
+        if let Some(line) = number(line) {
+            return (path.to_string(), Some(line), Some(last));
+        }
+    }
+    (before.to_string(), Some(last), None)
+}
+
+/// Whether text is written as a file would be.
+fn looks_like_a_file(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    if ["/", "~/", "./", "../"]
+        .iter()
+        .any(|start| path.starts_with(start))
+        || path.contains('/')
+    {
+        return true;
+    }
+    let Some((_, extension)) = path.rsplit_once('.') else {
+        return false;
+    };
+    (1..=10).contains(&extension.len())
+        && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        && extension.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn cells(text: &str) -> Vec<char> {
+        text.chars().collect()
+    }
+
+    fn url(found: Option<Found>) -> Option<String> {
+        match found?.target {
+            Target::Url(url) => Some(url),
+            Target::File { .. } => None,
+        }
+    }
+
+    fn file(found: Option<Found>) -> Option<(String, Option<u32>, Option<u32>)> {
+        match found?.target {
+            Target::File { path, line, column } => Some((path, line, column)),
+            Target::Url(_) => None,
+        }
+    }
+
+    /// Where `part` begins in `text`, in cells.
+    fn at(text: &str, part: &str) -> usize {
+        text[..text.find(part).unwrap()].chars().count()
+    }
+
+    /// An empty folder of one test's own, gone again when the test is over.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let name = format!("termy-test-{}-{name}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn addresses_are_found_under_the_pointer() {
+        let text = "see https://example.com/a?b=1#c, then";
+        let line = cells(text);
+        let (start, end) = (at(text, "https"), at(text, ","));
+        for col in start..end {
+            let found = find(&line, col).expect("an address");
+            assert_eq!((found.start, found.end), (start, end), "at {col}");
+            assert_eq!(
+                url(Some(found)).as_deref(),
+                Some("https://example.com/a?b=1#c")
+            );
+        }
+        for col in [0, 2, end, at(text, "then"), line.len() - 1] {
+            assert!(find(&line, col).is_none(), "at {col}");
+        }
+    }
+
+    #[test]
+    fn addresses_lose_what_closes_around_them() {
+        for (text, address) in [
+            ("(https://x.test/a_(b))", "https://x.test/a_(b)"),
+            ("[docs](https://x.test/d).", "https://x.test/d"),
+            ("\"https://x.test/q\"", "https://x.test/q"),
+            ("<https://x.test/>", "https://x.test/"),
+            ("https://x.test/a.", "https://x.test/a"),
+        ] {
+            let line = cells(text);
+            let found = find(&line, at(text, "x.test")).expect(text);
+            assert_eq!(found.start, at(text, "https"), "{text}");
+            assert_eq!(found.end - found.start, address.chars().count(), "{text}");
+            assert_eq!(url(Some(found)).as_deref(), Some(address), "{text}");
+        }
+    }
+
+    #[test]
+    fn any_scheme_is_found_and_few_are_opened() {
+        let text = "x-man-page://ls";
+        assert_eq!(url(find(&cells(text), 3)).as_deref(), Some(text));
+        for yes in ["HTTPS://a", "http://a", "mailto:a@b.c", "ftp://f"] {
+            assert!(openable(yes), "{yes}");
+        }
+        for no in [
+            "x-man-page://ls",
+            "file:///etc",
+            "javascript:alert(1)",
+            "https:",
+            "",
+        ] {
+            assert!(!openable(no), "{no}");
+        }
+        for text in ["javascript:alert(1)", "https://.", "mailto:."] {
+            assert!(find(&cells(text), 3).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn files_are_words_that_look_like_paths() {
+        for path in ["/usr/bin/env", "~/notes.md", "./a", "../b/c.rs", ".zshrc"] {
+            let text = format!("see {path} here");
+            let col = at(&text, path) + 1;
+            assert_eq!(
+                file(find(&cells(&text), col)),
+                Some((path.to_string(), None, None))
+            );
+        }
+        let text = "error at src/app/tab.rs:487:9: here";
+        let found = find(&cells(text), at(text, "tab.rs")).unwrap();
+        assert_eq!(found.start, at(text, "src"));
+        assert_eq!(found.end, at(text, ": here"));
+        assert_eq!(
+            file(Some(found)),
+            Some(("src/app/tab.rs".to_string(), Some(487), Some(9)))
+        );
+        let text = "(Cargo.toml:12)";
+        assert_eq!(
+            file(find(&cells(text), 3)),
+            Some(("Cargo.toml".to_string(), Some(12), None))
+        );
+        for text in ["v1.2", "hello", "12:30", "and", "~"] {
+            assert!(find(&cells(text), 0).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn wide_characters_keep_their_cells() {
+        let mut line = vec!['日', '\0', '本', '\0', ' '];
+        line.extend("https://x.test".chars());
+        let found = find(&line, 8).unwrap();
+        assert_eq!((found.start, found.end), (5, line.len()));
+        assert!(find(&line, 1).is_none());
+        assert!(find(&line, 3).is_none());
+    }
+
+    #[test]
+    fn file_addresses_are_paths() {
+        assert_eq!(
+            file_url_path("file:///Users/a%20b/c.txt").as_deref(),
+            Some("/Users/a b/c.txt")
+        );
+        assert_eq!(
+            file_url_path("file://localhost/tmp/x").as_deref(),
+            Some("/tmp/x")
+        );
+        assert_eq!(
+            file_url_path("FILE://some.host/tmp/%C3%A9").as_deref(),
+            Some("/tmp/é")
+        );
+        for no in [
+            "https://x",
+            "file:///bad%zz",
+            "file://host",
+            "file:///%ff",
+            "/tmp/x",
+        ] {
+            assert_eq!(file_url_path(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn what_open_would_run_is_revealed() {
+        let scratch = Scratch::new("launches");
+        let app = scratch.0.join("x.app");
+        std::fs::create_dir(&app).unwrap();
+        let command = scratch.0.join("run.command");
+        let script = scratch.0.join("script.sh");
+        let notes = scratch.0.join("notes.md");
+        for file in [&command, &script, &notes] {
+            std::fs::write(file, "echo\n").unwrap();
+        }
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for path in [&app, &command, &script] {
+            assert!(launches(path), "{}", path.display());
+        }
+        assert!(!launches(&notes));
+        assert!(launches(Path::new("/nowhere/Thing.APP")));
+        assert_eq!(
+            file_command("", None, &command, None, None),
+            [
+                OsString::from("/usr/bin/open"),
+                "-R".into(),
+                command.clone().into()
+            ]
+        );
+        assert_eq!(
+            file_command("  ", None, &notes, Some(3), None),
+            [OsString::from("/usr/bin/open"), notes.clone().into()]
+        );
+    }
+
+    #[test]
+    fn the_open_command_is_built_from_the_config() {
+        let path = Path::new("/a/b.rs");
+        assert_eq!(
+            file_command(
+                "myedit --goto {path}:{line}:{column}",
+                None,
+                path,
+                Some(3),
+                None
+            ),
+            os(&["myedit", "--goto", "/a/b.rs:3:1"])
+        );
+        assert_eq!(
+            file_command("subl", None, path, Some(3), None),
+            os(&["subl", "/a/b.rs"])
+        );
+        let zed = Path::new("/z/zed");
+        assert_eq!(
+            file_command("", Some(zed), path, Some(3), Some(9)),
+            os(&["/z/zed", "/a/b.rs:3:9"])
+        );
+        assert_eq!(
+            file_command("", Some(zed), path, Some(3), None),
+            os(&["/z/zed", "/a/b.rs:3"])
+        );
+        assert_eq!(
+            file_command("", Some(zed), path, None, None),
+            os(&["/z/zed", "/a/b.rs"])
+        );
+        // The config's command wins over zed.
+        assert_eq!(
+            file_command("vi", Some(zed), path, None, None),
+            os(&["vi", "/a/b.rs"])
+        );
+    }
+
+    #[test]
+    fn zed_is_found_where_it_is_installed() {
+        let scratch = Scratch::new("zed");
+        let (good, bad) = (scratch.0.join("good"), scratch.0.join("bad"));
+        for (folder, mode) in [(&good, 0o755), (&bad, 0o644)] {
+            std::fs::create_dir(folder).unwrap();
+            let zed = folder.join("zed");
+            std::fs::write(&zed, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&zed, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([&bad, &good]).unwrap();
+        assert_eq!(find_zed(Some(&path), None), Some(good.join("zed")));
+        let path = std::env::join_paths([&bad]).unwrap();
+        assert_ne!(find_zed(Some(&path), None), Some(bad.join("zed")));
+        // In the home folder's own place for programs.
+        let home = scratch.0.join("home");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let own = home.join(".local/bin/zed");
+        std::fs::write(&own, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_zed(Some(&path), Some(&home)), Some(own));
+    }
+}

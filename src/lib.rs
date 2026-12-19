@@ -8,6 +8,7 @@ pub mod config;
 #[cfg(feature = "control")]
 pub mod control;
 pub mod input;
+pub mod links;
 pub mod platform;
 pub mod pty;
 pub mod render;
