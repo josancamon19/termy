@@ -624,6 +624,7 @@ fn us_key(c: char) -> Option<(u16, bool)> {
         (' ', 49, false),
         ('@', 19, true),
         ('_', 27, true),
+        (',', 43, false),
     ];
     if let Some((_, code)) = letter_codes
         .iter()
@@ -644,4 +645,11 @@ pub fn type_text(app: &App, text: &str) {
         let typed = c.to_string();
         tap(app, code, &typed, &typed, if shift { "shift" } else { "" });
     }
+}
+
+/// The color of a pixel of a picture, as red, green and blue.
+pub fn pixel(image: &termy::render::Image, x: u64, y: u64) -> [u8; 3] {
+    let at = ((y * u64::from(image.width) + x) * 4) as usize;
+    let bgra = &image.bgra[at..at + 4];
+    [bgra[2], bgra[1], bgra[0]]
 }

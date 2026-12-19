@@ -22,10 +22,15 @@ use common::*;
 const LEFT: &str = "\u{f702}";
 const RIGHT: &str = "\u{f703}";
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
+use regex_lite::Regex;
+use termy::config::parse;
 use termy::control::{Request, request};
 use termy::platform::{Item, Pasteboard};
+use termy::render::{Image, read_png};
 
 /// The modes the agent left on, as the session has them.
 fn modes(app: &App) -> Value {
@@ -44,20 +49,22 @@ fn ctrl_c(app: &App) {
     tap(app, code::C, "\u{3}", "c", "ctrl");
 }
 
-/// Leaves an agent with Ctrl+C, pressed again until it goes (an agent may go at the
-/// first press, when one just before it armed it), and waits for the app to end.
+/// Leaves an agent with Ctrl+C twice in a row (the first arms it to leave, for about
+/// a second), again if it is still there, and waits for the app to end with it.
 fn leave_with_ctrl_c(mut app: App) {
-    for _ in 0..4 {
-        for up in [false, true] {
-            // The app may be gone already, and its socket with it.
-            let _ = request(
-                &app.socket,
-                &ns_key(code::C, "\u{3}", "c", "ctrl", up, false),
-            );
-        }
-        if let Some(status) = app.ended_within(Duration::from_millis(1500)) {
-            assert_eq!(status.code(), Some(0), "{}", app.stderr());
-            return;
+    for _ in 0..3 {
+        for wait in [300, 2000] {
+            for up in [false, true] {
+                // The app may be gone already, and its socket with it.
+                let _ = request(
+                    &app.socket,
+                    &ns_key(code::C, "\u{3}", "c", "ctrl", up, false),
+                );
+            }
+            if let Some(status) = app.ended_within(Duration::from_millis(wait)) {
+                assert_eq!(status.code(), Some(0), "{}", app.stderr());
+                return;
+            }
         }
     }
     panic!("the app did not end with the agent: {}", app.stderr());
@@ -464,4 +471,277 @@ fn the_real_clipboard_gives_an_image_to_both_agents() {
     let saved = borrowed.0.clone();
     drop(borrowed);
     assert_eq!(sorted(general.items()), sorted(saved));
+}
+
+/// Whether the run is for this case: all of them, or those whose names start with
+/// `TERMY_MATRIX_ONLY`, so that a case can be run again without the prompts of the
+/// others.
+fn only(case: &str) -> bool {
+    std::env::var("TERMY_MATRIX_ONLY").map_or(true, |only| case.starts_with(&only))
+}
+
+/// A picture of the window as the app draws it, kept in the app's folder and, when
+/// `TERMY_MATRIX_PICTURES` names a folder, copied there to be looked at.
+fn keep_picture(app: &App, name: &str) -> Image {
+    let path = app.folder.join(name);
+    app.ok(&Request::Png {
+        path: path.to_str().unwrap().into(),
+    });
+    if let Ok(folder) = std::env::var("TERMY_MATRIX_PICTURES") {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(&path, Path::new(&folder).join(name)).unwrap();
+    }
+    read_png(&path).unwrap()
+}
+
+/// The last line of the screen that starts with `mark`: the agent's input.
+fn input_line(screen: &str, mark: char) -> &str {
+    screen
+        .lines()
+        .rev()
+        .find(|line| line.starts_with(mark))
+        .unwrap_or("")
+}
+
+/// The states of status reports, in order: `Working`, `Done`, ….
+fn states(reports: &[String]) -> Vec<&str> {
+    reports
+        .iter()
+        .filter_map(|report| report.split("state: ").nth(1))
+        .map(|rest| rest.split([',', ' ', '(']).next().unwrap_or(rest))
+        .collect()
+}
+
+const TABLE_PROMPT: &str = "Reply with a markdown table of the numbers 1 to 12 and their squares, then a three-line Rust code block that prints them.";
+
+/// Three prompts: one each for Claude Code full screen, Claude Code classic and Codex.
+#[test]
+fn answers_stream_through_a_resize() {
+    if !wanted("answers_stream_through_a_resize") {
+        return;
+    }
+    // A row of the table: a line of two numbers apart, with or without bars (Codex
+    // draws only rules between rows).
+    let row =
+        |a: &str, b: &str| Regex::new(&format!(r"(?m)^[ \t│|]*{a}[ \t│|]+{b}[ \t│|]*$")).unwrap();
+    let (first_row, last_row) = (row("1", "1"), row("12", "144"));
+    let runs: [(&str, Agent, Ready, char); 3] = [
+        (
+            "claude-full-screen",
+            claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]),
+            claude_ready,
+            '❯',
+        ),
+        (
+            "claude-classic",
+            claude(&[], &[("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1")]),
+            claude_ready,
+            '❯',
+        ),
+        ("codex", codex(&[]), codex_ready, '›'),
+    ];
+    for (name, agent, ready, mark) in runs {
+        if !only(name) {
+            continue;
+        }
+        let app = start_ready(&agent, ready);
+        let window = app.window();
+        let (cols, rows) = (
+            number(&window["cols"]) as u16,
+            number(&window["rows"]) as u16,
+        );
+        type_text(&app, TABLE_PROMPT);
+        let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+        app.wait_until("the prompt typed", false, |s| {
+            squeezed(s).contains("printsthem.")
+        });
+        // Keys that come fast are a paste to Codex for a moment, and Enter in it a new
+        // line: Enter comes once the screen is still.
+        app.wait_until_still(Duration::from_millis(500));
+        tap(&app, code::RETURN, "\r", "\r", "");
+        // Until the answer is over: every screen read is checked, and the window is
+        // made narrow once the answer has begun to show (or once the agent has worked
+        // for a second, should no row of the table have shown by then), and wide again
+        // a moment later.
+        let mut reports = Vec::new();
+        let mut working_since: Option<Instant> = None;
+        let mut ended: Option<Instant> = None;
+        let mut shown_while_working = false;
+        let mut sizes = [80, cols].into_iter().peekable();
+        let mut resized: Vec<(u16, bool)> = Vec::new();
+        let mut last_resize = Instant::now();
+        let deadline = Instant::now() + AGENT_PATIENCE;
+        loop {
+            let screen = app.ok(&Request::Text { history: false });
+            assert_nothing_leaked(&screen);
+            reports.extend(app.status());
+            let seen = states(&reports);
+            let working = seen.last() == Some(&"Working");
+            let over = seen.contains(&"Working") && !working && seen.last() != Some(&"Blocked");
+            if working {
+                working_since.get_or_insert_with(Instant::now);
+                shown_while_working |= first_row.is_match(&screen);
+            } else if over {
+                ended.get_or_insert_with(Instant::now);
+            }
+            let worked = working_since.map_or(Duration::ZERO, |since| since.elapsed());
+            let due = if resized.is_empty() {
+                first_row.is_match(&screen) || worked >= Duration::from_secs(1)
+            } else {
+                last_resize.elapsed() >= Duration::from_millis(300)
+            };
+            if let Some(&size) = sizes.peek() {
+                if (working && due) || over {
+                    app.ok(&Request::Resize { cols: size, rows });
+                    resized.push((size, working));
+                    last_resize = Instant::now();
+                    sizes.next();
+                }
+            } else if over && ready(&screen) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name}: the answer did not end: {seen:?}\n{screen}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let seen = states(&reports);
+        let worked = match (working_since, ended) {
+            (Some(since), Some(ended)) => ended - since,
+            _ => Duration::ZERO,
+        };
+        eprintln!(
+            "{name}: reports {seen:?}; resized (to, while working): {resized:?}; the table showed while working: {shown_while_working}; worked about {} ms",
+            worked.as_millis()
+        );
+        let screen = app.wait_until_still(Duration::from_millis(500));
+        keep_picture(&app, &format!("answer-{name}.png"));
+        assert!(seen.contains(&"Done"), "{name}: no done report: {seen:?}");
+        assert!(
+            resized[0].1,
+            "{name}: the answer ended before it was resized"
+        );
+        let all = app.ok(&Request::Text { history: true });
+        assert!(
+            last_row.is_match(&all) && all.contains("println!"),
+            "{name}: the table or the code is missing:\n{all}"
+        );
+        assert_nothing_leaked(&screen);
+        // The prompt comes back with Up, and goes with Ctrl+C.
+        tap(&app, code::UP, "\u{f700}", "\u{f700}", "");
+        app.wait_until("the prompt again", false, |s| {
+            bare(input_line(s, mark)).starts_with("Reply with a markdown table")
+        });
+        ctrl_c(&app);
+        app.wait_until("the input cleared", false, |s| {
+            !input_line(s, mark).contains("Reply with")
+        });
+        leave_with_ctrl_c(app);
+    }
+}
+
+/// A light palette: the background and the text, the rest Termy Dark's.
+const LIGHT: &str = "[colors]\nbackground = \"#fafafa\"\nforeground = \"#1f2328\"\n";
+
+/// The contrast between two colors, as WCAG reckons it: from 1 to 21.
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let luminance = |color: [u8; 3]| {
+        let channel = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The contrast of what is drawn in a cell against the cell's background, its most
+/// common color.
+fn ink_contrast(image: &Image, window: &Value, padding: [f32; 2], row: usize, col: usize) -> f64 {
+    let scale = window["scale"].as_f64().unwrap();
+    let (width, height) = (
+        number(&window["cell_width"]),
+        number(&window["cell_height"]),
+    );
+    let left = (f64::from(padding[0]) * scale).round() as u64 + col as u64 * width;
+    let top = (f64::from(padding[1]) * scale).round() as u64 + row as u64 * height;
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    for y in top..top + height {
+        for x in left..left + width {
+            *counts.entry(pixel(image, x, y)).or_default() += 1;
+        }
+    }
+    let background = *counts.iter().max_by_key(|(_, count)| **count).unwrap().0;
+    counts
+        .keys()
+        .map(|color| contrast(*color, background))
+        .fold(1.0, f64::max)
+}
+
+/// Starts the agent under the config, takes a picture once its input is ready, and
+/// gives the contrast of its input's mark.
+fn mark_contrast(name: &str, agent: &Agent, ready: Ready, mark: char, config: Option<&str>) -> f64 {
+    let padding = parse(config.unwrap_or("")).unwrap().window.padding;
+    let app = App::start_agent(agent, config);
+    app.wait_until("the input", false, ready);
+    app.wait_for_status("Idle");
+    let screen = app.wait_until_still(Duration::from_millis(500));
+    let row = screen
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with(mark))
+        .map(|(row, _)| row)
+        .last()
+        .unwrap();
+    let image = keep_picture(&app, &format!("theme-{name}.png"));
+    let contrast = ink_contrast(&image, &app.window(), padding, row, 0);
+    leave_with_ctrl_c(app);
+    contrast
+}
+
+/// No prompt sent.
+#[test]
+fn themes_are_readable() {
+    if !wanted("themes_are_readable") {
+        return;
+    }
+    let mut seen = Vec::new();
+    for (palette, config) in [("termy-dark", None), ("light", Some(LIGHT))] {
+        for theme in ["light", "dark-ansi", "light-ansi", "auto"] {
+            let name = format!("claude-{theme}-{palette}");
+            if !only(&name) {
+                continue;
+            }
+            let settings = format!("{{\"theme\":\"{theme}\"}}");
+            let agent = claude(
+                &["--settings", &settings],
+                &[("CLAUDE_CODE_NO_FLICKER", "1")],
+            );
+            seen.push((
+                name.clone(),
+                mark_contrast(&name, &agent, claude_ready, '❯', config),
+            ));
+        }
+        let name = format!("codex-{palette}");
+        if only(&name) {
+            seen.push((
+                name.clone(),
+                mark_contrast(&name, &codex(&[]), codex_ready, '›', config),
+            ));
+        }
+    }
+    for (name, contrast) in &seen {
+        eprintln!("{name}: the input's mark has a contrast of {contrast:.2} to 1");
+    }
+    let unreadable: Vec<_> = seen
+        .iter()
+        .filter(|(_, contrast)| *contrast < 3.0)
+        .collect();
+    assert!(unreadable.is_empty(), "below 3 to 1: {unreadable:?}");
 }

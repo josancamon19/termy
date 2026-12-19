@@ -1250,13 +1250,6 @@ fn save(app: &App, text: &str) {
     std::fs::write(&app.config, text).unwrap();
 }
 
-/// The color of a pixel of a picture, as red, green and blue.
-fn pixel(image: &termy::render::Image, x: u64, y: u64) -> [u8; 3] {
-    let at = ((y * u64::from(image.width) + x) * 4) as usize;
-    let bgra = &image.bgra[at..at + 4];
-    [bgra[2], bgra[1], bgra[0]]
-}
-
 fn picture(app: &App, name: &str) -> termy::render::Image {
     let path = app.folder.join(name);
     app.ok(&Request::Png {
