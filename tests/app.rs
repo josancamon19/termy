@@ -5,268 +5,27 @@
 //! user's shell, config and clipboard are left alone: every app here has a folder,
 //! a config path and a pasteboard of its own.
 
-use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+mod common;
+use common::*;
 use termy::config::{Config, parse};
-use termy::control::{Request, Response, request};
+use termy::control::Request;
 use termy::platform::{Pasteboard, main_display_scale};
 use termy::render::{Renderer, View, read_png, write_png};
 use termy::session::palette::Palette;
 use termy::session::{CellFlags, replay_snapshot};
-
-/// How long anything here waits for the app at most.
-const PATIENCE: Duration = Duration::from_secs(10);
-
-/// The app, started for one test. It is killed, and its folder and pasteboard
-/// removed, when the test is over.
-struct App {
-    child: Child,
-    socket: PathBuf,
-    folder: PathBuf,
-    /// Where `TERMY_CONFIG` points.
-    config: PathBuf,
-    pasteboard: String,
-    stderr: Arc<Mutex<Vec<u8>>>,
-}
-
-impl App {
-    /// Starts the app hidden, with `config` in its config file (none: no file), and
-    /// `program` in its window. Returns once the app answers for its session, or
-    /// has ended.
-    fn start(config: Option<&str>, program: &[&str]) -> App {
-        App::start_with(config, &[], program)
-    }
-
-    /// As [`App::start`], with more in the app's environment.
-    fn start_with(config: Option<&str>, env: &[(&str, &str)], program: &[&str]) -> App {
-        App::start_as("--hidden", config, env, program)
-    }
-
-    /// As [`App::start_with`], shown as `how` says: `--hidden`, or `--inactive` for a
-    /// window on the screen that does not take the keyboard.
-    fn start_as(how: &str, config: Option<&str>, env: &[(&str, &str)], program: &[&str]) -> App {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{}-{number}", std::process::id());
-        let folder = std::env::temp_dir().join(format!("termy-test-app-{id}"));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let socket = folder.join("app.sock");
-        let config_path = folder.join("config.toml");
-        if let Some(text) = config {
-            std::fs::write(&config_path, text).unwrap();
-        }
-        let pasteboard = format!("test-{id}");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_termy"));
-        command
-            .arg(how)
-            .arg("--automation")
-            .arg(&socket)
-            .args(["--pasteboard", &pasteboard])
-            .arg("--")
-            .args(program)
-            .env("TERMY_CONFIG", &config_path)
-            // Nothing a test runs starts in the user's home folder.
-            .env("HOME", &folder)
-            .env_remove("TERMY_TRACE_STARTUP")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        let mut child = command.spawn().unwrap();
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        let mut pipe = child.stderr.take().unwrap();
-        let kept = Arc::clone(&stderr);
-        thread::spawn(move || {
-            let mut buffer = [0u8; 4096];
-            while let Ok(read @ 1..) = pipe.read(&mut buffer) {
-                kept.lock().unwrap().extend_from_slice(&buffer[..read]);
-            }
-        });
-        let mut app = App {
-            child,
-            socket,
-            folder,
-            config: config_path,
-            pasteboard,
-            stderr,
-        };
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            if app.child.try_wait().unwrap().is_some() {
-                return app;
-            }
-            if request(&app.socket, &Request::Status).is_ok_and(|answer| answer.ok) {
-                return app;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the app did not answer: {}",
-                app.stderr()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn ask(&self, asked: &Request) -> Response {
-        request(&self.socket, asked).unwrap()
-    }
-
-    fn ok(&self, asked: &Request) -> String {
-        let answer = self.ask(asked);
-        assert!(answer.ok, "{asked:?}: {answer:?}");
-        answer.output
-    }
-
-    fn window(&self) -> Value {
-        serde_json::from_str(&self.ok(&Request::Window)).unwrap()
-    }
-
-    fn tabs(&self) -> Value {
-        serde_json::from_str(&self.ok(&Request::Tabs)).unwrap()
-    }
-
-    /// Does what a shortcut's action names, in the tab the user is in.
-    fn act(&self, name: &str) {
-        self.ok(&Request::Action { name: name.into() });
-    }
-
-    /// The tab the user is in.
-    fn current(&self) -> u64 {
-        let tabs = self.tabs();
-        let current = listed(&tabs)
-            .into_iter()
-            .filter(|tab| tab.current)
-            .collect::<Vec<_>>();
-        assert_eq!(current.len(), 1, "{tabs}");
-        current[0].tab
-    }
-
-    /// Waits until the screen matches `pattern`, and gives the screen.
-    fn wait(&self, pattern: &str) -> String {
-        self.ok(&Request::Wait {
-            pattern: pattern.into(),
-            timeout_ms: PATIENCE.as_millis() as u64,
-        })
-    }
-
-    /// Waits until the window says `what` of itself.
-    fn wait_for_window(&self, what: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let window = self.window();
-            if what(&window) {
-                return window;
-            }
-            assert!(Instant::now() < deadline, "never so: {window}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// How the app ended, if it ends within `limit`.
-    fn ended_within(&mut self, limit: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return Some(status);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// What the app wrote to its standard error so far.
-    fn stderr(&self) -> String {
-        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
-    }
-
-    /// Waits until the app's standard error holds `text`, and gives all of it.
-    fn wait_for_stderr(&self, text: &str) -> String {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let said = self.stderr();
-            if said.contains(text) {
-                return said;
-            }
-            assert!(Instant::now() < deadline, "never said {text:?}: {said}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        Pasteboard::named(&self.pasteboard).release();
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
 
 /// A renderer as the app makes one for `config` on the main display.
 fn renderer(config: &Config) -> Renderer {
     Renderer::new(config, main_display_scale() as f32)
         .unwrap()
         .0
-}
-
-/// A config whose shell, for the tabs a test opens, is `/bin/sh` and not the user's.
-const SHELL: &str = "[shell]\nprogram = \"/bin/sh\"\nargs = []\n";
-
-/// A shell's prompt at the end of a line: rows are read without their trailing
-/// spaces.
-const PROMPT: &str = "(?m)\\$$";
-
-/// One tab as `tabs` lists it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Listed {
-    tab: u64,
-    window: u64,
-    selected: bool,
-    current: bool,
-}
-
-fn listed(tabs: &Value) -> Vec<Listed> {
-    tabs["tabs"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no tabs: {tabs}"))
-        .iter()
-        .map(|tab| Listed {
-            tab: number(&tab["tab"]),
-            window: number(&tab["window"]),
-            selected: tab["selected"].as_bool().unwrap(),
-            current: tab["current"].as_bool().unwrap(),
-        })
-        .collect()
-}
-
-/// The tabs of each window, in the order the windows and their tab bars show them.
-fn windows(tabs: &Value) -> Vec<Vec<u64>> {
-    let mut windows: Vec<(u64, Vec<u64>)> = Vec::new();
-    for tab in listed(tabs) {
-        match windows.iter_mut().find(|(window, _)| *window == tab.window) {
-            Some((_, tabs)) => tabs.push(tab.tab),
-            None => windows.push((tab.window, vec![tab.tab])),
-        }
-    }
-    windows.into_iter().map(|(_, tabs)| tabs).collect()
-}
-
-fn number(value: &Value) -> u64 {
-    value
-        .as_u64()
-        .unwrap_or_else(|| panic!("not a number: {value}"))
 }
 
 #[test]
@@ -588,44 +347,6 @@ fn an_argument_that_is_not_one_is_said() {
 
 /// A program that shows each byte it is sent, as `cat -v` writes it.
 const SHOWN: [&str; 3] = ["/bin/sh", "-c", "stty raw -echo; printf ready; exec cat -v"];
-
-/// A key event made as macOS makes one, given to the window: down, or up.
-fn ns_key(code: u16, chars: &str, plain: &str, mods: &str, up: bool, repeat: bool) -> Request {
-    Request::NsKey {
-        code,
-        chars: chars.into(),
-        plain: plain.into(),
-        mods: mods.into(),
-        up,
-        repeat,
-    }
-}
-
-/// A key pressed and let go. `code` is the Mac's virtual key code.
-fn tap(app: &App, code: u16, chars: &str, plain: &str, mods: &str) {
-    for up in [false, true] {
-        app.ok(&ns_key(code, chars, plain, mods, up, false));
-    }
-}
-
-/// The Mac's virtual key codes the tests type with.
-mod code {
-    pub const A: u16 = 0;
-    pub const S: u16 = 1;
-    pub const G: u16 = 5;
-    pub const Z: u16 = 6;
-    pub const X: u16 = 7;
-    pub const C: u16 = 8;
-    pub const V: u16 = 9;
-    pub const RETURN: u16 = 36;
-    pub const L: u16 = 37;
-    pub const BACKSPACE: u16 = 51;
-    pub const LEFT: u16 = 123;
-    pub const RIGHT: u16 = 124;
-}
-
-const LEFT: &str = "\u{f702}";
-const RIGHT: &str = "\u{f703}";
 
 #[test]
 fn typed_keys_reach_the_program() {

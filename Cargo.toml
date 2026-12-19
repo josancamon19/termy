@@ -25,6 +25,10 @@ required-features = ["control"]
 name = "app"
 required-features = ["automation"]
 
+[[test]]
+name = "matrix"
+required-features = ["automation"]
+
 [dependencies]
 alacritty_terminal = "0.26"
 bitflags = "2"
