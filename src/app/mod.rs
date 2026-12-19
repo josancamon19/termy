@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
-use termy::config::{self, Config, KeysConfig, NewTabDirectory, OptionAsAlt};
+use termy::config::{self, Config, ConfigError, KeysConfig, NewTabDirectory, OptionAsAlt, Watcher};
 use termy::input::{Action, Bindings, Mods, MouseButton, WheelDelta};
 use termy::platform::tabs as groups;
 use termy::platform::{self, Layer, Pasteboard};
@@ -38,7 +38,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::ModifiersKeyState;
 use winit::platform::macos::{
     ActivationPolicy, ActiveEventLoopExtMacOS, EventLoopBuilderExtMacOS, OptionAsAlt as AltKeys,
-    WindowAttributesExtMacOS,
+    WindowAttributesExtMacOS, WindowExtMacOS,
 };
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -83,6 +83,8 @@ pub enum UserEvent {
     /// `kill` was answered on the automation socket: the app ends.
     #[cfg(feature = "automation")]
     Quit,
+    /// The config file was saved: what it holds now, or why it holds nothing usable.
+    Config(Result<Config, ConfigError>),
 }
 
 /// Runs the app, and gives what it exits with.
@@ -112,10 +114,15 @@ pub fn run() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (config, config_path) = read_config(args.config.as_deref());
+    let (config, config_path, mut message) = read_config(args.config.as_deref());
     trace::step("config");
     let bindings = Bindings::new(&config.keys).unwrap_or_else(|error| {
-        eprintln!("termy: {error}; the default shortcuts are used");
+        let said = format!(
+            "{}: {error} (the default shortcuts are in use)",
+            file_name(&config_path)
+        );
+        eprintln!("termy: {said}");
+        message.get_or_insert(said);
         Bindings::new(&KeysConfig::default()).expect("the default shortcuts")
     });
     platform::keys_repeat_when_held();
@@ -192,6 +199,8 @@ pub fn run() -> ExitCode {
         tabs: Tabs::default(),
         renderers: None,
         proxy,
+        message,
+        watcher: None,
         hidden,
         inactive,
         pasteboard,
@@ -224,6 +233,10 @@ struct App {
     renderers: Option<Rc<Renderers>>,
     /// What wakes the event loop for a tab's news.
     proxy: Arc<OnceLock<EventLoopProxy<UserEvent>>>,
+    /// What every window says on its bottom row: what is wrong with the config.
+    message: Option<String>,
+    /// Watches the config file for saves, once the first window is open.
+    watcher: Option<Watcher>,
     /// The window is never shown: for tests.
     hidden: bool,
     /// The window is shown, and the app is not made the active one.
@@ -285,6 +298,7 @@ impl App {
         };
         if let Some(warning) = warning {
             eprintln!("termy: {warning}");
+            self.message.get_or_insert(warning);
         }
         let config = Rc::clone(&self.config);
         let (width, height) =
@@ -310,6 +324,7 @@ impl App {
             window.scale_factor(),
         )?;
         tab.set_refresh(refresh(&window));
+        tab.set_message(self.message.as_deref());
         // What the session said before there was a window to say it to.
         let changes = tab.mail();
         if let Some(title) = &changes.title {
@@ -338,10 +353,120 @@ impl App {
         );
         debug_assert_eq!(number, FIRST);
         self.tabs.set_current(id);
+        self.watch();
         if changes.close {
             self.close(event_loop, id);
         }
         Ok(())
+    }
+
+    /// Watches the config file: each save comes to the main thread as
+    /// [`UserEvent::Config`].
+    fn watch(&mut self) {
+        let proxy = Arc::clone(&self.proxy);
+        let tell = move |saved| {
+            if let Some(proxy) = proxy.get() {
+                let _ = proxy.send_event(UserEvent::Config(saved));
+            }
+        };
+        match Watcher::start(&self.config_path, tell) {
+            Ok(watcher) => self.watcher = Some(watcher),
+            Err(error) => eprintln!(
+                "termy: {} is not watched for changes: {error}",
+                self.config_path.display()
+            ),
+        }
+    }
+
+    /// Takes in what a save left in the config file: applied when it can be, else
+    /// said in every window while the config before it stays in use.
+    fn reload(&mut self, saved: Result<Config, ConfigError>) {
+        let name = file_name(&self.config_path);
+        let checked = saved.map_err(|error| error.to_string()).and_then(|config| {
+            let bindings = Bindings::new(&config.keys)?;
+            Ok((config, bindings))
+        });
+        let message = match checked {
+            Ok((config, bindings)) => self.apply(config, bindings),
+            Err(error) => Some(format!("{name}: {error} (the config before it is in use)")),
+        };
+        if let Some(message) = &message {
+            eprintln!("termy: {message}");
+        }
+        self.show_message(message);
+    }
+
+    /// Applies a config to every tab: its colors, font and padding, history,
+    /// cursor and shortcuts at once; its window size and shell to what is opened
+    /// next. Says what the user should know: a font that is not there.
+    fn apply(&mut self, config: Config, bindings: Bindings) -> Option<String> {
+        let config = Rc::new(config);
+        let font_changed =
+            config.font != self.config.font || config.window.padding != self.config.window.padding;
+        let mut warning = None;
+        let renderers = match (&self.renderers, font_changed) {
+            (Some(renderers), false) => {
+                renderers.set_config(Rc::clone(&config));
+                Rc::clone(renderers)
+            }
+            _ => {
+                let scale = self
+                    .tabs
+                    .current()
+                    .and_then(|id| self.tabs.get(&id))
+                    .map_or_else(platform::main_display_scale, |open| {
+                        open.window.scale_factor()
+                    });
+                match Renderer::new(&config, scale as f32) {
+                    Ok((renderer, said)) => {
+                        warning = said;
+                        Rc::new(Renderers::new(Rc::clone(&config), renderer, scale))
+                    }
+                    Err(error) => return Some(error),
+                }
+            }
+        };
+        self.renderers = Some(Rc::clone(&renderers));
+        self.bindings = Rc::new(bindings);
+        self.config = Rc::clone(&config);
+        for id in self.tabs.keys() {
+            let Some(open) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            let reconfigured = open.tab.reconfigure(
+                Rc::clone(&config),
+                Rc::clone(&renderers),
+                Rc::clone(&self.bindings),
+                font_changed,
+            );
+            if let Err(error) = reconfigured {
+                warning.get_or_insert(error);
+            }
+            let geometry = open.tab.geometry();
+            open.window
+                .set_resize_increments(Some(PhysicalSize::new(geometry.cell.0, geometry.cell.1)));
+            let (least_width, least_height) =
+                geometry.size_for(MIN_GRID.0.into(), MIN_GRID.1.into());
+            open.window
+                .set_min_inner_size(Some(PhysicalSize::new(least_width, least_height)));
+            open.window
+                .set_option_as_alt(alt_keys(config.keys.option_as_alt));
+            if let Some(view) = view_of(&open.window) {
+                // SAFETY: the view of a window that is open, on the main thread.
+                unsafe { platform::set_window_background(view, config.colors.background) };
+            }
+        }
+        warning
+    }
+
+    /// Shows `message` on the bottom row of every window; `None` takes it away.
+    fn show_message(&mut self, message: Option<String>) {
+        self.message = message;
+        for id in self.tabs.keys() {
+            if let Some(open) = self.tabs.get_mut(&id) {
+                open.tab.set_message(self.message.as_deref());
+            }
+        }
     }
 
     /// A window for a tab, not shown yet, of `size` pixels (inside), with the layer
@@ -476,6 +601,7 @@ impl App {
             window.scale_factor(),
         )?;
         tab.set_refresh(refresh(&window));
+        tab.set_message(self.message.as_deref());
         let changes = tab.mail();
         if let Some(title) = &changes.title {
             window.set_title(title);
@@ -900,6 +1026,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Automation(call) => self.automate(event_loop, call),
             #[cfg(feature = "automation")]
             UserEvent::Quit => self.close_all(event_loop),
+            UserEvent::Config(saved) => self.reload(saved),
         }
     }
 
@@ -1071,17 +1198,17 @@ fn event_loop(quiet: bool) -> Result<EventLoop<UserEvent>, String> {
         .map_err(|error| format!("cannot start: {error}"))
 }
 
-/// The config, and where it is: the file asked for, else the one at the usual
-/// place, where the commented defaults are written at the first start. A file that
-/// cannot be used is said, and the defaults are used.
-fn read_config(asked: Option<&Path>) -> (Config, PathBuf) {
+/// The config, where it is, and what is wrong with it: the file asked for, else
+/// the one at the usual place, where the commented defaults are written at the first
+/// start. A file that cannot be used is said, and the defaults are used.
+fn read_config(asked: Option<&Path>) -> (Config, PathBuf, Option<String>) {
     let path = match asked {
         Some(path) if !path.exists() => {
             eprintln!(
                 "termy: {} is not there; the defaults are used",
                 path.display()
             );
-            return (Config::default(), path.to_owned());
+            return (Config::default(), path.to_owned(), None);
         }
         Some(path) => path.to_owned(),
         None => {
@@ -1095,11 +1222,22 @@ fn read_config(asked: Option<&Path>) -> (Config, PathBuf) {
             path
         }
     };
-    let config = config::load(&path).unwrap_or_else(|error| {
-        eprintln!("termy: {}: {error}; the defaults are used", path.display());
-        Config::default()
-    });
-    (config, path)
+    match config::load(&path) {
+        Ok(config) => (config, path, None),
+        Err(error) => {
+            let message = format!("{}: {error} (the defaults are in use)", file_name(&path));
+            eprintln!("termy: {message}");
+            (Config::default(), path, Some(message))
+        }
+    }
+}
+
+/// The name of a file, without its folders, as messages name the config.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// What opens a file in the user's text editor.

@@ -12,7 +12,9 @@ type Key = (u32, u64);
 
 /// A renderer for each font size and scale in use, made when one is asked for.
 pub struct Renderers {
-    config: Rc<Config>,
+    /// What renderers made from now on are made for: font sizes other than the
+    /// config's come from zooming.
+    config: RefCell<Rc<Config>>,
     made: RefCell<Vec<(Key, Rc<RefCell<Renderer>>)>>,
     /// How many were made after the first.
     #[cfg(test)]
@@ -24,7 +26,7 @@ impl Renderers {
     pub fn new(config: Rc<Config>, first: Renderer, scale: f64) -> Renderers {
         let key = (config.font.size.to_bits(), scale.to_bits());
         Renderers {
-            config,
+            config: RefCell::new(config),
             made: RefCell::new(vec![(key, Rc::new(RefCell::new(first)))]),
             #[cfg(test)]
             making: std::cell::Cell::new(0),
@@ -41,7 +43,7 @@ impl Renderers {
         if let Some((_, renderer)) = made.iter().find(|(made_for, _)| *made_for == key) {
             return Ok(Rc::clone(renderer));
         }
-        let mut config = (*self.config).clone();
+        let mut config = (**self.config.borrow()).clone();
         config.font.size = font_size;
         // The font, if it is not the one asked for, was said when the first was made.
         let (renderer, _) = Renderer::new(&config, scale as f32)?;
@@ -50,6 +52,15 @@ impl Renderers {
         #[cfg(test)]
         self.making.set(self.making.get() + 1);
         Ok(renderer)
+    }
+
+    /// Takes another config whose font and padding are those of this one: the
+    /// renderers made have its colors, and those made from now on all of it.
+    pub fn set_config(&self, config: Rc<Config>) {
+        for (_, renderer) in self.made.borrow().iter() {
+            renderer.borrow_mut().set_colors(&config.colors);
+        }
+        *self.config.borrow_mut() = config;
     }
 
     #[cfg(test)]

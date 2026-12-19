@@ -96,6 +96,15 @@ impl Renderer {
         Ok((renderer, warning))
     }
 
+    /// Takes the colors a renderer has of its own (the cursor's and the selection's)
+    /// from `colors`; the others come with each screen.
+    pub fn set_colors(&mut self, colors: &Colors) {
+        self.cursor = colors.cursor;
+        self.cursor_text = colors.cursor_text;
+        self.selection = colors.selection;
+        self.selection_text = selection_text(colors);
+    }
+
     pub fn metrics(&self) -> Metrics {
         self.cache.metrics()
     }

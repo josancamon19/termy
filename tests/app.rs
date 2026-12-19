@@ -423,9 +423,16 @@ fn a_config_that_does_not_parse_is_said_and_the_defaults_are_used() {
     let said = app.wait_for_stderr("line 1, column");
     assert!(said.contains("config.toml"), "{said}");
     let window = app.window();
+    // The defaults' grid, less the bottom row, where the window says what is wrong.
     assert_eq!(
         (number(&window["cols"]), number(&window["rows"])),
-        (120, 36)
+        (120, 35)
+    );
+    let message = window["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with("config.toml: line 1, column")
+            && message.ends_with("(the defaults are in use)"),
+        "{message}"
     );
     // The file is left as it was.
     assert_eq!(
@@ -1515,4 +1522,142 @@ fn a_new_tab_is_drawn_in_time() {
         times[9]
     );
     assert!(median < 50.0, "median {median:.1} ms");
+}
+
+/// Saves the app's config file, as an editor would in place.
+fn save(app: &App, text: &str) {
+    std::fs::write(&app.config, text).unwrap();
+}
+
+/// The color of a pixel of a picture, as red, green and blue.
+fn pixel(image: &termy::render::Image, x: u64, y: u64) -> [u8; 3] {
+    let at = ((y * u64::from(image.width) + x) * 4) as usize;
+    let bgra = &image.bgra[at..at + 4];
+    [bgra[2], bgra[1], bgra[0]]
+}
+
+fn picture(app: &App, name: &str) -> termy::render::Image {
+    let path = app.folder.join(name);
+    app.ok(&Request::Png {
+        path: path.to_str().unwrap().into(),
+    });
+    read_png(&path).unwrap()
+}
+
+#[test]
+fn a_saved_config_applies_to_every_tab() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.act("new_tab");
+    app.wait(PROMPT);
+    let before = app.window();
+    save(
+        &app,
+        &format!("{SHELL}[colors]\nbackground = \"#203040\"\n[font]\nsize = 18.0\n"),
+    );
+    for tab in [2, 1] {
+        app.ok(&Request::Select { tab });
+        let window = app.wait_for_window(|window| window["background"] == "#203040");
+        assert!(
+            number(&window["cell_height"]) > number(&before["cell_height"]),
+            "{window}"
+        );
+        let image = picture(&app, &format!("tab-{tab}.png"));
+        assert_eq!(pixel(&image, 0, 0), [0x20, 0x30, 0x40]);
+    }
+}
+
+#[test]
+fn a_broken_config_shows_where_and_keeps_the_last_good_one() {
+    let app = App::start(None, &["/bin/sh", "-c", "printf ready; sleep 30"]);
+    app.wait("ready");
+    let before = app.window();
+    save(&app, "[colors]\nbackground = \"red\"\n");
+    let window = app.wait_for_window(|window| window["message"].is_string());
+    let message = window["message"].as_str().unwrap();
+    assert!(
+        message.contains("config.toml") && message.contains("line 2"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("(the config before it is in use)"),
+        "{message}"
+    );
+    assert_eq!(number(&window["rows"]), number(&before["rows"]) - 1);
+    assert_eq!(window["background"], before["background"]);
+    // The row under the grid is the message's, on the theme's yellow.
+    let image = picture(&app, "message.png");
+    let scale = window["scale"].as_f64().unwrap();
+    let (cell_width, cell_height) = (
+        number(&window["cell_width"]),
+        number(&window["cell_height"]),
+    );
+    let x = (12.0 * scale).round() as u64 + cell_width / 2;
+    let y = (10.0 * scale).round() as u64 + number(&window["rows"]) * cell_height + cell_height / 2;
+    assert_eq!(pixel(&image, x, y), [0xe0, 0xc0, 0x71]);
+    save(&app, "[colors]\nbackground = \"#0f1112\"\n");
+    let window = app.wait_for_window(|window| window["message"].is_null());
+    assert_eq!(number(&window["rows"]), number(&before["rows"]));
+}
+
+#[test]
+fn a_mistake_found_at_start_is_shown_until_fixed() {
+    let config = "[keys.bindings]\n\"cmd+t\" = \"new_tab\"\n\"Command+T\" = \"new_tab\"\n";
+    let app = App::start(Some(config), &["/bin/sh", "-c", "printf ready; sleep 30"]);
+    app.wait("ready");
+    let window = app.window();
+    let message = window["message"].as_str().expect("a message");
+    assert!(
+        message.ends_with("(the default shortcuts are in use)"),
+        "{message}"
+    );
+    save(&app, "[keys.bindings]\n\"cmd+t\" = \"new_tab\"\n");
+    app.wait_for_window(|window| window["message"].is_null());
+}
+
+#[test]
+fn a_missing_font_is_said_in_the_window() {
+    let app = App::start(None, &["/bin/sh", "-c", "printf ready; sleep 30"]);
+    app.wait("ready");
+    save(&app, "[font]\nfamily = \"No Such Font\"\n");
+    let window = app.wait_for_window(|window| window["message"].is_string());
+    let message = window["message"].as_str().unwrap();
+    assert!(message.contains("No Such Font"), "{message}");
+    let image = picture(&app, "fallback.png");
+    let background = [0x0f, 0x11, 0x12];
+    let drawn = (0..image.height as u64)
+        .flat_map(|y| (0..image.width as u64).map(move |x| (x, y)))
+        .any(|(x, y)| pixel(&image, x, y) != background);
+    assert!(drawn, "nothing was drawn");
+}
+
+#[test]
+fn shortcuts_and_option_change_on_save() {
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    save(
+        &app,
+        "[colors]\nbackground = \"#203040\"\n[keys]\noption_as_alt = \"both\"\n\
+         [keys.bindings]\n\"ctrl+shift+x\" = { send = \"hi\" }\n",
+    );
+    app.wait_for_window(|window| window["background"] == "#203040");
+    tap(&app, code::X, "\u{18}", "X", "ctrl+shift");
+    tap(&app, code::G, "©", "g", "alt");
+    app.wait(r"^readyhi\^\[g$");
+}
+
+#[test]
+fn new_tabs_take_the_saved_shell() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.wait(PROMPT);
+    save(
+        &app,
+        "[colors]\nbackground = \"#203040\"\n[shell]\nprogram = \"/bin/sh\"\n\
+         args = [\"-c\", \"echo saved-shell; exec sleep 30\"]\n",
+    );
+    app.wait_for_window(|window| window["background"] == "#203040");
+    app.act("new_tab");
+    app.wait("saved-shell");
+    app.ok(&Request::Select { tab: 1 });
+    let text = app.ok(&Request::Text { history: true });
+    assert!(!text.contains("saved-shell"), "{text}");
 }

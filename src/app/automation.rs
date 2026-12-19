@@ -367,6 +367,7 @@ fn window_json(window: &Window, tab: &Tab, number: u64, background: Option<Rgb>)
     json!({
         "tab": number,
         "menus": platform::menu_titles(),
+        "message": tab.message(),
         "width": width,
         "height": height,
         "scale": tab.scale(),

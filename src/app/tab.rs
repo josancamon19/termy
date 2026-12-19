@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use termy::config::Config;
+use termy::config::{Colors, Config};
 use termy::input::{
     Action, Bindings, Clicks, Key, KeyAction, KeyInput, Mods, MouseButton, MouseInput, MouseKind,
     Wheel, WheelDelta, encode_key, encode_mouse, encode_paste,
@@ -19,6 +19,7 @@ use termy::platform;
 use termy::platform::Layer;
 use termy::pty::PtySize;
 use termy::render::{Geometry, Image, Renderer, View};
+use termy::session::palette::Palette;
 use termy::session::snapshot::{Cell, CellFlags, Underline};
 use termy::session::{Mailbox, Scroll, SelectionKind, Session, Side, Snapshot, ViewPoint};
 use unicode_width::UnicodeWidthChar;
@@ -109,6 +110,8 @@ pub struct Tab {
     tab_title: Option<String>,
     /// The folder the shell said it is in (OSC 7), as it said it.
     directory: Option<String>,
+    /// The message on the bottom row, which the grid gives up while it is there.
+    message: Option<String>,
     /// What an input method is putting together.
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
@@ -185,6 +188,7 @@ impl Tab {
             title: None,
             tab_title: None,
             directory: None,
+            message: None,
             composing: None,
             taken: HashSet::new(),
             pointing: Pointing {
@@ -673,14 +677,17 @@ impl Tab {
     /// The screen as the window shows it: the snapshot, with what is being composed
     /// over it.
     fn shown(&self) -> Cow<'_, Snapshot> {
-        match &self.composing {
-            Some(text) => {
-                let mut shown = self.snapshot.clone();
-                compose(&mut shown, text);
-                Cow::Owned(shown)
-            }
-            None => Cow::Borrowed(&self.snapshot),
+        if self.composing.is_none() && self.message.is_none() {
+            return Cow::Borrowed(&self.snapshot);
         }
+        let mut shown = self.snapshot.clone();
+        if let Some(text) = &self.composing {
+            compose(&mut shown, text);
+        }
+        if let Some(message) = &self.message {
+            add_message(&mut shown, message, &self.config.colors);
+        }
+        Cow::Owned(shown)
     }
 
     /// How the screen is drawn: the cursor full while the window has the keyboard.
@@ -696,6 +703,11 @@ impl Tab {
     fn fit(&mut self) {
         let geometry = self.geometry();
         let (cols, rows) = geometry.grid_for(self.size.0, self.size.1);
+        // A message takes the bottom row.
+        let rows = match self.message {
+            Some(_) => rows.saturating_sub(1).max(1),
+            None => rows,
+        };
         let pixels = |size: u32| u16::try_from(size).unwrap_or(u16::MAX);
         self.session.resize(PtySize {
             cols,
@@ -733,6 +745,49 @@ impl Tab {
 
     pub fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    /// Shows `message` on the bottom row, which the grid gives up while it is
+    /// there; `None` gives the row back.
+    pub fn set_message(&mut self, message: Option<&str>) {
+        if self.message.as_deref() == message {
+            return;
+        }
+        self.message = message.map(str::to_owned);
+        self.fit();
+    }
+
+    /// The message on the bottom row.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// Takes a new config: its colors for the program, its history and cursor, its
+    /// shortcuts, and what draws. With `font_changed` the tab goes back to the
+    /// config's font size; else it keeps its own.
+    pub fn reconfigure(
+        &mut self,
+        config: Rc<Config>,
+        renderers: Rc<Renderers>,
+        bindings: Rc<Bindings>,
+        font_changed: bool,
+    ) -> Result<(), String> {
+        let font_size = if font_changed {
+            config.font.size
+        } else {
+            self.font_size
+        };
+        self.renderer = renderers.get(font_size, self.scale)?;
+        self.font_size = font_size;
+        self.renderers = renderers;
+        self.session
+            .set_palette(Palette::from_config(&config.colors));
+        self.session
+            .reconfigure(config.scrollback.lines, config.cursor);
+        self.bindings = bindings;
+        self.config = config;
+        self.fit();
+        Ok(())
     }
 
     /// The folder the program is in: where the shell said it is (OSC 7), else the
@@ -834,6 +889,65 @@ fn compose(screen: &mut Snapshot, text: &str) {
     }
     cursor.col = col.min(screen.cols.saturating_sub(1));
     screen.cursor = Some(cursor);
+}
+
+/// Puts `message` on a row of its own under the screen, after a space and without
+/// control characters, cut to the columns with `…` last when it is cut: in the
+/// theme's background color on its yellow.
+fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
+    let cols = screen.cols;
+    if cols == 0 {
+        return;
+    }
+    let blank = Cell {
+        c: ' ',
+        fg: colors.background,
+        bg: colors.yellow,
+        flags: CellFlags::empty(),
+        underline: Underline::None,
+        underline_color: None,
+        cluster: 0,
+        link: 0,
+    };
+    let mut row = vec![blank; cols];
+    let mut col = 0;
+    let mut cut = false;
+    for c in std::iter::once(' ').chain(message.chars().filter(|c| !c.is_control())) {
+        let width = c.width().unwrap_or(0);
+        if width == 0 {
+            continue;
+        }
+        if col + width > cols {
+            cut = true;
+            break;
+        }
+        row[col] = Cell {
+            c,
+            flags: if width == 2 {
+                CellFlags::WIDE
+            } else {
+                CellFlags::empty()
+            },
+            ..blank
+        };
+        if width == 2 {
+            row[col + 1] = Cell {
+                flags: CellFlags::WIDE_SPACER,
+                ..blank
+            };
+        }
+        col += width;
+    }
+    if cut {
+        let last = cols - 1;
+        if row[last].flags.contains(CellFlags::WIDE_SPACER) && last > 0 {
+            row[last - 1] = blank;
+        }
+        row[last] = Cell { c: '…', ..blank };
+    }
+    screen.cells.extend(row);
+    screen.rows += 1;
+    screen.wrapped.push(false);
 }
 
 /// Whether `c` sets the direction text is laid out in: a title could show other
@@ -1273,6 +1387,33 @@ mod tests {
             ..KeyInput::press(Key::Char('+'), Mods::SUPER)
         };
         assert_eq!(rig.tab.key(plus), Some(Action::FontBigger));
+    }
+
+    #[test]
+    fn the_message_takes_the_bottom_row() {
+        let mut rig = rig("printf ready; exec sleep 30", SIZE);
+        rig.shows("ready");
+        let (cols, rows) = rig.tab.grid();
+        rig.tab.set_message(Some("bad\u{1b}line"));
+        assert_eq!(rig.tab.grid(), (cols, rows - 1));
+        rig.tab.picture().unwrap();
+        let shown = rig.tab.shown();
+        assert_eq!(shown.rows, usize::from(rows));
+        let last = shown.rows - 1;
+        let text: String = (0..shown.cols).map(|col| shown.cell(last, col).c).collect();
+        assert_eq!(text.trim_end(), " badline");
+        let colors = termy::config::Colors::default();
+        let cell = shown.cell(last, 1);
+        assert_eq!((cell.fg, cell.bg), (colors.background, colors.yellow));
+        // Wider than the window: cut, and it says so.
+        rig.tab.set_message(Some(&"x".repeat(500)));
+        let shown = rig.tab.shown();
+        assert_eq!(shown.cell(shown.rows - 1, shown.cols - 1).c, '…');
+        assert_eq!(rig.tab.message(), Some("x".repeat(500).as_str()));
+        rig.tab.set_message(None);
+        assert_eq!(rig.tab.grid(), (cols, rows));
+        rig.tab.picture().unwrap();
+        assert_eq!(rig.tab.shown().rows, usize::from(rows));
     }
 
     #[test]
