@@ -506,7 +506,8 @@ pub fn wanted(test: &str) -> bool {
 }
 
 /// Whether the screen has Claude Code's input box: a line starting with `❯` between
-/// two rules of `─` that each span the whole width.
+/// two rules of `─`, each as wide as the widest line on the screen (the whole width:
+/// a box still drawn for a narrower window is not it).
 pub fn claude_ready(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().collect();
     let width = lines
@@ -515,15 +516,22 @@ pub fn claude_ready(screen: &str) -> bool {
         .max()
         .unwrap_or(0);
     let is_rule =
-        |line: &str| line.chars().count() >= width.min(40) && line.chars().all(|c| c == '─');
+        |line: &str| width > 0 && line.chars().count() == width && line.chars().all(|c| c == '─');
     lines
         .windows(3)
         .any(|lines| is_rule(lines[0]) && lines[1].starts_with('❯') && is_rule(lines[2]))
 }
 
-/// Whether the screen has Codex's composer: a line starting with `›`.
+/// Whether the screen has Codex's composer: the last line starting with `›`, with no
+/// line of the transcript (`•`) below it — a prompt it sent is echoed with a `›` too.
+/// Codex's own pickers (an update, a model) have `›` lines as well: the tests wait for
+/// its `Idle` report too, which it sends at the composer only.
 pub fn codex_ready(screen: &str) -> bool {
-    screen.lines().any(|line| line.starts_with('›'))
+    let lines: Vec<&str> = screen.lines().collect();
+    lines
+        .iter()
+        .rposition(|line| line.starts_with('›'))
+        .is_some_and(|at| !lines[at + 1..].iter().any(|line| line.starts_with('•')))
 }
 
 /// Fails if the screen shows part of an escape sequence as text. (Plan 1's check, from

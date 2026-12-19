@@ -582,6 +582,13 @@ The app needed no change. The tests needed:
   borrows the user's clipboard: `what_was_on_a_pasteboard_can_be_put_back`.
 - Reading a tab in the background: `the_harness_finds_what_a_background_tab_asked_for`.
 
+After the final review the tests ask more of the agents: a long paste's count of lines or
+characters, the input exactly as typed, no prompt sent in the tests that send none (a guard
+on their status reports), the table whole and the agent drawn for the window's width after
+the resize, and focus reports off once an agent has gone. Each check was first seen to
+fail: on a sample, or with the test changed for a moment to do the wrong thing (a paste one
+line short, a key typed twice, Option+Left sent as Cmd+Left).
+
 ### Seen and left as it is
 
 - Codex 0.178.0 has two approval policies, `on-request` (the model decides when to ask) and

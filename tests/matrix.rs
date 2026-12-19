@@ -139,38 +139,50 @@ fn has_line(screen: &str, text: &str) -> bool {
     screen.lines().any(|line| bare(line).starts_with(text))
 }
 
+/// Whether a line starting with `first` (once the agent's marks are off) has one
+/// starting with `second` right below it.
+fn adjacent(screen: &str, first: &str, second: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(bare).collect();
+    lines
+        .windows(2)
+        .any(|pair| pair[0].starts_with(first) && pair[1].starts_with(second))
+}
+
 /// Lines, words and the line's ends, typed as a person would; nothing is sent.
 fn edit(app: &App) {
     type_text(app, "one");
     tap(app, code::RETURN, "\r", "\r", "shift");
     type_text(app, "two");
-    app.wait_until("two lines", false, |s| {
-        has_line(s, "one") && has_line(s, "two")
-    });
+    app.wait_until("two lines", false, |s| adjacent(s, "one", "two"));
     // Option+Backspace: the word before the cursor.
     tap(app, code::BACKSPACE, "\u{7f}", "\u{7f}", "alt");
-    app.wait_until("two deleted", false, |s| !s.contains("two"));
-    type_text(app, "three");
-    // Cmd+Left and Cmd+Right: the line's start and end.
+    app.wait_until("two deleted", false, |s| !has_line(s, "two"));
+    type_text(app, "three four");
+    // Cmd+Left and Cmd+Right: the line's two ends.
     tap(app, code::LEFT, LEFT, LEFT, "cmd");
     type_text(app, "X");
     tap(app, code::RIGHT, RIGHT, RIGHT, "cmd");
     type_text(app, "Y");
-    app.wait_until("XthreeY", false, |s| s.contains("XthreeY"));
-    // Option+Left: a word back.
+    app.wait_until("Xthree fourY", false, |s| has_line(s, "Xthree fourY"));
+    // Option+Left: a word back, not to the line's start.
     tap(app, code::LEFT, LEFT, LEFT, "alt");
     type_text(app, "Z");
-    app.wait_until("ZXthreeY", false, |s| s.contains("ZXthreeY"));
-    // Option+Right: a word on, which here is the line's end.
+    app.wait_until("Xthree ZfourY", false, |s| has_line(s, "Xthree ZfourY"));
+    // Option+Right from the line's start: a word on, not to the line's end (to the
+    // end of the word, or to the start of the next one).
+    tap(app, code::LEFT, LEFT, LEFT, "cmd");
     tap(app, code::RIGHT, RIGHT, RIGHT, "alt");
     type_text(app, "W");
-    app.wait_until("ZXthreeYW", false, |s| s.contains("ZXthreeYW"));
+    app.wait_until("a word on", false, |s| {
+        has_line(s, "XthreeW ZfourY") || has_line(s, "Xthree WZfourY")
+    });
     // Ctrl+J: a line of its own.
     tap(app, code::J, "\n", "j", "ctrl");
-    type_text(app, "four");
-    let screen = app.wait_until("four on a line", false, |s| has_line(s, "four"));
-    assert!(has_line(&screen, "one"), "{screen}");
+    type_text(app, "five");
+    let screen = app.wait_until("five below", false, |s| adjacent(s, "Xthree", "five"));
+    assert!(adjacent(&screen, "one", "Xthree"), "{screen}");
     assert_nothing_leaked(&screen);
+    assert_nothing_sent(app, "editing");
     ctrl_c(app);
 }
 
@@ -224,6 +236,7 @@ fn menus(app: &App) {
             .any(|line| line.contains("notes.md") && !line.contains("@notes.md"))
     });
     tap(app, code::ESCAPE, "\u{1b}", "\u{1b}", "");
+    assert_nothing_sent(app, "the menus");
     ctrl_c(app);
 }
 
@@ -249,8 +262,8 @@ fn menus_open_in_both_agents() {
 }
 
 /// Types `abc` the moment the agent's input shows, before it may have switched its
-/// keyboard protocol on, and `def` once it has: the input reads `abcdef`, once.
-fn early_keys(app: &App, agent: &str) {
+/// keyboard protocol on, and `def` once it has: the input reads `abcdef`, exactly.
+fn early_keys(app: &App, agent: &str, mark: char) {
     let protocol = |app: &App| modes(app)["keys"]["kitty"] != 0;
     let on = protocol(app);
     type_text(app, "abc");
@@ -258,17 +271,19 @@ fn early_keys(app: &App, agent: &str) {
         "{agent}: the keyboard protocol was {} when abc was typed",
         if on { "on" } else { "off" }
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !protocol(app) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{agent}: no keyboard protocol"
-        );
+        assert!(Instant::now() < deadline, "{agent}: no keyboard protocol");
         std::thread::sleep(Duration::from_millis(20));
     }
     type_text(app, "def");
     let screen = app.wait_until("abcdef", false, |s| s.contains("abcdef"));
-    assert_eq!(screen.matches("abc").count(), 1, "{agent}:\n{screen}");
+    assert_eq!(
+        bare(input_line(&screen, mark)),
+        "abcdef",
+        "{agent}:\n{screen}"
+    );
+    assert_nothing_sent(app, agent);
     ctrl_c(app);
 }
 
@@ -280,11 +295,11 @@ fn keys_typed_at_once_arrive_once() {
     }
     let app = App::start_agent(&claude(&[], &[("CLAUDE_CODE_NO_FLICKER", "1")]), None);
     app.wait_until("the input box", false, claude_ready);
-    early_keys(&app, "claude");
+    early_keys(&app, "claude", '❯');
     leave_with_ctrl_c(app);
     let app = App::start_agent(&codex(&[]), None);
     app.wait_until("the composer", false, codex_ready);
-    early_keys(&app, "codex");
+    early_keys(&app, "codex", '›');
     leave_with_ctrl_c(app);
 }
 
@@ -335,24 +350,39 @@ fn a_large_paste_arrives_whole_in_both_agents() {
         .map(|n| format!("line {n}"))
         .collect::<Vec<_>>()
         .join("\n");
-    for ((agent, ready), collapsed) in both_agents()
-        .into_iter()
-        .zip(["[Pasted text", "[Pasted Content"])
-    {
+    // Each agent's label for a long paste, with what it counts of it: Claude Code the
+    // lines after the first, Codex the characters.
+    let labels = [
+        (
+            "[Pasted text",
+            format!("+{} lines", text.lines().count() - 1),
+        ),
+        ("[Pasted Content", format!("{} chars", text.chars().count())),
+    ];
+    let pasted = text.clone();
+    for ((agent, ready), (collapsed, count)) in both_agents().into_iter().zip(labels) {
         let app = start_ready(&agent, ready);
-        assert!(Pasteboard::named(&app.pasteboard).set_text(&text));
+        assert!(Pasteboard::named(&app.pasteboard).set_text(&pasted));
         cmd_v(&app);
-        let shown = |s: &str| s.contains(collapsed) || s.contains("line 400");
-        let screen = app.wait_until("the paste", false, shown);
-        let line = screen.lines().find(|line| shown(line)).unwrap_or_default();
+        let screen = app.wait_until("the paste", false, |s| s.contains(collapsed));
+        let line = screen
+            .lines()
+            .find(|line| line.contains(collapsed))
+            .unwrap();
         eprintln!(
             "{}: the paste shows as {:?}",
             agent.name,
             bare(line).trim_end()
         );
+        assert!(
+            line.contains(&count),
+            "{}: not all of it arrived: {line}",
+            agent.name
+        );
         assert_nothing_leaked(&screen);
         ctrl_c(&app);
-        app.wait_until("the paste cleared", false, |s| !shown(s));
+        app.wait_until("the paste cleared", false, |s| !s.contains(collapsed));
+        assert_nothing_sent(&app, agent.name);
         assert_eq!(app.stderr(), "", "{}", agent.name);
         leave_with_ctrl_c(app);
     }
@@ -378,6 +408,7 @@ fn an_image_path_with_spaces_is_attached() {
         });
         let screen = app.wait_until("[Image #2]", false, |s| s.contains("[Image #2]"));
         assert_nothing_leaked(&screen);
+        assert_nothing_sent(&app, agent.name);
         ctrl_c(&app);
         leave_with_ctrl_c(app);
     }
@@ -450,11 +481,15 @@ fn the_real_clipboard_gives_an_image_to_both_agents() {
     }
     let general = Pasteboard::general();
     let borrowed = Borrowed(general.items());
-    let png = folder_of("claude").join("clipboard.png");
-    picture_at(&png);
-    assert!(general.set_png(&std::fs::read(&png).unwrap()));
+    let path = folder_of("claude").join("clipboard.png");
+    picture_at(&path);
+    let png = std::fs::read(&path).unwrap();
+    assert!(general.set_png(&png));
     for (agent, ready) in both_agents() {
         let app = start_ready(&agent, ready);
+        // In tests the app pastes from a pasteboard of its own: the picture goes there
+        // too, so that Cmd+V finds it as it finds it on the clipboard.
+        assert!(Pasteboard::named(&app.pasteboard).set_png(&png));
         for (keys, chars, mods) in [("Ctrl+V", "\u{16}", "ctrl"), ("Cmd+V", "v", "cmd")] {
             tap(&app, code::V, chars, "v", mods);
             std::thread::sleep(Duration::from_secs(3));
@@ -466,11 +501,14 @@ fn the_real_clipboard_gives_an_image_to_both_agents() {
             eprintln!("{}: {keys} shows {shown:?}", agent.name);
             ctrl_c(&app);
         }
+        assert_nothing_sent(&app, agent.name);
         leave_with_ctrl_c(app);
     }
     let saved = borrowed.0.clone();
     drop(borrowed);
-    assert_eq!(sorted(general.items()), sorted(saved));
+    if let Err(told) = same_items(&saved, &general.items()) {
+        panic!("{told}");
+    }
 }
 
 /// Whether the run is for this case: all of them, or those whose names start with
@@ -520,11 +558,9 @@ fn answers_stream_through_a_resize() {
     if !wanted("answers_stream_through_a_resize") {
         return;
     }
-    // A row of the table: a line of two numbers apart, with or without bars (Codex
-    // draws only rules between rows).
-    let row =
-        |a: &str, b: &str| Regex::new(&format!(r"(?m)^[ \t│|]*{a}[ \t│|]+{b}[ \t│|]*$")).unwrap();
-    let (first_row, last_row) = (row("1", "1"), row("12", "144"));
+    // The table's first row: a line of 1 and 1, with or without bars (Codex draws only
+    // rules between rows).
+    let first_row = Regex::new(r"(?m)^[ \t│|]*1[ \t│|]+1[ \t│|]*$").unwrap();
     let runs: [(&str, Agent, Ready, char); 3] = [
         (
             "claude-full-screen",
@@ -550,25 +586,14 @@ fn answers_stream_through_a_resize() {
             number(&window["cols"]) as u16,
             number(&window["rows"]) as u16,
         );
-        type_text(&app, TABLE_PROMPT);
-        let squeezed = |s: &str| s.split_whitespace().collect::<String>();
-        app.wait_until("the prompt typed", false, |s| {
-            squeezed(s).contains("printsthem.")
-        });
-        // Keys that come fast are a paste to Codex for a moment, and Enter in it a new
-        // line: Enter comes once the screen is still.
-        app.wait_until_still(Duration::from_millis(500));
-        tap(&app, code::RETURN, "\r", "\r", "");
+        send_prompt(&app, TABLE_PROMPT);
         // Until the answer is over: every screen read is checked, and the window is
-        // made narrow once the answer has begun to show (or once the agent has worked
-        // for a second, should no row of the table have shown by then), and wide again
-        // a moment later.
+        // made 80 columns wide once the table's first row shows, and wide again a
+        // moment later. Each resize is kept with whether the agent was working and
+        // whether the table was showing.
         let mut reports = Vec::new();
-        let mut working_since: Option<Instant> = None;
-        let mut ended: Option<Instant> = None;
-        let mut shown_while_working = false;
         let mut sizes = [80, cols].into_iter().peekable();
-        let mut resized: Vec<(u16, bool)> = Vec::new();
+        let mut resized: Vec<(u16, bool, bool)> = Vec::new();
         let mut last_resize = Instant::now();
         let deadline = Instant::now() + AGENT_PATIENCE;
         loop {
@@ -578,22 +603,16 @@ fn answers_stream_through_a_resize() {
             let seen = states(&reports);
             let working = seen.last() == Some(&"Working");
             let over = seen.contains(&"Working") && !working && seen.last() != Some(&"Blocked");
-            if working {
-                working_since.get_or_insert_with(Instant::now);
-                shown_while_working |= first_row.is_match(&screen);
-            } else if over {
-                ended.get_or_insert_with(Instant::now);
-            }
-            let worked = working_since.map_or(Duration::ZERO, |since| since.elapsed());
+            let showing = first_row.is_match(&screen);
             let due = if resized.is_empty() {
-                first_row.is_match(&screen) || worked >= Duration::from_secs(1)
+                showing
             } else {
                 last_resize.elapsed() >= Duration::from_millis(300)
             };
             if let Some(&size) = sizes.peek() {
                 if (working && due) || over {
                     app.ok(&Request::Resize { cols: size, rows });
-                    resized.push((size, working));
+                    resized.push((size, working, showing));
                     last_resize = Instant::now();
                     sizes.next();
                 }
@@ -607,25 +626,28 @@ fn answers_stream_through_a_resize() {
             std::thread::sleep(Duration::from_millis(50));
         }
         let seen = states(&reports);
-        let worked = match (working_since, ended) {
-            (Some(since), Some(ended)) => ended - since,
-            _ => Duration::ZERO,
-        };
-        eprintln!(
-            "{name}: reports {seen:?}; resized (to, while working): {resized:?}; the table showed while working: {shown_while_working}; worked about {} ms",
-            worked.as_millis()
-        );
+        eprintln!("{name}: reports {seen:?}; resized (to, working, table showing): {resized:?}");
+        // Drawn again for the whole width, with the table whole on the screen.
+        let width = usize::from(cols);
+        app.wait_until(&format!("{name} drawn for {width} columns"), false, |s| {
+            drawn_at(s, width, mark)
+        });
         let screen = app.wait_until_still(Duration::from_millis(500));
         keep_picture(&app, &format!("answer-{name}.png"));
         assert!(seen.contains(&"Done"), "{name}: no done report: {seen:?}");
         assert!(
-            resized[0].1,
-            "{name}: the answer ended before it was resized"
+            resized[0].1 && resized[0].2,
+            "{name}: the first resize did not come while the table was showing: {resized:?}"
+        );
+        assert!(drawn_at(&screen, width, mark), "{name}:\n{screen}");
+        assert!(
+            table_whole(&screen),
+            "{name}: the table is not whole:\n{screen}"
         );
         let all = app.ok(&Request::Text { history: true });
         assert!(
-            last_row.is_match(&all) && all.contains("println!"),
-            "{name}: the table or the code is missing:\n{all}"
+            all.contains("println!"),
+            "{name}: the code is missing:\n{all}"
         );
         assert_nothing_leaked(&screen);
         // The prompt comes back with Up, and goes with Ctrl+C.
@@ -1085,6 +1107,58 @@ fn under_a_shell(agent: Agent) -> Agent {
     }
 }
 
+/// Whether a program left the terminal as a shell wants it: no mouse reports, no
+/// keyboard protocol, bracketed paste off, the main screen, the cursor shown and no
+/// focus reports (a shell left with them gets `ESC [ I` at its prompt on every switch).
+fn left_clean(modes: &Value) -> bool {
+    !takes_the_mouse(modes)
+        && modes["keys"]["kitty"] == 0
+        && modes["bracketed_paste"] == false
+        && modes["alt_screen"] == false
+        && modes["show_cursor"] == true
+        && modes["focus_events"] == false
+}
+
+/// Runs without the agents.
+#[test]
+fn a_program_that_leaves_focus_reports_on_does_not_leave_cleanly() {
+    let leaves = format!(r"printf '\033[?1004h'; printf {BACK}; exec cat");
+    let app = App::start(None, &["/bin/sh", "-c", &leaves]);
+    app.wait(BACK);
+    let modes = modes(&app);
+    assert!(!left_clean(&modes), "{modes}");
+}
+
+/// Runs without the agents.
+#[test]
+fn claude_is_ready_only_with_its_input_box_across_the_screen() {
+    let status = format!("{}x", " ".repeat(119));
+    let screen = |width: usize| {
+        let rule = "─".repeat(width);
+        format!(" ▐▛███▛█   Claude Code\n{status}\n{rule}\n❯\u{a0}\n{rule}\n  ⏵⏵ auto mode on")
+    };
+    assert!(claude_ready(&screen(120)));
+    assert!(
+        !claude_ready(&screen(80)),
+        "a box drawn for 80 columns in 120"
+    );
+}
+
+/// Runs without the agents.
+#[test]
+fn codex_is_ready_only_with_its_composer_below_the_transcript() {
+    let sent = "› Reply with the word ok.\n\n• ok\n\nWorked for 1s";
+    assert!(
+        !codex_ready(sent),
+        "the prompt it echoed is not its composer"
+    );
+    let composer = format!("{sent}\n\n› Ask Codex to do anything\n\n  GPT-6-Luna low fast · ~/x");
+    assert!(codex_ready(&composer));
+    assert!(codex_ready(
+        "  >_ OpenAI Codex (v0.178.0)\n\n› Ask Codex to do anything"
+    ));
+}
+
 /// No prompt sent.
 #[test]
 fn leaving_an_agent_gives_the_shell_back() {
@@ -1131,11 +1205,7 @@ fn leaving_an_agent_gives_the_shell_back() {
         let screen = app.wait_until(BACK, false, |s| s.contains(BACK));
         assert_nothing_leaked(&screen);
         let modes = modes(&app);
-        let clean = !takes_the_mouse(&modes)
-            && modes["keys"]["kitty"] == 0
-            && modes["bracketed_paste"] == false
-            && modes["alt_screen"] == false
-            && modes["show_cursor"] == true;
+        let clean = left_clean(&modes);
         eprintln!(
             "{name}: {} {modes}",
             if clean { "clean" } else { "NOT CLEAN" }
@@ -1264,4 +1334,151 @@ fn a_background_codex_that_asks_is_marked() {
         "{reports:?}\n{screen}"
     );
     leave_tab_1(&app);
+}
+
+/// Whether the screen's table of squares is whole: a row for every number from the
+/// first one shown to 12, in order, once each, with its square right.
+fn table_whole(screen: &str) -> bool {
+    let row = Regex::new(r"^[ \t│|]*(\d+)[ \t│|]+(\d+)[ \t│|]*$").unwrap();
+    let rows: Vec<(u32, u32)> = screen
+        .lines()
+        .filter_map(|line| row.captures(line))
+        .filter_map(|found| Some((found[1].parse().ok()?, found[2].parse().ok()?)))
+        .collect();
+    let Some(&(first, _)) = rows.first() else {
+        return false;
+    };
+    rows == (first..=12).map(|n| (n, n * n)).collect::<Vec<_>>()
+}
+
+/// Whether the agent has drawn itself for `cols` columns: Claude Code's input box
+/// spans them, and Codex's echo of the long prompt is cut one short of them (it
+/// leaves the last column empty).
+fn drawn_at(screen: &str, cols: usize, mark: char) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let width = |line: &str| line.chars().count();
+    if mark == '❯' {
+        let rule = |line: &str| width(line) == cols && line.chars().all(|c| c == '─');
+        lines
+            .windows(3)
+            .any(|lines| rule(lines[0]) && lines[1].starts_with('❯') && rule(lines[2]))
+    } else {
+        lines
+            .iter()
+            .any(|line| line.starts_with("› Reply with") && width(line) + 1 == cols)
+    }
+}
+
+/// Whether the clipboard holds what it held; a difference is told by the kinds and
+/// sizes of what was there, never by its contents.
+fn same_items(before: &[Item], after: &[Item]) -> Result<(), String> {
+    let (before, after) = (sorted(before.to_vec()), sorted(after.to_vec()));
+    if before == after {
+        return Ok(());
+    }
+    let shape = |items: &[Item]| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.iter()
+                    .map(|(kind, bytes)| format!("{kind} ({} bytes)", bytes.len()))
+                    .collect()
+            })
+            .collect()
+    };
+    Err(format!(
+        "the clipboard was not put back as it was (what it holds is not shown): before {:?}, after {:?}",
+        shape(&before),
+        shape(&after)
+    ))
+}
+
+/// Fails if the agent reported work since its reports were read last: in a test that
+/// sends no prompt, a key meant to edit (Shift+Enter, Ctrl+J) sent the input instead.
+fn assert_nothing_sent(app: &App, what: &str) {
+    let reports = app.status();
+    assert!(
+        !states(&reports).contains(&"Working"),
+        "{what}: a prompt was sent: {reports:?}"
+    );
+}
+
+/// Runs without the agents.
+#[test]
+fn a_table_is_whole_only_with_every_row_from_the_first_shown_to_12() {
+    let row = |n: u32| format!("│ {n} │ {} │", n * n);
+    let whole = (5..=12).map(row).collect::<Vec<_>>().join("\n├───┼───┤\n");
+    assert!(table_whole(&format!("│ n │ n² │\n{whole}\n\nfn main() {{")));
+    assert!(!table_whole(&whole.replace(&row(7), "")), "a row missing");
+    assert!(
+        !table_whole(&whole.replace("│ 9 │ 81 │", "│ 9 │ 18 │")),
+        "a row wrong"
+    );
+    assert!(
+        !table_whole(&format!("{whole}\n{}", row(12))),
+        "a row twice"
+    );
+    assert!(
+        !table_whole(&format!("{}\n{whole}", row(9))),
+        "rows out of order"
+    );
+    let codex = (3..=12)
+        .map(|n| format!("        {n}        {}", n * n))
+        .collect::<Vec<_>>()
+        .join("\n  ────────  ────────\n");
+    assert!(table_whole(&codex));
+    assert!(!table_whole("no table here"));
+}
+
+/// Runs without the agents.
+#[test]
+fn an_agent_drawn_at_the_old_width_is_seen() {
+    let claude = |width: usize| {
+        let rule = "─".repeat(width);
+        format!("│ 12 │ 144 │\n{rule}\n❯\u{a0}\n{rule}")
+    };
+    assert!(drawn_at(&claude(120), 120, '❯'));
+    assert!(!drawn_at(&claude(80), 120, '❯'));
+    // Codex leaves the last column empty: its echo of a long prompt is cut one short.
+    let codex = |width: usize| {
+        let echo: String = "› Reply with a markdown table of the numbers 1 to 12"
+            .chars()
+            .chain(std::iter::repeat('x'))
+            .take(width - 2)
+            .chain(['…'])
+            .collect();
+        format!("{echo}\n• done\n\n› Ask Codex to do anything")
+    };
+    assert!(drawn_at(&codex(120), 120, '›'));
+    assert!(!drawn_at(&codex(80), 120, '›'));
+}
+
+/// Runs without the agents.
+#[test]
+fn a_clipboard_put_back_wrong_is_told_without_its_contents() {
+    let item = |bytes: &[u8]| -> Vec<Item> {
+        vec![vec![("public.utf8-plain-text".to_owned(), bytes.to_vec())]]
+    };
+    let before = item(b"my secret words");
+    assert_eq!(same_items(&before, &before), Ok(()));
+    for after in [item(b"other"), item(b"my secret wordz"), Vec::new()] {
+        let told = same_items(&before, &after).unwrap_err();
+        assert!(told.contains("public.utf8-plain-text (15 bytes)"), "{told}");
+        assert!(
+            !told.contains("secret") && !told.contains("other"),
+            "{told}"
+        );
+    }
+}
+
+/// Runs without the agents: a program that reports work in a test that sends no prompt
+/// is caught.
+#[test]
+#[should_panic(expected = "was sent")]
+fn the_guard_sees_a_prompt_that_was_sent() {
+    let works = r"printf '\033]7501;state=working\033\\ready'; sleep 30";
+    let app = App::start(None, &["/bin/sh", "-c", works]);
+    app.wait("ready");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_nothing_sent(&app, "the test");
 }
