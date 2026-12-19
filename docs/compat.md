@@ -500,6 +500,24 @@ Tabs dragged to reorder, torn off and merged back; the Dock badge seen; Cmd pres
 with the pointer still over a link; Cmd+click opening Zed for real; an image on the real
 clipboard pasted with Cmd+V and with Ctrl+V into both agents (the tests use a pasteboard of
 their own, which the agents do not read); the tab bar has no `+` button (Cmd+T opens a tab).
+From the final review: Ctrl+Tab and Ctrl+Cmd+F with the Window menu there (AppKit may give
+its own tab and full-screen items those keys before Termy's shortcuts); whether a tab in the
+background stops drawing while an agent streams in it; Cmd+click on a link to an app or a
+`.command` behind a symlink or a `..`, on a Mac without zed: the Finder shows it, nothing runs.
+
+### After the final review
+
+- A Cmd+click opens the link under the pointer on the screen as it is: the link is found again
+  with every new frame while Cmd is held, so output that replaced or moved it cannot leave the
+  click on an old one.
+- What `open` would run is judged by the path written and by the one it leads to (links,
+  `..`, Finder aliases), also when the config's command is `open`; Finder is shown the path it
+  leads to.
+- Whether a file a program named is there is asked on a thread of its own and given up on
+  after 15 ms: a network volume that went away cannot hold the windows, and nothing is looked
+  at under `/net`, `/Network` or `/home`, which the system would mount from the network. A
+  link is opened on a thread of its own.
+
 
 ## Notes for later plans
 

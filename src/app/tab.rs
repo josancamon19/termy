@@ -332,6 +332,7 @@ impl Tab {
             self.wanted = false;
             return Frame::Nothing;
         }
+        self.rehover();
         // None to be had: the system is behind. The frame comes a little later.
         let asked = Instant::now();
         let Some(drawable) = self.layer.next() else {
@@ -840,6 +841,7 @@ impl Tab {
         if self.session.try_snapshot(&mut self.snapshot) {
             // Newer than what the window shows, which then shows it too.
             self.wanted = true;
+            self.rehover();
         }
         let view = self.view();
         self.renderer.borrow_mut().image(&self.shown(), view)
@@ -872,6 +874,16 @@ impl Tab {
         if hovered != self.hovered {
             self.hovered = hovered;
             self.wanted = true;
+        }
+    }
+
+    /// Finds the link under the pointer again, while Cmd is held: the screen changed
+    /// under it.
+    fn rehover(&mut self) {
+        if let Some((_, true)) = self.hovered_at {
+            let (cell, _) = self.cell_at_pointer();
+            self.hovered = self.link_at(cell);
+            self.hovered_at = Some((cell, true));
         }
     }
 
@@ -1855,6 +1867,58 @@ mod tests {
         assert!(asked.elapsed() < ms(200), "{:?}", asked.elapsed());
         assert_eq!(rig.tab.link_at_pointer(), None);
         assert_ne!(rig.tab.pointer(), Pointer::Hand);
+    }
+
+    #[test]
+    fn the_link_under_the_pointer_follows_the_screen() {
+        let script = r"printf '\033]8;;https://a.test/\033\\AAAA\033]8;;\033\\'; read line; printf '\033[H\033[2J\033]8;;https://b.test/\033\\BBBB\033]8;;\033\\'; exec sleep 30";
+        let mut replaced = rig(script, SIZE);
+        replaced.shows("AAAA");
+        hover_over(&mut replaced, 1, true);
+        assert_eq!(
+            replaced.tab.link_at_pointer(),
+            Some(Opening::Url("https://a.test/".into()))
+        );
+        // Another link where it was, the pointer still: the next frame finds it.
+        replaced.tab.session().write(b"\n".to_vec());
+        replaced.shows("BBBB");
+        let later = Instant::now() + Duration::from_secs(1);
+        assert_eq!(replaced.tab.frame(later), Frame::Drawn);
+        assert_eq!(
+            replaced.tab.link_at_pointer(),
+            Some(Opening::Url("https://b.test/".into()))
+        );
+        let now = Instant::now();
+        replaced
+            .tab
+            .button(MouseButton::Left, true, Mods::SUPER, now);
+        replaced
+            .tab
+            .button(MouseButton::Left, false, Mods::SUPER, now);
+        assert_eq!(
+            replaced.tab.take_opening(),
+            Some(Opening::Url("https://b.test/".into()))
+        );
+
+        // An address that scrolls away from under the pointer takes its underline.
+        let script =
+            r"printf '\n\nsee https://c.test/x'; read line; printf '\033[S moved'; exec sleep 30";
+        let mut scrolled = rig(script, SIZE);
+        scrolled.shows("c.test");
+        scrolled.tab.picture().unwrap();
+        to(&mut scrolled, 2, 8, Left, Mods::SUPER, Instant::now());
+        assert!(scrolled.tab.link_at_pointer().is_some());
+        scrolled.tab.session().write(b"\n".to_vec());
+        scrolled.shows("moved");
+        scrolled.tab.picture().unwrap();
+        assert_eq!(scrolled.tab.link_at_pointer(), None);
+        let shown = scrolled.tab.shown();
+        assert!(
+            shown
+                .cells
+                .iter()
+                .all(|cell| cell.underline == Underline::None)
+        );
     }
 
     #[test]

@@ -1087,8 +1087,10 @@ mod tests {
     fn scenario_a_descriptor_without_close_on_exec() {
         // As AppKit and Metal leave some: a descriptor without the flag, far from
         // the ones a child opens for itself.
+        // SAFETY: a path that ends in a nul, and flags of `open`.
         let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
         assert!(null >= 0);
+        // SAFETY: copies a live descriptor of our own to one from 100 up.
         let far = unsafe { libc::fcntl(null, libc::F_DUPFD, 100) };
         assert!(far >= 100);
         let seen = read_all(&sh("ls /dev/fd | tr '\\n' ' '"), 5);
@@ -1097,6 +1099,7 @@ mod tests {
             !listed.contains(&far.to_string().as_str()),
             "the program got {far}: {seen}"
         );
+        // SAFETY: closes the two descriptors this test opened, once each.
         unsafe {
             libc::close(far);
             libc::close(null);
