@@ -78,14 +78,24 @@ struct Inner {
     /// Startup tracing needs the first redraw even if a resize already
     /// scheduled a frame before the program wrote anything.
     redraw_delivered: bool,
+    /// Session redraws, including those covered by a scheduled frame.
+    redraws: u64,
 }
 
 impl Mailbox {
     /// A frame already scheduled by the UI will read the latest screen.
     /// No need to wake the event loop on every read until then. The UI
     /// re-arms this *before* trying the engine so no update can be lost.
-    pub fn defer_redraw(&self, pending: bool) {
-        lock(&self.inner).deferred = pending;
+    /// Return the redraw count at that boundary for key timing.
+    pub fn defer_redraw(&self, pending: bool) -> u64 {
+        let mut inner = lock(&self.inner);
+        inner.deferred = pending;
+        inner.redraws
+    }
+
+    /// Sample the count at a key press without changing wakeup scheduling.
+    pub fn redraws(&self) -> u64 {
+        lock(&self.inner).redraws
     }
 
     /// Deliver a completed lookup even if the tab is covered.
@@ -111,14 +121,13 @@ impl Mailbox {
         mem::take(&mut inner.mail)
     }
 
-    fn post(&self, event: SessionEvent, defer_redraw: bool) {
+    fn post(&self, event: SessionEvent, from_session: bool) {
         let mut inner = lock(&self.inner);
-        if defer_redraw
-            && inner.deferred
-            && inner.redraw_delivered
-            && matches!(event, SessionEvent::Wake)
-        {
-            return;
+        if from_session && matches!(event, SessionEvent::Wake) {
+            inner.redraws = inner.redraws.wrapping_add(1);
+            if inner.deferred && inner.redraw_delivered {
+                return;
+            }
         }
         if !inner.mail.fold(event) || mem::replace(&mut inner.woken, true) {
             return;
@@ -165,6 +174,22 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         mailbox.defer_redraw(false);
         mailbox.send(SessionEvent::Wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tracing_counts_deferred_session_redraws_without_extra_wakes() {
+        let (mailbox, wakes) = counted();
+        mailbox.send(SessionEvent::Wake);
+        assert!(mailbox.take().redraw);
+        mailbox.defer_redraw(true);
+        mailbox.send(SessionEvent::Wake);
+        let before = mailbox.redraws();
+        mailbox.send(SessionEvent::Wake);
+        assert_eq!(mailbox.defer_redraw(false), before + 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        mailbox.lookup_ready();
+        assert_eq!(mailbox.redraws(), before + 1);
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 

@@ -190,9 +190,8 @@ pub struct Tab {
     cursor_on: bool,
     /// When a blinking cursor shows or hides next.
     blink_at: Option<Instant>,
-    /// When keys are traced: when the key not yet on screen was pressed, and whether
-    /// the program wrote since.
-    traced_key: Option<(Instant, bool)>,
+    /// The key press and the session redraw count at that instant.
+    traced_key: Option<(Instant, u64)>,
 }
 
 /// The pointer and its buttons.
@@ -300,9 +299,6 @@ impl Tab {
         if mail.redraw || mail.blinking_changed {
             self.wanted = true;
         }
-        if let Some((_, wrote)) = &mut self.traced_key {
-            *wrote |= mail.redraw;
-        }
         let mut retitled = false;
         if let Some(title) = mail.title {
             self.title = title;
@@ -385,7 +381,8 @@ impl Tab {
             return Frame::NotBefore(now + self.refresh);
         };
         let waited = asked.elapsed();
-        self.mailbox.defer_redraw(false);
+        // A pending frame can cover an echo without a second trip through mail().
+        let redraws = self.mailbox.defer_redraw(false);
         if !self.session.update_window(&mut self.retained) {
             // The session hands its screen over after the output it is parsing, and
             // says so: the frame is drawn then.
@@ -447,7 +444,7 @@ impl Tab {
                 text.push('\n');
             }
         }
-        if let Some((pressed, true)) = self.traced_key {
+        if let Some((pressed, _)) = self.traced_key.filter(|(_, before)| *before != redraws) {
             trace::key_shown(pressed.elapsed(), waited);
             self.traced_key = None;
         }
@@ -652,7 +649,7 @@ impl Tab {
             return self.search_key(input);
         }
         if trace::keys() && input.action != KeyAction::Release && self.traced_key.is_none() {
-            self.traced_key = Some((Instant::now(), false));
+            self.traced_key = Some((Instant::now(), self.mailbox.redraws()));
         }
         if input.action == KeyAction::Release {
             if self.taken.remove(&input.key) {
@@ -1634,6 +1631,27 @@ mod tests {
         rig.shows("!more");
         let last = rig.tab.last.unwrap();
         assert_eq!(rig.tab.frame(now + ms(7)), Frame::NotBefore(last + ms(20)));
+    }
+
+    #[test]
+    fn a_key_echo_covered_by_a_pending_frame_finishes_its_trace() {
+        let mut rig = rig("exec sleep 30", SIZE);
+        rig.tab.set_refresh(ms(20));
+        let now = Instant::now();
+        assert_eq!(rig.tab.frame(now), Frame::Drawn);
+        rig.tab.mailbox.send(termy::session::SessionEvent::Wake);
+        assert!(rig.tab.mail().redraw);
+        assert_eq!(rig.tab.frame(now + ms(1)), Frame::NotBefore(now + ms(20)));
+
+        // The echo arrives after the key but before the scheduled frame.
+        rig.tab.traced_key = Some((now, rig.tab.mailbox.redraws()));
+        rig.tab.mailbox.send(termy::session::SessionEvent::Wake);
+        assert!(!rig.tab.mail().redraw, "the pending frame covers the echo");
+        assert_eq!(rig.tab.frame(now + ms(20)), Frame::Drawn);
+        assert!(
+            rig.tab.traced_key.is_none(),
+            "the submitted echo was missed"
+        );
     }
 
     #[test]
