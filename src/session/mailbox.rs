@@ -75,6 +75,9 @@ struct Inner {
     /// The owner was woken for this mail and has not taken it yet.
     woken: bool,
     deferred: bool,
+    /// Startup tracing needs the first redraw even if a resize already
+    /// scheduled a frame before the program wrote anything.
+    redraw_delivered: bool,
 }
 
 impl Mailbox {
@@ -104,12 +107,17 @@ impl Mailbox {
     pub fn take(&self) -> Mail {
         let mut inner = lock(&self.inner);
         inner.woken = false;
+        inner.redraw_delivered |= inner.mail.redraw;
         mem::take(&mut inner.mail)
     }
 
     fn post(&self, event: SessionEvent, defer_redraw: bool) {
         let mut inner = lock(&self.inner);
-        if defer_redraw && inner.deferred && matches!(event, SessionEvent::Wake) {
+        if defer_redraw
+            && inner.deferred
+            && inner.redraw_delivered
+            && matches!(event, SessionEvent::Wake)
+        {
             return;
         }
         if !inner.mail.fold(event) || mem::replace(&mut inner.woken, true) {
@@ -143,6 +151,21 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         (Arc::new(mailbox), wakes)
+    }
+
+    #[test]
+    fn first_output_is_reported_even_when_a_window_frame_is_pending() {
+        let (mailbox, wakes) = counted();
+        // A resize can schedule a frame before the program writes anything.
+        mailbox.defer_redraw(true);
+        mailbox.send(SessionEvent::Wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(mailbox.take().redraw);
+        mailbox.send(SessionEvent::Wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        mailbox.defer_redraw(false);
+        mailbox.send(SessionEvent::Wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 
     #[test]
