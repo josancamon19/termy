@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 unset TERMY_AGENT_TESTS TERMY_CLIPBOARD_TESTS TERMY_TRACE_KEYS TERMY_TRACE_STARTUP
 mkdir -p target/ci
+python3 -B scripts/test_report.py
 cargo fmt --all --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo clippy --locked --bin termy --no-default-features -- -D warnings

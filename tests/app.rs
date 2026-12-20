@@ -1900,7 +1900,7 @@ fn streaming_key_latency() {
     );
 }
 
-fn assistant_frames(turns: usize) -> (Vec<f64>, Vec<f64>) {
+fn assistant_frames(turns: usize, check_pixels: bool) -> (Vec<f64>, Vec<f64>) {
     let app = App::start_with(
         None,
         &[("TERMY_TRACE_SCREEN", "1")],
@@ -1929,6 +1929,30 @@ fn assistant_frames(turns: usize) -> (Vec<f64>, Vec<f64>) {
         }
     };
     submitted("Offline assistant");
+    // The child waits for acknowledgment at each step. Verify that the
+    // progress, table and code rows actually gain and lose ink. Keep PNG
+    // readback out of the separate latency run.
+    let blank = check_pixels.then(|| picture(&app, "empty.png"));
+    let window = app.window();
+    let margin = (window["scale"].as_f64().unwrap()
+        * f64::from(Config::default().window.padding[1]))
+    .round() as usize;
+    let height = number(&window["cell_height"]) as usize;
+    let verify = |expected: [bool; 3]| {
+        let Some(blank) = &blank else { return };
+        let image = picture(&app, "response.png");
+        assert_eq!((image.width, image.height), (blank.width, blank.height));
+        let stride = image.width as usize * 4;
+        let ink = [5, 8, 11].map(|row| {
+            let top = (margin + (row - 1) * height) * stride;
+            let range = top..top + height * stride;
+            image.bgra[range.clone()] != blank.bgra[range]
+        });
+        assert_eq!(
+            ink, expected,
+            "unexpected pixels on response rows 5, 8 and 11"
+        );
+    };
     let mut first = Vec::new();
     let mut stream = Vec::new();
     for n in 1..=turns {
@@ -1944,6 +1968,7 @@ fn assistant_frames(turns: usize) -> (Vec<f64>, Vec<f64>) {
             }
             let screen = submitted(&format!("{mark} {n:02}"));
             let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            verify([true, index >= 1, index == 2]);
             if index == 0 {
                 first.push(elapsed);
             } else {
@@ -1957,19 +1982,20 @@ fn assistant_frames(turns: usize) -> (Vec<f64>, Vec<f64>) {
         app.ok(&Request::Send { text: "+".into() });
         let fresh = submitted(&format!("Offline assistant {n:02}"));
         assert!(!fresh.contains("Complete") && !fresh.contains("日本語"));
+        verify([false; 3]);
     }
     (first, stream)
 }
 
 #[test]
 fn a_message_is_typed_once_and_each_response_reaches_a_frame() {
-    assistant_frames(2);
+    assistant_frames(2, true);
 }
 
 #[test]
 #[ignore = "time assistant input and synchronized updates through Metal submission"]
 fn agent_frame_latency() {
-    let (first, stream) = assistant_frames(12);
+    let (first, stream) = assistant_frames(12, false);
     assert!(perf::report("Assistant message to frame", &first) < 100.);
     assert!(perf::report("Assistant streamed frame", &stream) < 100.);
 }

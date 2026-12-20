@@ -49,11 +49,13 @@ def read(directory):
     for label, n in expected.items():
         if numbers.get(label, {}).get("n") != n:
             raise ValueError(f"Incomplete measurements for {label}")
-    return dict(metal=metal, passed=passed, skipped=skipped, metrics=numbers)
+    return dict(commit=os.environ.get("GITHUB_SHA", "local"),
+                metal=metal, passed=passed, skipped=skipped, metrics=numbers)
 
 
-def markdown(report):
-    sha = os.environ.get("GITHUB_SHA", "local")
+def markdown(report, previous=None):
+    sha = report["commit"]
+    compare = previous is not None and previous.get("metal") == report["metal"]
     lines = ["## Termy for Apple silicon · macOS 15+", "",
              f"Commit `{sha}` passed **{report['passed']} functional checks**.",
              "The bundle is ad hoc signed and has no Apple notarization. Verify the attached SHA-256 checksum.",
@@ -63,11 +65,23 @@ def markdown(report):
     else:
         lines.append("Metal, rendered pixel checks and hidden-window tests ran on this Mac.")
     lines.extend(["Live agent sessions, personal clipboard tests and visible-window checks are excluded.",
-                  "", "### Release timings in milliseconds", "",
-                  "| Workload | Samples | Median | p95 | p99 | Max |",
-                  "|---|---:|---:|---:|---:|---:|"])
+                  "", "### Release timings in milliseconds", ""])
+    if compare:
+        base = previous.get("commit", "")
+        source = f"`{base[:7]}`" if re.fullmatch("[0-9a-f]{40}", base) else "the previous CI prerelease"
+        lines.extend([f"Median change from {source} is shown for matching sample counts. "
+                      "Negative values are faster. Runner load varies between jobs.", ""])
+    lines.extend(["| Workload | Samples | Median | p95 | p99 | Max |" + (" Change |" if compare else ""),
+                  "|---|---:|---:|---:|---:|---:|" + ("---:|" if compare else "")])
     for name, stats in report["metrics"].items():
-        lines.append(f"| {name} | {stats['n']} | {stats['median']:.3f} | {stats['p95']:.3f} | {stats['p99']:.3f} | {stats['max']:.3f} |")
+        line = f"| {name} | {stats['n']} | {stats['median']:.3f} | {stats['p95']:.3f} | {stats['p99']:.3f} | {stats['max']:.3f} |"
+        if compare:
+            old = previous["metrics"].get(name, {})
+            delta = "—"
+            if old.get("n") == stats["n"] and old["median"] > 0:
+                delta = f"{stats['median'] / old['median'] - 1:+.1%}"
+            line += f" {delta} |"
+        lines.append(line)
     lines.extend(["", "Times include a real PTY for bulk output. Resize separates time on the caller from time until the grid settles.",
                   "CPU frames use 379 × 78 cells and are checked against a fresh rebuild. Short series have limited tail precision."])
     lines.append("Assistant timings use an offline interactive child with 12 typed messages, progress updates, wide characters, a table and a code block. They exclude model and network time.")
@@ -82,5 +96,7 @@ def markdown(report):
 if __name__ == "__main__":
     folder = Path(sys.argv[1])
     results = read(folder)
+    baseline = os.environ.get("TERMY_BASELINE")
+    previous = json.loads(Path(baseline).read_text()) if baseline else None
     (folder / "metrics.json").write_text(json.dumps(results, indent=2) + "\n")
-    (folder / "report.md").write_text(markdown(results))
+    (folder / "report.md").write_text(markdown(results, previous))

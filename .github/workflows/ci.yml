@@ -60,6 +60,15 @@ jobs:
             target/release/build
             target/release/.fingerprint
           key: ${{ runner.os }}-${{ runner.arch }}-rust-1.86-xcode16-${{ hashFiles('Cargo.lock') }}
+      - name: Get measurements from the last green main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download continuous --pattern metrics.json --dir "$RUNNER_TEMP"; then
+            echo "TERMY_BASELINE=$RUNNER_TEMP/metrics.json" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No previous CI measurements available. Standalone budgets still apply."
+          fi
       - name: Check, test, benchmark and verify the app
         run: |
           scripts/ci.sh
