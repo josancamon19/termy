@@ -24,27 +24,24 @@
     <h1>Termy</h1>
     <p class="intro">A fast, minimal terminal for Mac, made for working with Claude&nbsp;Code and Codex. No panels, no popups: just your shell.</p>
     <a class="tested" href="https://github.com/josancamon19/termy/blob/main/docs/compat.md#the-agent-matrix">Tested with the real Claude Code and Codex <span aria-hidden="true">→</span></a>
-    <a class="source-button" href="https://github.com/josancamon19/termy">
+    <a class="download-button" href="https://github.com/josancamon19/termy/releases/download/continuous/Termy-arm64.dmg">
       <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M7 5.5 2.5 10 7 14.5M13 5.5l4.5 4.5-4.5 4.5"/>
+        <path d="M10 2.5v10m-4-4 4 4 4-4M3 13.5v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"/>
       </svg>
-      Get the source
+      Download for Mac
     </a>
-    <p class="compatibility">Apple silicon <span>·</span> macOS 15+ <span>·</span> Built with Rust</p>
-    <p class="status"><a href="https://github.com/josancamon19/termy/releases/tag/continuous">Download the latest CI prerelease</a> · No Apple notarization</p>
+    <p class="compatibility">Apple silicon <span>·</span> macOS 15+ <span>·</span> CI prerelease</p>
+    <p class="status"><a href="https://github.com/josancamon19/termy/releases/tag/continuous">Checksums and test results</a> · No Apple notarization</p>
     <details>
       <summary>How to install</summary>
       <div class="help">
-        <p>The prerelease includes the app, a checksum and test results. macOS may block the download because the app is ad hoc signed.</p>
         <ol>
-          <li>To build locally, install the Xcode command line tools and Rust from <a href="https://rustup.rs">rustup.rs</a>.</li>
-          <li>Build and open Termy.
-<pre><code>git clone https://github.com/josancamon19/termy
-cd termy
-scripts/bundle.sh
-open target/release/Termy.app</code></pre></li>
+          <li>Open <code>Termy-arm64.dmg</code>.</li>
+          <li>Drag <strong>Termy</strong> to the Applications folder and eject the disk image.</li>
+          <li>Open Termy from Applications. To keep it in your Dock, drag it there from Applications.</li>
         </ol>
-        <p>Termy starts your login shell with your own setup, plugins and all.</p>
+        <p>Termy runs your shell directly. If an old Dock shortcut opens Apple Terminal, remove that shortcut and drag the installed app to the Dock.</p>
+        <p>macOS may block this prerelease because it’s ad hoc signed and has no Apple notarization.</p>
       </div>
     </details>
     <details>

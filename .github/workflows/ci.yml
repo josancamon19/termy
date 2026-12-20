@@ -92,6 +92,8 @@ jobs:
           name: Termy-arm64
           if-no-files-found: error
           path: |
+            target/release/Termy-arm64.dmg
+            target/release/Termy-arm64.dmg.sha256
             target/release/Termy-arm64.zip
             target/release/Termy-arm64.zip.sha256
             target/ci/report.md
@@ -112,8 +114,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          (cd release && sha256sum -c Termy-arm64.zip.sha256)
-          assets=(release/Termy-arm64.zip release/Termy-arm64.zip.sha256 ci/metrics.json ci/report.md)
+          (cd release && sha256sum -c Termy-arm64.dmg.sha256 Termy-arm64.zip.sha256)
+          assets=(release/Termy-arm64.dmg release/Termy-arm64.dmg.sha256
+                  release/Termy-arm64.zip release/Termy-arm64.zip.sha256 ci/metrics.json ci/report.md)
           export GH_REPO="$GITHUB_REPOSITORY"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]

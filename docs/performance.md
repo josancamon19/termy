@@ -2,7 +2,7 @@
 
 Run `scripts/ci.sh` on an otherwise idle Mac. It checks formatting, lints both
 builds, compiles all tests, runs functional tests before timings, then verifies
-the distribution ZIP. Read `target/ci/report.md` or use the statistics in
+the disk image, ZIP and default source installation. Read `target/ci/report.md` or use the statistics in
 `target/ci/metrics.json`. The GitHub job summary and each CI prerelease use
 the same report. A failed check stops publication.
 
@@ -37,11 +37,17 @@ The tests enforce time budgets and compare paired workloads on the same Mac.
   socket polling and requires the exact acknowledgment in a submitted frame.
   For 100 keys, the median must be under 25 ms, p95 at most 60 ms, and
   at most one echo may exceed 100 ms.
-- CI detects Metal. On a VM without a device it builds every target and runs
+- The packaging test copies Termy.app from the mounted image into a temporary
+  Applications folder, ejects the disk and verifies the signature. It compares
+  the native executable with the ZIP and source install. On a Metal Mac it
+  briefly opens the installed app through Launch Services and checks for a
+  rendered frame, shell output and a PTY hosted directly by Termy. Starting
+  Apple Terminal fails the check. GitHub requires this test for publication.
+- CI detects Metal. On a local VM without a device it builds every target and runs
   CPU rendering, CoreText, session, input, memory, filesystem, configuration
   and nongraphical probe checks. Such a report leaves out window, GPU and
   interactive timings. Run the same script on real hardware for those.
-  Live agent subscriptions, the personal clipboard and visible windows are
+  Live agent subscriptions, the personal clipboard and visible-window benchmarks are
   outside these automated checks.
 
 ## Comparing matched windows

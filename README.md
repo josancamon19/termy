@@ -6,12 +6,19 @@ window.
 
 [termy.web.app](https://termy.web.app) · [Compare six terminals](https://termy.web.app/comparisons.html)
 
-## Status
+## Install
 
 Termy runs on Apple silicon Macs with macOS 15 or later.
-[The rolling CI prerelease](https://github.com/josancamon19/termy/releases/tag/continuous) includes a ZIP,
-SHA-256 checksum and test report. These early builds use an ad hoc signature
-and have no Apple notarization. macOS may block a downloaded build.
+[Download Termy for Mac](https://github.com/josancamon19/termy/releases/download/continuous/Termy-arm64.dmg),
+open the disk image and drag **Termy.app** into **Applications**. Eject the
+image and open Termy from Applications. Termy runs your shell directly.
+
+To pin Termy, drag the installed app to the Dock. If an old shortcut opens
+Apple Terminal, remove that shortcut first.
+
+The [CI prerelease](https://github.com/josancamon19/termy/releases/tag/continuous)
+also includes a ZIP of the app, SHA-256 checksums and test results. The app is
+ad hoc signed and has no Apple notarization. macOS may block a downloaded build.
 
 ## Build and run
 
@@ -19,14 +26,17 @@ and have no Apple notarization. macOS may block a downloaded build.
 git clone https://github.com/josancamon19/termy
 cd termy
 scripts/bundle.sh
-open target/release/Termy.app
+open "$HOME/Applications/Termy.app"
 ```
 
 Use Rust 1.86 or later and the Xcode command line tools. The build embeds
 compiled Metal shaders when the compiler is installed. Otherwise the app
-compiles them at launch. `scripts/bundle.sh --install` also copies the app
-into `~/Applications` if it is absent. For a standalone binary, run
-`cargo build --locked --release --bin termy`.
+compiles them at launch. The script installs the app in `~/Applications`
+on first use. To update an existing copy, quit Termy and replace it with
+`target/release/Termy.app` in Finder. Use `scripts/bundle.sh --build-only`
+to build the packages without installing. The loose `target/release/termy`
+executable is for command-line development. Opening it in Finder can start
+Apple Terminal.
 
 Termy starts your login shell with your own setup, plugins and all.
 By default it keeps one spare interactive shell ready for new tabs starting

@@ -32,6 +32,13 @@ class ReleaseReport(unittest.TestCase):
         self.assertEqual(current["skipped"], 1)
         self.assertIn("no Metal device", report.markdown(current))
 
+    def test_install_instructions_and_launch_coverage(self):
+        body = report.markdown(report.read(self.root))
+        self.assertIn("Termy-arm64.dmg", body)
+        self.assertIn("Termy.app", body)
+        self.assertIn("Applications", body)
+        self.assertNotIn("launched the installed app", body)
+
     def test_missing_duplicate_or_impossible_results_stop_publication(self):
         for bad in ("", self.rows[0] * 2, self.rows[0].replace("|12|", "|11|"),
                     self.rows[0].replace("|2|", "|nan|"), self.rows[0].replace("|2|", "|8|")):
@@ -80,6 +87,7 @@ class ReleaseReport(unittest.TestCase):
         for point in previous["resources"]["samples"]:
             point[1] *= 2
         body = report.markdown(result, previous)
+        self.assertIn("launched the installed app", body)
         self.assertIn("| CPU time (ms) | 192.0 | 96.0 | -50.0% |", body)
         self.assertNotIn("| Scrolling (MiB/s) |", body)
         self.assertIn("| Scrolling (MiB/s) | 77.5 | 77.5 | +0.0% |", report.markdown(result, result))

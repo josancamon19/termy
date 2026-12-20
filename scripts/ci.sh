@@ -23,6 +23,10 @@ timed=(--lib --test session)
 if [[ $metal == yes ]]; then
   timed+=(--test app --test render)
 elif [[ $metal == no ]]; then
+  if [[ ${TERMY_METAL:-} == required ]]; then
+    echo 'The release job requires Metal to test the installed app.' >&2
+    exit 1
+  fi
   if [[ ${TERMY_SOAK_SECONDS:-10} != 10 ]]; then
     echo 'Extended session test requires Metal.' >&2
     exit 1
@@ -51,11 +55,12 @@ if [[ $metal == yes ]]; then
   test -s target/ci/profile.json
   python3 -B scripts/soak.py target/ci/soak.json --seconds "${TERMY_SOAK_SECONDS:-10}"
 fi
-scripts/bundle.sh
-unpacked=$(mktemp -d target/ci/unpacked.XXXXXX)
-trap 'rm -rf "$unpacked"' EXIT
-zip="Termy-$(uname -m).zip"
-ditto -x -k "target/release/$zip" "$unpacked"
-codesign --verify --strict "$unpacked/Termy.app"
-(cd target/release && shasum -a 256 -c "$zip.sha256")
+# Exercise a first source install without changing the developer's Applications folder.
+home=$(mktemp -d "$PWD/target/ci/install.XXXXXX")
+trap 'rm -rf "$home"' EXIT
+CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$home" scripts/bundle.sh
+distribution=(target/release --source-install "$home/Applications")
+if [[ $metal == yes ]]; then distribution+=(--launch); fi
+python3 -B scripts/test_distribution.py "${distribution[@]}"
 python3 -B scripts/report.py target/ci

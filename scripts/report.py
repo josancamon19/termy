@@ -105,14 +105,18 @@ def markdown(report, previous=None):
     sha = report["commit"]
     compare = previous is not None and previous.get("metal") == report["metal"]
     lines = ["## Termy for Apple silicon · macOS 15+", "",
-             f"Commit `{sha}` passed **{report['passed']} functional checks**.",
+             "Open `Termy-arm64.dmg` and drag `Termy.app` into Applications. "
+             "Eject the disk image and open Termy from Applications. You can also drag the installed app to the Dock.", "",
              "The bundle is ad hoc signed and has no Apple notarization. Verify the attached SHA-256 checksum.",
-             ""]
+             "", f"Commit `{sha}` passed **{report['passed']} functional checks**. "
+             "CI verified the disk image and ZIP.", ""]
     if report["metal"] == "no":
         lines.append("**This runner has no Metal device.** GPU, window, graphical probe and interactive latency tests were omitted.")
     else:
-        lines.append("Metal, rendered pixel checks and hidden-window tests ran on this Mac.")
-    lines.extend(["Live agent sessions, personal clipboard tests and visible-window checks are excluded.",
+        lines.append("CI launched the installed app through macOS after ejecting the disk image. "
+                     "Termy rendered shell output on its own PTY without starting Apple Terminal. "
+                     "Metal, rendered pixel checks and hidden-window tests also passed.")
+    lines.extend(["Live agent sessions, personal clipboard tests and visible-window benchmarks are excluded.",
                   "", "### Release timings in milliseconds", ""])
     if compare:
         base = previous.get("commit", "")

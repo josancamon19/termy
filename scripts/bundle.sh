@@ -2,9 +2,10 @@
 # Build the normal app, with no automation socket, from a clean staging directory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "${1:-}" in
-  ""|--install) ;;
-  *) echo "usage: $0 [--install]" >&2; exit 2 ;;
+case "$#:${1:-}" in
+  0:|1:--install) install=yes ;;
+  1:--build-only) install=no ;;
+  *) echo "usage: $0 [--install | --build-only]" >&2; exit 2 ;;
 esac
 out="${CARGO_TARGET_DIR:-target}/release"
 cargo build --locked --release --no-default-features --bin termy
@@ -51,16 +52,27 @@ if "$app/Contents/MacOS/termy" --help | grep -q -- '--automation'; then
 fi
 zip="Termy-$(uname -m).zip"
 ditto -c -k --keepParent "$app" "$work/$zip"
+# Finder opens a loose Unix executable in Terminal. Expose only the app bundle.
+dmg="Termy-$(uname -m).dmg"
+mkdir "$work/disk"
+ditto "$app" "$work/disk/Termy.app"
+ln -s /Applications "$work/disk/Applications"
+hdiutil create -quiet -volname Termy -fs HFS+ -format UDZO -srcfolder "$work/disk" "$work/$dmg"
 if [[ -e "$out/Termy.app" ]]; then mv "$out/Termy.app" "$work/previous.app"; fi
 mv "$app" "$out/Termy.app"
-mv "$work/$zip" "$out/$zip"
-(cd "$out" && shasum -a 256 "$zip" > "$zip.sha256")
-echo "Built $out/Termy.app and $out/$zip"
-if [[ ${1:-} == --install ]]; then
+for package in "$dmg" "$zip"; do
+  mv "$work/$package" "$out/$package"
+  (cd "$out" && shasum -a 256 "$package" > "$package.sha256")
+done
+echo "Built $out/$dmg and $out/$zip"
+if [[ $install == yes ]]; then
   dest="$HOME/Applications/Termy.app"
-  if [[ -e "$dest" ]]; then echo "Already installed at $dest" >&2; exit 1; fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Kept existing $dest. To update, quit Termy and replace it with $out/Termy.app in Finder."
+    exit 0
+  fi
   mkdir -p "$HOME/Applications"
   ditto "$out/Termy.app" "$dest"
   codesign --verify --strict "$dest"
-  echo "Installed $dest"
+  echo "Installed $dest. Open this app in Finder or drag it to the Dock."
 fi

@@ -44,16 +44,16 @@ p { margin: 0 }
 .intro { color: var(--description); font-size: clamp(1.08rem, 3.7vw, 1.24rem); letter-spacing: -.023em; text-wrap: balance; line-height: 1.43 }
 a { color: inherit; text-underline-offset: .2em }
 a:focus-visible, summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 5px }
-.source-button { display: inline-flex; justify-content: center; align-items: center; gap: .6rem; margin: 35px 0 15px;
+.download-button { display: inline-flex; justify-content: center; align-items: center; gap: .6rem; margin: 35px 0 15px;
   border-radius: 999px; min-height: 54px; padding: 12px 28px; max-width: 100%; background: var(--ink);
   color: var(--paper); font-weight: 590; font-size: 1.07rem; letter-spacing: -.012em; text-decoration: none }
-.source-button:hover { background: var(--hover) }
-.source-button:active { transform: translateY(1px) }
+.download-button:hover { background: var(--hover) }
+.download-button:active { transform: translateY(1px) }
 .tested { display: block; margin: 1.05rem auto 0; color: var(--description); font-size: .905rem;
   letter-spacing: -.012em; text-decoration: none; text-wrap: balance }
 .tested span { margin: 0 .1em }
 .tested:hover { color: var(--ink); text-decoration: underline }
-.tested + .source-button { margin-top: 1.7rem }
+.tested + .download-button { margin-top: 1.7rem }
 .compatibility, .status, summary, footer { font-size: .85rem; color: var(--subtle) }
 .compatibility span, footer span { margin-inline: .22em }
 .status { margin-top: .3rem }
@@ -86,11 +86,11 @@ footer a:hover { text-decoration: underline }
 main > .page-tabs { margin-bottom: clamp(1.3rem, 4vh, 2.4rem) }
 @media (max-width: 340px) {
   footer { font-size: .75rem; padding-inline: 10px }
-  .source-button { padding: 10px 19px }
+  .download-button { padding: 10px 19px }
   .compatibility { font-size: .8rem; text-wrap: balance }
 }
-@media (max-height: 590px) { main { padding-top: 1rem } .source-button { margin-top: 22px } }
+@media (max-height: 590px) { main { padding-top: 1rem } .download-button { margin-top: 22px } }
 @media (max-height: 635px) {
   .tested { margin-top: .75rem; font-size: .84rem }
-  .tested + .source-button { margin-top: 1.25rem }
+  .tested + .download-button { margin-top: 1.25rem }
 }
