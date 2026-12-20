@@ -27,17 +27,18 @@
       Get the source
     </a>
     <p class="compatibility">Apple silicon <span>·</span> macOS 15+ <span>·</span> Built with Rust</p>
-    <p class="status">An early version: there’s no app to download yet.</p>
+    <p class="status"><a href="https://github.com/josancamon19/termy/releases/tag/continuous">Download the latest CI prerelease</a> · No Apple notarization</p>
     <details>
       <summary>How to install</summary>
       <div class="help">
+        <p>The prerelease includes the app, a checksum and test results. macOS may block the download because the app is ad hoc signed.</p>
         <ol>
-          <li>Install Rust from <a href="https://rustup.rs">rustup.rs</a>.</li>
-          <li>Build Termy:
+          <li>To build locally, install the Xcode command line tools and Rust from <a href="https://rustup.rs">rustup.rs</a>.</li>
+          <li>Build and open Termy.
 <pre><code>git clone https://github.com/josancamon19/termy
 cd termy
-cargo build --release</code></pre></li>
-          <li>Open it: <code>target/release/termy</code></li>
+scripts/bundle.sh
+open target/release/Termy.app</code></pre></li>
         </ol>
         <p>Termy starts your login shell with your own setup, plugins and all.</p>
       </div>
@@ -68,7 +69,7 @@ background = "#101214"</code></pre>
       <summary>How fast is it?</summary>
       <div class="help">
         <p>On an M1 Max, Termy draws its first frame about a tenth of a second after it starts. A new tab shows its first frame in about 20&nbsp;ms, and a key press becomes a new frame in under a millisecond.</p>
-        <p>These are medians from Termy’s own timers. Comparisons with other terminals are still to come.</p>
+        <p>These are medians from Termy’s own timers. See <a href="https://github.com/josancamon19/termy/blob/main/docs/performance.md">how we measure rendering, Claude Code and Codex input, and throughput across Termy, Apple Terminal and iTerm2</a>.</p>
       </div>
     </details>
   </main>
