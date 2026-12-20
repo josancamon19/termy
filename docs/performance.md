@@ -15,7 +15,10 @@ The tests enforce time budgets and compare paired workloads on the same Mac.
 
 - CPU rendering compares complete draw lists for each of 200 paired updates on
   a 379 × 78 grid. A single-row edit must beat rebuilding by at least 10%.
-  Metal runs also read back pixels, time encoding and wait for GPU completion.
+  The Metal test also alternates the order within 200 pairs, keeping both
+  workloads exposed to the same runner load. It times encoding and waits
+  for GPU completion, then compares pixels from both kinds of update with
+  a fresh renderer after warmup and at the end.
 - The PTY test checks the final marker and the last 10,000 lines of an 8 MiB
   stream. The resize test measures both the caller and the reader through
   reflow of 10,000 and 100,000 lines from 160 to 80 columns. Every caller

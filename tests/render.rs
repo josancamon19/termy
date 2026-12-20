@@ -868,8 +868,9 @@ fn selected_dark_text_can_be_read() {
 
 mod perf;
 
-/// A synchronized update at a time, replacing one row over a full screen.
-/// Check the last frame byte for byte against a fresh, unshared renderer.
+/// Pair each full redraw with a single-row edit on the same renderer.
+/// Alternate which goes first so a change in VM scheduling, GPU load or
+/// CPU frequency affects both workloads throughout the measurement.
 #[test]
 #[ignore = "time full and single-row updates on the same GPU"]
 fn streaming_frame() {
@@ -888,14 +889,14 @@ fn streaming_frame() {
         renderer.size_for(379, 78),
         MTLPixelFormat::BGRA8Unorm,
     );
-    let mut full = 0.;
-    for (label, rows) in [("Full redraw", 78), ("Streaming row", 1)] {
-        let mut timings = Vec::new();
-        let mut damage = [false; 78];
-        damage[..rows].fill(true);
-        for i in 0..205 {
+    let (mut full, mut partial) = (Vec::with_capacity(200), Vec::with_capacity(200));
+    for pair in 0..205 {
+        let order = if pair % 2 == 0 { [78, 1] } else { [1, 78] };
+        for rows in order {
+            let mut damage = [false; 78];
+            damage[..rows].fill(true);
             for cell in &mut screen.cells[..379 * rows] {
-                cell.c = if i % 2 == 0 { 'a' } else { 'b' };
+                cell.c = if cell.c == 'a' { 'b' } else { 'a' };
             }
             let start = Instant::now();
             let buffer = renderer
@@ -903,20 +904,26 @@ fn streaming_frame() {
                 .unwrap();
             let ms = start.elapsed().as_secs_f64() * 1000.;
             run(&buffer);
-            if i >= 5 {
-                timings.push(ms);
+            if pair >= 5 {
+                if rows == 78 {
+                    full.push(ms);
+                } else {
+                    partial.push(ms);
+                }
+            }
+            // Check both kinds of update after warmup and at the end.
+            if pair == 4 || pair == 204 {
+                let (mut reference, _) = Renderer::new(&config, 1.).unwrap();
+                assert!(
+                    bytes_of(&target) == reference.image(&screen, View::default()).unwrap().bgra
+                );
             }
         }
-        let median = perf::report(label, &timings);
-        if rows == 78 {
-            full = median;
-        } else {
-            assert!(
-                median < full * 0.9,
-                "a row took {median} ms vs {full} ms for the full grid"
-            );
-        }
-        let (mut reference, _) = Renderer::new(&config, 1.).unwrap();
-        assert!(bytes_of(&target) == reference.image(&screen, View::default()).unwrap().bgra);
     }
+    let full = perf::report("Full redraw", &full);
+    let single = perf::report("Streaming row", &partial);
+    assert!(
+        single < full * 0.9,
+        "a row took {single} ms vs {full} ms for the full grid"
+    );
 }
