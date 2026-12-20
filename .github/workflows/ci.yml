@@ -22,7 +22,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       TERMY_METAL: required
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Select Rust and the Metal compiler
@@ -39,19 +39,40 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun --sdk macosx metal --version
+      - name: Install the default font and glyph fallback on the runner
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o fira.zip https://github.com/tonsky/FiraCode/releases/download/6.2/Fira_Code_v6.2.zip
+          curl -fsSL --retry 3 -o nerd.zip https://github.com/ryanoasis/nerd-fonts/releases/download/v3.4.0/FiraCode.zip
+          echo '0949915ba8eb24d89fd93d10a7ff623f42830d7c5ffc3ecbf960e4ecad3e3e79  fira.zip' | shasum -a 256 -c -
+          echo '7cc4ffd8f7a1fc914cdab7b149808298165ff7a7f40e40d82dea9ebe41e8ca0b  nerd.zip' | shasum -a 256 -c -
+          mkdir -p "$HOME/Library/Fonts"
+          unzip -jo fira.zip 'ttf/*.ttf' -d "$HOME/Library/Fonts"
+          unzip -jo nerd.zip 'FiraCodeNerdFont-*.ttf' -d "$HOME/Library/Fonts"
+          xcrun swift -e 'import AppKit; precondition(NSFont(name: "FiraCode-Light", size: 14) != nil)'
+      - name: Cache locked Rust dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.86-xcode16-${{ hashFiles('Cargo.lock') }}
       - name: Check, test, benchmark and verify the app
         run: |
           scripts/ci.sh
           cat target/ci/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Retain test and timing logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: test-logs
           path: target/ci/*.log
           if-no-files-found: ignore
       - name: Save the verified app and report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Termy-arm64
           if-no-files-found: error
@@ -68,7 +89,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: Termy-arm64
       - name: Publish only the tested commit

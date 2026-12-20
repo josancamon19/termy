@@ -384,6 +384,7 @@ fn window_json(window: &Window, tab: &Tab, number: u64, background: Option<Rgb>)
         "visible": window.is_visible().unwrap_or(false),
         "fullscreen": window.fullscreen().is_some(),
         "frames": tab.frames(),
+        "unfinished": tab.unfinished(),
         "submitted_row": tab.submitted_row,
         "submitted_screen": tab.submitted_screen,
         "scrolled_back": tab.scrolled_back(),

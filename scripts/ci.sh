@@ -11,7 +11,8 @@ metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == ni
 echo "$metal" > target/ci/metal
 args=(--release --locked --all-features --no-fail-fast)
 tests=(--workspace)
-skip=(--test-threads=4)
+# Avoid multiple simultaneous AppKit/Metal clients competing for a VM GPU.
+skip=(--test-threads=2)
 timed=(--lib --test session)
 if [[ $metal == yes ]]; then
   timed+=(--test app --test render)

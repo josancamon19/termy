@@ -1039,6 +1039,11 @@ impl Tab {
         (size.cols, size.rows)
     }
 
+    /// Whether the window still needs another frame.
+    pub fn unfinished(&self) -> bool {
+        self.wanted || self.renderer.borrow().unfinished()
+    }
+
     /// How many frames were presented.
     pub fn frames(&self) -> u64 {
         self.frames

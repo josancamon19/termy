@@ -294,9 +294,11 @@ fn new_characters_are_drawn_in_the_frames_that_follow_and_then_the_window_rests(
     app.ok(&Request::Send { text: "\n".into() });
     app.wait("^done$");
     std::fs::remove_file(&file).unwrap();
-    thread::sleep(Duration::from_secs(1));
-    let after = number(&app.window()["frames"]);
-    assert!(after >= before + 10, "{} frames", after - before);
+    // Wait for the actual final frame. A VM can take over a second to
+    // exhaust its font fallbacks. The idle assertion below still has to hold.
+    let settled =
+        app.wait_for_window(|w| number(&w["frames"]) >= before + 10 && w["unfinished"] == false);
+    let after = number(&settled["frames"]);
     // Nothing new: no more frames.
     thread::sleep(Duration::from_millis(500));
     assert_eq!(number(&app.window()["frames"]), after);
