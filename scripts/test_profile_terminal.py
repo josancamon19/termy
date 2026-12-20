@@ -44,6 +44,15 @@ class ProfileTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 profile.summarize({**self.trace, key: self.trace[key][:-1]})
 
+    def test_energy_needs_cumulative_samples_across_every_phase(self):
+        self.trace["energy_nj"] = [i * 1000000 for i in range(97)]
+        result = profile.summarize(self.trace)
+        self.assertEqual(result["energy_mj"], 96)
+        self.assertEqual(result["phases"]["Typing"]["energy_mj"], 16)
+        for invalid in ([0] * 96, [3, 1] + [4] * 95, [float("nan")] * 97):
+            with self.assertRaises(ValueError):
+                profile.summarize({**self.trace, "energy_nj": invalid})
+
     def test_identical_output_budget_on_every_host(self):
         batches = profile.batches()
         self.assertEqual([len(items) for items, _ in batches], [0, 48, 120, 120, 120, 0])

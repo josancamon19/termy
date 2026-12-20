@@ -6,10 +6,12 @@ import re
 import sys
 from pathlib import Path
 
-from profile_terminal import summarize
+import soak
+from profile_terminal import check_comparison, summarize
 
 CPU = {
     "Assistant PTY first update": 12, "Assistant PTY streamed update": 24,
+    "Full snapshot": 200, "Single row snapshot": 200, "Parser 16384 lines": 13, "VTE 16384 lines": 13,
     "CPU full frame": 200, "CPU single row": 200, "8 MiB through PTY": 7,
     **{f"Resize {size} {phase}": 5 for size in (10000, 100000)
        for phase in ("caller", "settled")},
@@ -22,7 +24,7 @@ METAL = {
 }
 
 
-def read(directory):
+def read(directory, soak_seconds=10):
     metal = (directory / "metal").read_text().strip()
     if metal not in ("yes", "no"):
         raise ValueError("Missing Metal probe result")
@@ -61,8 +63,42 @@ def read(directory):
         if trace["host"] != "termy" or trace["grid"] != [80, 24]:
             raise ValueError("Unexpected process or window in terminal profile")
         summarize(trace)
+        check_comparison(trace)
         result["resources"] = trace
+        path = directory / "soak.json"
+        if not path.is_file():
+            raise ValueError("Missing ten-tab run")
+        run = json.loads(path.read_text())
+        if run["seconds"] != soak_seconds:
+            raise ValueError("Incorrect ten-tab duration")
+        soak.summarize(run)
+        result["soak"] = run
     return result
+
+
+def resource_changes(current, previous):
+    """Only compare compatible main-process traces. Old reports may lack burst data."""
+    if not previous or any(current[k] != previous.get(k)
+                           for k in ("version", "host", "grid", "verified")):
+        return []
+    before, after = summarize(previous), summarize(current)
+    fields = [("CPU time (ms)", "cpu_ms"), ("Peak RSS (MiB)", "peak_mib"),
+              ("Context switches", "switches"), ("Energy (mJ)", "energy_mj")]
+    if "comparison" in previous:
+        check_comparison(previous)
+        before["speed"] = previous["comparison"]["scroll_MiB_s"]
+        after["speed"] = current["comparison"]["scroll_MiB_s"]
+        fields.append(("Scrolling (MiB/s)", "speed"))
+    lines = ["", "### Resource changes", "",
+             "Lower is better for usage. Higher is better for scrolling. These are separate runner jobs.", "",
+             "| Measurement | Previous | This run | Change |", "|---|---:|---:|---:|"]
+    for title, key in fields:
+        if key in before and key in after:
+            old, new = before[key], after[key]
+            delta = f"{new / old - 1:+.1%}" if old else "—"
+            decimals = 0 if key == "switches" else 1
+            lines.append(f"| {title} | {old:.{decimals}f} | {new:.{decimals}f} | {delta} |")
+    return lines
 
 
 def markdown(report, previous=None):
@@ -96,6 +132,8 @@ def markdown(report, previous=None):
         lines.append(line)
     lines.extend(["", "Times include a real PTY for bulk output. Resize separates time on the caller from time until the grid settles.",
                   "CPU frames use 379 × 78 cells and are checked against a fresh rebuild. Short series have limited tail precision."])
+    lines.append("Snapshot timings compare a full 379 × 78 grid conversion with updating one row. "
+                 "The parser test runs 16,384 lines without a PTY or GPU.")
     lines.append("Assistant timings use an offline interactive child with 12 typed messages, progress updates, wide characters, a table and a code block. They exclude model and network time.")
     if report["metal"] == "yes":
         lines.append("Key times end at frame submission. Streaming echo also includes the automation socket. Prompt tests add 270 ms to shell startup.")
@@ -109,6 +147,26 @@ def markdown(report, previous=None):
         for name, phase in resources["phases"].items():
             lines.append(f"| {name} | {phase['cpu_pct']:.2f}% | {phase['cpu_ms']:.1f} | "
                          f"{phase['peak_mib']:.1f} | {phase['rss_mib']:.1f} | {phase['switches']} |")
+        if "energy_mj" in resources:
+            lines.extend(["", f"macOS estimated {resources['energy_mj']:.1f} mJ for the terminal process "
+                          "during the 24-second trace. System and display energy are excluded."])
+        if compare:
+            lines.extend(resource_changes(report["resources"], previous.get("resources")))
+        speed = report["resources"]["comparison"]
+        multi = soak.summarize(report["soak"])
+        lines.extend(["", "### Verified cursor replies", "",
+                      f"**Burst scrolling** reached {speed['scroll_MiB_s']:.1f} MiB/s at the median of seven "
+                      "3.875 MiB bursts. These timers end at a verified cursor reply, before checking any pixels.",
+                      "", "| Workload | Samples | Median (ms) | p95 (ms) |",
+                      "|---|---:|---:|---:|"])
+        for title, field in (("Move", "cursor_ms"), ("Repaint", "redraw_ms"), ("Burst", "scroll_ms")):
+            entry = speed[field]
+            lines.append(f"| {title} | {entry['n']} | {entry['median']:.3f} | {entry['p95']:.3f} |")
+        lines.extend(["", "### Ten simultaneous offline sessions", "",
+                      f"Ten hidden PTYs rendered {multi['updates']:,} frames across ten tabs. All ten "
+                      f"showed their own final acknowledgment. During the {report['soak']['seconds']:,}-second sample, the main app "
+                      f"used {multi['cpu']:.2f}% of one core and peaked at {multi['peak']:.1f} MiB RSS "
+                      f"({multi['growth']:+.1f} MiB change). Child processes are excluded."])
         lines.extend(["", "[Compare six terminals on the same Mac](https://termy.web.app/comparisons.html)"])
     if "GITHUB_RUN_ID" in os.environ:
         link = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
@@ -118,7 +176,7 @@ def markdown(report, previous=None):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1])
-    results = read(folder)
+    results = read(folder, soak_seconds=int(os.environ.get("TERMY_SOAK_SECONDS", "10")))
     baseline = os.environ.get("TERMY_BASELINE")
     previous = json.loads(Path(baseline).read_text()) if baseline else None
     (folder / "metrics.json").write_text(json.dumps(results, indent=2) + "\n")

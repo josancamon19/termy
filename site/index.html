@@ -50,7 +50,7 @@ open target/release/Termy.app</code></pre></li>
     <details>
       <summary>Working with Claude Code and Codex</summary>
       <div class="help">
-        <p>When an agent in a background tab finishes or needs an answer, its tab gets a dot and the Dock icon a count. The tab you’re in is never marked.</p>
+        <p>When an agent in a background tab finishes or needs an answer, its tab gets a dot and the Dock icon a count. Press ⌘⇧A to jump to the next marked tab, even in another window.</p>
         <p>Drop a screenshot onto the window, or paste a copied file, and the agent attaches it.</p>
         <p>Shift+Enter adds a line. Option and Command with the arrow keys move by word and by line, as elsewhere on the Mac.</p>
         <p>⌘-click a file path, even a grep result like <code>src/main.rs:42</code>, to open it in Zed or your default app. ⌘-click a link to open it in your browser.</p>
@@ -72,8 +72,8 @@ background = "#101214"</code></pre>
     <details>
       <summary>How fast is it?</summary>
       <div class="help">
-        <p>On an M1 Max, Termy draws its first frame about a tenth of a second after it starts. A new tab shows its first frame in about 20&nbsp;ms, and a key press becomes a new frame in under a millisecond.</p>
-        <p>These are medians from Termy’s own timers. <a href="/comparisons.html">Compare six terminals</a> and see how CPU and memory use change as you type, stream replies and scroll.</p>
+        <p>On an M1 Max, Termy draws its first frame about a tenth of a second after it starts. When you type, Termy can submit a frame in under a millisecond. The window takes longer to show the change.</p>
+        <p>See <a href="/comparisons.html#typing">how soon typing shows up in Termy and Ghostty</a> while output streams past. <a href="/comparisons.html">Compare six terminals</a> and see how CPU and memory use change as you type, stream replies and scroll.</p>
       </div>
     </details>
   </main>

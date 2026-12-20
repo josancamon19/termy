@@ -62,6 +62,19 @@ def sampler(pid):
     return read
 
 
+def energy_counter(pid):
+    # Darwin sys/resource.h, RUSAGE_INFO_V6. The UUID occupies two words.
+    # ri_energy_nj is a process estimate. It excludes the rest of the system.
+    lib = c.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    usage = (c.c_uint64 * 58)()
+
+    def read():
+        if lib.proc_pid_rusage(pid, 6, c.byref(usage)) != 0:
+            return None
+        return usage[42]
+    return read
+
+
 def summarize(trace):
     # Rows contain elapsed ms, cumulative CPU ms, resident bytes, cumulative
     # context switches and the thread count. Use actual elapsed time.
@@ -86,8 +99,33 @@ def summarize(trace):
 
     phases = {name: interval(points[i * TICKS:(i + 1) * TICKS + 1])
               for i, name in enumerate(PHASES)}
-    return dict(**interval(points), phases=phases,
+    total = interval(points)
+    if "energy_nj" in trace:
+        energy = trace["energy_nj"]
+        if (len(energy) != len(points) or energy[0] != 0
+                or any(type(x) is not int or x < 0 for x in energy)
+                or any(a > b for a, b in zip(energy, energy[1:]))):
+            raise ValueError("Invalid energy readings")
+        if energy[-1]:
+            total["energy_mj"] = energy[-1] / 1e6
+            for i, phase in enumerate(phases.values()):
+                phase["energy_mj"] = (energy[(i + 1) * TICKS] - energy[i * TICKS]) / 1e6
+    return dict(**total, phases=phases,
                 series=[interval([a, b]) for a, b in zip(points, points[1:])])
+
+
+def check_comparison(trace):
+    probe = trace["comparison"]
+    if (trace["host"] != probe["terminal"] or trace["grid"] != probe["grid"]
+            or trace["grid"][1] < 20 or trace["grid"][0] < 72 or probe["scroll_bytes"] != 4063232):
+        raise ValueError("Mismatched workload or window")
+    for field, n in (("cursor_ms", 350), ("redraw_ms", 210), ("scroll_ms", 7)):
+        item = probe[field]
+        series = [item[k] for k in ("median", "p95", "p99", "worst")]
+        if item["n"] != n or not all(0 < v < math.inf for v in series) or series != sorted(series):
+            raise ValueError("Invalid reply statistics")
+    if not math.isclose(probe["scroll_MiB_s"], 3875 / probe["scroll_ms"]["median"]):
+        raise ValueError("Inconsistent throughput")
 
 
 def batches():
@@ -117,12 +155,14 @@ def profile():
         raise ValueError("Use at least 72 columns and 20 rows")
     pid, name = host_process()
     read, plan = sampler(pid), batches()
+    energy = energy_counter(pid)
     original = termios.tcgetattr(0)
     try:
         tty.setraw(0)
         compare.send(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[1;20r\x1b[H")
         time.sleep(1)
         compare.transact(b"\x1b[H", (1, 1))
+        power = [energy()]
         start, base_cpu, rss, base_switch, count = read()
         rows = [[0, 0, rss, 0, count]]
         verified = []
@@ -141,12 +181,15 @@ def profile():
                     compare.transact(b"", cursor)
                 until(at + INTERVAL)
                 stamp, cpu, rss, switches, threads = read()
+                power.append(energy())
                 rows.append([round((stamp - start) / 1e6, 3), round(cpu - base_cpu, 4),
                              rss, switches - base_switch, threads])
             if os.get_terminal_size() != size:
                 raise RuntimeError("Window resized during measurement")
             verified.append(phase)
         trace = dict(version=1, host=name, grid=list(size), verified=verified, samples=rows)
+        if None not in power and power[-1] > power[0]:
+            trace["energy_nj"] = [reading - power[0] for reading in power]
         summarize(trace)
         return trace
     finally:
@@ -169,8 +212,7 @@ def main():
         # TERM_PROGRAM may be inherited from the launcher (e.g. iTerm2
         # launching kitty). The GUI process in the parent chain is definitive.
         trace["comparison"]["terminal"] = trace["host"]
-        if trace["grid"] != trace["comparison"]["grid"]:
-            raise RuntimeError("Window changed between workloads")
+        check_comparison(trace)
     with args.output.open("x") as out:
         json.dump(trace, out, allow_nan=False)
         out.write("\n")

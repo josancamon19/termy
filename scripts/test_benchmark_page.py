@@ -47,6 +47,54 @@ class PageTests(unittest.TestCase):
         self.assertIn("<strong>42.0 MiB</strong>", result)
         self.assertIn("<td>42.0 MiB</td>", result)
 
+    def test_matched_trials_require_the_correct_hosts_and_all_echoes(self):
+        data = copy.deepcopy(self.data)
+        runs = data["matched"]["current"]
+        runs["visible"][0]["streaming_ms"].pop()
+        with self.assertRaises(ValueError):
+            page.matched(data)
+        data = copy.deepcopy(self.data)
+        data["matched"]["current"]["resources"] = data["matched"]["ghostty"]["resources"]
+        with self.assertRaises(ValueError):
+            page.matched(data)
+
+    def test_typing_chart_uses_measured_keys_and_retains_outliers(self):
+        data = copy.deepcopy(self.data)
+        for run in data["matched"]["current"]["visible"]:
+            run["streaming_ms"] = [12.5] * 29 + [159.7]
+        html = page.matched(data)
+        self.assertIn("12.5 ms", html)
+        self.assertIn("159.7 ms", html)
+        self.assertIn("mJ", html)
+        for i, run in enumerate(data["matched"]["current"]["visible"]):
+            run["streaming_ms"] = [9.0 + i] * 30
+        self.assertIn("9.0–11.0 ms", page.matched(data))
+
+    def test_ten_session_charts_use_actual_sample_intervals(self):
+        run = dict(seconds=2, frames=[20] * 10,
+                   samples=[[0, 0, 100, 0], [1100, 110, 103, 80], [2000, 155, 102, 99]])
+        html = page.sessions(run)
+        self.assertIn("200 frames", html)
+        self.assertIn("7.75%", html)
+        self.assertIn("103.0 MiB", html)
+        self.assertIn("550.0,", html)
+        self.assertEqual(html.count('<svg '), 2)
+
+    def test_reply_times_weight_each_run_equally(self):
+        data = copy.deepcopy(self.data)
+        for run, value in zip(data["matched"]["current"]["resources"], (1.5, 2.5, 99.5)):
+            run["comparison"]["cursor_ms"].update(median=value, p95=value, p99=value, worst=value)
+        self.assertIn("2.500 ms", page.matched(data))
+
+    def test_internal_echo_comparison_requires_the_same_workload_and_sample_count(self):
+        data = copy.deepcopy(self.data)
+        before = data["before_echo"]
+        before["median"] = 12.345
+        self.assertIn("12.345 ms", page.submission(data))
+        before["n"] = 25
+        with self.assertRaises(ValueError):
+            page.submission(data)
+
     def test_bad_comparisons_cannot_be_published(self):
         for change in ({"scroll_MiB_s": 0}, {"grid": [1, 1]}, {"terminal": "other"}):
             data = copy.deepcopy(self.data)

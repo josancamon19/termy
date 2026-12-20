@@ -146,3 +146,36 @@ td { font-family: ui-monospace, Menlo, monospace; font-size: .88rem; letter-spac
   .bench .page-tabs a { padding-inline: .46rem }
   .wordmark img { display: none }
 }
+
+/* The same millisecond scale for idle input and the streaming workload. */
+.c6 { --color: #7b8596 }
+#typing .pick { margin-top: 1rem }
+.echo { display: none }
+#typing:has(#streaming:checked) .streaming_ms,
+#typing:has(#edits:checked) .edits_ms { display: block }
+.ranges { margin: 1.2rem 0 }
+.range {
+  display: grid;
+  grid-template-columns: 7.3rem 1fr 10rem;
+  gap: .8rem;
+  align-items: center;
+  padding: .6rem 0;
+  font-size: .95rem;
+  font-weight: 550;
+}
+.range svg { width: 100%; height: 16px; background: var(--well); border-radius: 3px; fill: var(--color) }
+.range span:last-child { font: .91rem ui-monospace, Menlo, monospace; text-align: right }
+.range i { color: var(--subtle); font-style: normal }
+@media (max-width: 580px) {
+  .range { grid-template-columns: 1fr auto; gap: .45rem }
+  .range svg { grid-column: 1 / -1; grid-row: 2; height: 12px }
+}
+
+.traces { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; margin-block: 1.5rem }
+.traces figure { margin: 0; min-width: 0 }
+.traces figcaption, .traces figure div { display: flex; justify-content: space-between; align-items: baseline }
+.traces figcaption { font-size: .94rem; font-weight: 550 }
+.traces span, .traces figure div { color: var(--subtle); font: .78rem ui-monospace, Menlo, monospace }
+.traces svg { display: block; width: 100%; height: 6rem; margin: .6rem 0; border-block: 1px solid var(--line); background: var(--well) }
+.traces path { fill: none; stroke: var(--color); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke }
+@media (max-width: 700px) { .traces { grid-template-columns: 1fr } }

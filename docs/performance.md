@@ -13,6 +13,13 @@ The tests enforce time budgets and compare paired workloads on the same Mac.
 
 ## What the measurements cover
 
+- A paired snapshot test alternates full and single-row conversions on a
+  379 × 78 grid. All 200 pairs must match cell for cell and the single row
+  must save at least 25%. A parser-only test feeds 16,384 lines in 16 KiB
+  chunks, independent of PTY transfer, glyph lookup and Metal. It alternates
+  the ordinary VTE path with a plain-text path and requires at least a 10%
+  improvement. Differential tests compare the cursor, replies, grid and
+  scrollback after reads split inside Unicode and control sequences.
 - CPU rendering compares complete draw lists for each of 200 paired updates on
   a 379 × 78 grid. A single-row edit must beat rebuilding by at least 10%.
   The Metal test also alternates the order within 200 pairs, keeping both
@@ -28,12 +35,136 @@ The tests enforce time budgets and compare paired workloads on the same Mac.
   key events, and numbered key acknowledgments during synchronized streaming.
   Submission ends at Metal command submission. The streaming test includes
   socket polling and requires the exact acknowledgment in a submitted frame.
+  For 100 keys, the median must be under 25 ms, p95 at most 60 ms, and
+  at most one echo may exceed 100 ms.
 - CI detects Metal. On a VM without a device it builds every target and runs
   CPU rendering, CoreText, session, input, memory, filesystem, configuration
   and nongraphical probe checks. Such a report leaves out window, GPU and
   interactive timings. Run the same script on real hardware for those.
   Live agent subscriptions, the personal clipboard and visible windows are
   outside these automated checks.
+
+## Comparing matched windows
+
+To compare the same app builds twice, pass paths to two different release
+binaries, both named `termy`. Keep the original binary before rebuilding. The
+third path below points to the executable inside Ghostty.app. Each command
+creates a new directory and rotates the starting app on every pass.
+
+```sh
+python3 -B scripts/bench_mac.py resources before/termy after/termy /Applications/Ghostty.app/Contents/MacOS/ghostty
+python3 -B scripts/bench_mac.py visible before/termy after/termy /Applications/Ghostty.app/Contents/MacOS/ghostty --visible
+```
+
+Run from an idle desktop. Leave each benchmark window visible and avoid
+typing. Both apps use Menlo Regular 14 at 80 × 24 with the program supplied
+directly. The visible test needs Screen Recording and Accessibility access
+for the launcher. It checks the launched process against the PTY parent and
+sends synthetic A keys only to that PID. Each received byte changes a marker
+between red and green. The driver samples a 4-point square in that window
+and waits for the expected color before posting the next event. It stores
+timings and a stream count. No images or keystroke logs are saved.
+
+We tested 30 keys at rest and 30 with eight other lines changing roughly
+every 2 ms per run, for 90 observations per condition in each build. Times
+include macOS event dispatch, the PTY, terminal work, compositing and polling.
+The endpoint is an observed WindowServer image. It does not measure physical
+scanout. Separate resource runs avoid charging the capture work to either
+app. Each main-process statistic is the median of three trials. Energy
+comes from the change in Darwin's `rusage_info_v6.ri_energy_nj` counter
+when available. It is an estimate for one process. Battery runtime also
+depends on the rest of the system.
+
+On an M1 Max with macOS 15.7.3, the following are the matched window
+results. Both visible columns show median / p95 in milliseconds. Scroll
+speed is in MiB/s. The CPU and energy columns cover the six phases,
+excluding the separate latency and burst tests.
+
+| Build | At rest | While streaming | Scroll | Mean CPU | Peak RSS | Process energy |
+|---|---:|---:|---:|---:|---:|---:|
+| Termy before (`08c35bf`) | 27.6 / 38.9 | 26.3 / 35.4 | 79.6 | 2.39% | 65.0 MiB | 153.0 mJ |
+| Termy updated (`528addf`) | 28.9 / 41.7 | 27.1 / 35.8 | 97.0 | 2.17% | 65.1 MiB | 103.9 mJ |
+| Ghostty 1.4.0 | 31.0 / 42.3 | 25.5 / 31.9 | 199.7 | 4.24% | 105.8 MiB | 178.3 mJ |
+
+Termy scrolled 22% faster and used 9% less CPU in this sample. Visible
+typing medians increased by 1.3 ms at rest and 0.7 ms under load. The
+individual run medians overlap. The smaller cursor and repaint reply
+tests slowed from 0.043 and 0.055 ms to 0.067 and 0.091 ms. Ghostty led
+on scroll throughput and visible input during streaming. Its process
+CPU differs substantially between this and the earlier six-terminal
+test below. The launch conditions and fonts differ across those tests.
+
+#### Repeating a comparison
+
+The launch order is before, after, Ghostty on the first pass, after,
+Ghostty, before on the second and Ghostty, before, after on the third.
+For the two directories in the example above, file numbers 00, 05 and 07
+belong to the original build, 01, 03 and 08 to the updated build, and 02,
+04 and 06 to Ghostty. Each JSON file contains a single launch. The website
+groups files under `matched.base`, `matched.current` and `matched.ghostty`
+in `site/benchmarks.json`. Each group has a version, three `resources` traces
+and three `visible` traces. The visible percentiles pool all 90 observations
+per condition. With this sample size the reported p99 equals the maximum.
+
+#### Isolating the terminal engine
+
+The optional `scripts/compare_vt.c` runs the same bytes through
+[libghostty-vt 1.1.0](https://lib.ghostty.org/vt/installing.html). From
+the Termy checkout, set `slice` to the macOS directory in the extracted
+XCFramework and build the separate comparison program.
+
+```sh
+slice=/path/to/ghostty-vt.xcframework/macos-arm64_x86_64
+clang -O3 -I"$slice/Headers" scripts/compare_vt.c "$slice/libghostty-vt.a" -o /tmp/compare-vt
+/tmp/compare-vt
+cargo test --release --locked --all-features --lib parser_latency -- --ignored --nocapture
+```
+
+Both tests time 16,384 lines of 60 ASCII digits and CRLF in 16 KiB blocks
+on an 80 × 24 grid, with 100 lines of history. Each creates a fresh terminal
+outside the timed section, checks the cursor and a final cell and discards
+one warmup before collecting 13 samples in milliseconds. This workload
+omits the PTY, Termy’s metadata tap, text shaping, rendering and window
+system. The separate C executable is an experiment. The distributed app
+continues to use the Rust terminal engine.
+
+Three alternating launches per implementation on the same M1 Max gave
+the following medians in milliseconds. We reversed the launch order on
+the second pass. The Rust harness also alternates its two paths internally.
+
+| Engine path | Run 1 | Run 2 | Run 3 | Median of runs |
+|---|---:|---:|---:|---:|
+| Termy through VTE | 3.984 | 4.025 | 3.996 | 3.996 |
+| Termy plain text | 2.097 | 2.145 | 2.108 | 2.108 |
+| libghostty-vt 1.1.0 | 0.774 | 0.766 | 0.752 | 0.766 |
+
+The C library finished this particular input faster. The test says nothing
+about the cost of copying its grid into Termy, handling agent events or
+matching behavior on mixed Unicode and control sequences.
+
+### Ten independent sessions
+
+```sh
+cargo build --release --locked --features automation --bin termy
+python3 -B scripts/soak.py ten-tabs.json --seconds 1800
+```
+
+The same test runs for ten seconds on each Metal-enabled CI build. It opens
+ten hidden tabs with isolated offline children. Each receives a unique letter,
+streams synchronized frames with code and Japanese text at approximately 10 Hz,
+then confirms that letter in its final submitted frame. A missing, stalled or
+crossed session fails the check. Each child must produce and each tab must
+submit at least three updates per second on average. The JSON includes process samples at one-second
+intervals (elapsed ms, CPU ms, RSS MiB and cumulative context switches), plus
+per-tab submitted frame counts between each start and stop acknowledgment.
+All hidden tabs render for these checks. Real covered windows can defer work.
+These numbers include automation capture buffers and exclude the children.
+
+To repeat the longer test on GitHub, open **Actions → Termy CI → Run workflow**
+and enable the 30-minute option. The manual run includes the complete trace
+in `metrics.json` and leaves the release tags alone. The default on pushes
+and pull requests is ten seconds. Both durations require all ten sessions
+to pass on a machine with Metal.
 
 ## Comparing terminals
 
@@ -166,6 +297,22 @@ Key p95 was 2.10 → 2.33 ms. The tab result and key p95 moved in the other
 direction in a previous run. The clear benefit of prewarming is time to
 a usable prompt when shell setup is expensive.
 
+### Input while output is arriving
+
+In two separate local builds on the same Mac we ran
+`streaming_key_latency` with 100 keys each. The child repaints 18 lines
+and acknowledges each key with a distinct number. This test ends when
+the automation socket reports the submitted frame with that number.
+
+| Build | Median | p95 | p99 | Worst |
+|---|---:|---:|---:|---:|
+| Termy before (`08c35bf`) | 32.919 ms | 36.829 ms | 38.922 ms | 42.933 ms |
+| Termy updated (`528addf`) | 8.203 ms | 10.661 ms | 13.213 ms | 17.050 ms |
+
+The window is hidden and there is no wait for the compositor in this test.
+The visible benchmark uses eight changing rows, synthetic key events,
+and a WindowServer readback. Use the visible results to compare apps.
+
 ## Assistant workloads
 
 Every CI run drives a deterministic child through 12 typed messages. It
@@ -195,5 +342,5 @@ The key timing includes client processing up to the submitted frame.
 
 | Client | Ready median (3 starts) | Key median | Key p95 | Changed input pixels |
 |---|---:|---:|---:|---:|
-| Claude Code 2.1.353 | 396 ms | 8.6 ms | 25.3 ms | 734–751 |
-| Codex CLI 0.178.0 | 830 ms | 11.0 ms | 66.1 ms | 713 |
+| Claude Code 2.1.353 | 394 ms | 8.8 ms | 33.6 ms | 749–751 |
+| Codex CLI 0.178.0 | 817 ms | 16.3 ms | 60.3 ms | 713 |

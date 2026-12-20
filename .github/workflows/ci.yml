@@ -5,6 +5,11 @@ on:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
+    inputs:
+      long_soak:
+        description: 'Run ten sessions for 30 minutes and attach the full trace'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,11 +21,12 @@ concurrency:
 jobs:
   check:
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.long_soak && 65 || 35 }}
     env:
       RUSTUP_TOOLCHAIN: 1.86.0
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       TERMY_METAL: required
+      TERMY_SOAK_SECONDS: ${{ inputs.long_soak && '1800' || '10' }}
     steps:
       - uses: actions/checkout@v6
         with:

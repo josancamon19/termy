@@ -59,10 +59,46 @@ class ReleaseReport(unittest.TestCase):
         trace = dict(version=1, host="termy", grid=[80, 24],
                      verified=["Idle", "Typing", "Streaming", "Redraw", "Scrolling", "Recovery"],
                      samples=[[i * 250, i, 60 * 2**20, i * 10, 6] for i in range(97)])
+        trace["comparison"] = dict(terminal="termy", grid=[80, 24], scroll_bytes=4063232,
+            scroll_MiB_s=77.5, **{k: dict(n=n, median=50, p95=60, p99=60, worst=65)
+            for k, n in [("cursor_ms", 350), ("redraw_ms", 210), ("scroll_ms", 7)]})
+        trace["energy_nj"] = [i * 1000000 for i in range(97)]
         path = self.root / "profile.json"
         path.write_text(json.dumps(trace))
+        with self.assertRaisesRegex(ValueError, "ten-tab"):
+            report.read(self.root)
+        multi = dict(seconds=10, samples=[[i * 1000, i * 100, 115, 100 * i] for i in range(11)],
+                     frames=[60] * 10)
+        (self.root / "soak.json").write_text(json.dumps(multi))
         result = report.read(self.root)
         self.assertEqual(result["resources"], trace)
+        self.assertEqual(result["soak"], multi)
+        previous = copy.deepcopy(result)
+        # Older releases only contained the process trace.
+        previous["resources"].pop("energy_nj")
+        previous["resources"].pop("comparison")
+        for point in previous["resources"]["samples"]:
+            point[1] *= 2
+        body = report.markdown(result, previous)
+        self.assertIn("| CPU time (ms) | 192.0 | 96.0 | -50.0% |", body)
+        self.assertNotIn("| Scrolling (MiB/s) |", body)
+        self.assertIn("| Scrolling (MiB/s) | 77.5 | 77.5 | +0.0% |", report.markdown(result, result))
+        previous["resources"]["grid"] = [81, 24]
+        self.assertNotIn("Resource changes", report.markdown(result, previous))
+        for value in ["77.5 MiB/s", "96.0 mJ", "115.0 MiB", "600 frames",
+                      "| Move | 350 | 50.000 | 60.000 |", "| Repaint | 210 | 50.000 | 60.000 |"]:
+            self.assertIn(value, report.markdown(result))
+        with self.assertRaisesRegex(ValueError, "duration"):
+            report.read(self.root, soak_seconds=1800)
+        long_run = dict(seconds=1800, frames=[14500] * 10,
+                        samples=[[i * 1000, i * 40, 115, 10 * i] for i in range(1801)])
+        (self.root / "soak.json").write_text(json.dumps(long_run))
+        extended = report.read(self.root, soak_seconds=1800)
+        self.assertIn("1,800-second", report.markdown(extended))
+        (self.root / "soak.json").write_text(json.dumps(multi))
+        path.write_text(json.dumps({**trace, "comparison": {**trace["comparison"], "scroll_MiB_s": 8000}}))
+        with self.assertRaises(ValueError):
+            report.read(self.root)
         self.assertIn("| Recovery | 0.40% |", report.markdown(result))
         for change in ({"host": "another"}, {"grid": [120, 36]}, {"samples": trace["samples"][:-1]}):
             with self.subTest(change=next(iter(change))), self.assertRaises(ValueError):

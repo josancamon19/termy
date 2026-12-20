@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 unset TERMY_AGENT_TESTS TERMY_CLIPBOARD_TESTS TERMY_TRACE_KEYS TERMY_TRACE_STARTUP
 mkdir -p target/ci
 python3 -B scripts/test_report.py
+python3 -B scripts/test_bench_mac.py
+python3 -B scripts/test_soak.py
 python3 -B scripts/test_profile_terminal.py
 python3 -B scripts/test_benchmark_page.py
 python3 -B scripts/benchmark_page.py --check
@@ -21,6 +23,10 @@ timed=(--lib --test session)
 if [[ $metal == yes ]]; then
   timed+=(--test app --test render)
 elif [[ $metal == no ]]; then
+  if [[ ${TERMY_SOAK_SECONDS:-10} != 10 ]]; then
+    echo 'Extended session test requires Metal.' >&2
+    exit 1
+  fi
   echo 'No Metal device. Running CPU, CoreText, PTY, memory and probe checks.'
   tests=(--lib --bins --test session --test memory --test watch --test probe --test agents)
   skip+=(--skip render::metal:: --skip platform::layer:: --skip app::tab:: --skip app::renderers::
@@ -38,11 +44,12 @@ cargo test "${args[@]}" "${timed[@]}" -- --ignored --test-threads=1 --nocapture 
   latency in_time streaming_frame 2>&1 | tee target/ci/measurements.log
 if [[ $metal == yes ]]; then
   # Run the test executable before the distribution build removes automation.
-  rm -f target/ci/profile.json
+  rm -f target/ci/profile.json target/ci/soak.json
   printf '[window]\ncolumns=80\nrows=24\n[shell]\nprewarm=false\n' >target/ci/profile.toml
   target/release/termy --hidden --config "$PWD/target/ci/profile.toml" -- \
-    /usr/bin/python3 -B -E -s "$PWD/scripts/profile_terminal.py" "$PWD/target/ci/profile.json"
+    /usr/bin/python3 -B -E -s "$PWD/scripts/profile_terminal.py" "$PWD/target/ci/profile.json" --compare
   test -s target/ci/profile.json
+  python3 -B scripts/soak.py target/ci/soak.json --seconds "${TERMY_SOAK_SECONDS:-10}"
 fi
 scripts/bundle.sh
 unpacked=$(mktemp -d target/ci/unpacked.XXXXXX)

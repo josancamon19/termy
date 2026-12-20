@@ -5,8 +5,11 @@ import json
 import math
 from pathlib import Path
 import re
+from statistics import median
 
-from profile_terminal import PHASES, HOSTS, summarize
+import soak
+from bench_mac import visible_summary
+from profile_terminal import PHASES, HOSTS, check_comparison, summarize
 from report import CPU, METAL
 
 SITE = Path(__file__).resolve().parents[1] / "site"
@@ -24,22 +27,13 @@ WORK = {
 
 
 def check(data):
+    soak.summarize(data["soak"])
     runs = data["terminals"]
     if len(runs) != len(HOSTS) or {t["host"] for t in runs} != HOSTS:
         raise ValueError("Expected one trace per terminal")
     for trace in runs:
         summarize(trace)
-        probe = trace["comparison"]
-        if (trace["host"] != probe["terminal"] or trace["grid"] != probe["grid"] or min(trace["grid"]) < 20
-                or trace["grid"][0] < 72 or probe["scroll_bytes"] != 4063232):
-            raise ValueError("Mismatched workload or window")
-        for field, n, _ in WORK.values():
-            item = probe[field]
-            series = [item[k] for k in ("median", "p95", "p99", "worst")]
-            if item["n"] != n or not all(0 < v < math.inf for v in series) or series != sorted(series):
-                raise ValueError("Invalid reply statistics")
-        if not math.isclose(probe["scroll_MiB_s"], 3875 / probe["scroll_ms"]["median"]):
-            raise ValueError("Inconsistent throughput")
+        check_comparison(trace)
     for name, n in {**CPU, **METAL}.items():
         if data["local"]["metrics"][name]["n"] != n:
             raise ValueError(f"Missing measurements for {name}")
@@ -89,7 +83,136 @@ def timeline(runs, stats):
         yield '<div class="time">' + ''.join(f'<span>{j}s</span>' for j in range(0, 25, 4)) + '</div></div>'
 
 
+def matched(data):
+    """Pool visible edits but give each independent resource run equal weight."""
+    versions = [("current", "Termy", 0), ("base", "Termy before", 6), ("ghostty", "Ghostty", 3)]
+    echoes, resources, phases, responses = [], [], [], []
+    for key, label, color in versions:
+        version = data["matched"][key]
+        host = "ghostty" if key == "ghostty" else "termy"
+        if len(version["resources"]) != 3 or len(version["visible"]) != 3:
+            raise ValueError("Need three matched trials per app")
+        if any(t["host"] != host or t["grid"] != [80, 24]
+               for t in version["visible"] + version["resources"]):
+            raise ValueError("Mismatched host or grid")
+        echoes.append(visible_summary(version["visible"]))
+        results = []
+        for trace in version["resources"]:
+            check_comparison(trace)
+            results.append(summarize(trace))
+        app = marker(color, label)
+
+        def mid(field):
+            return median(r[field] for r in results)
+
+        comparisons = [r["comparison"] for r in version["resources"]]
+        speeds = [r["scroll_MiB_s"] for r in comparisons]
+        speed = median(speeds)
+        responses.append([app] + [
+            f'{median(r[metric]["median"] for r in comparisons):.3f} ms'
+            for metric in ("cursor_ms", "redraw_ms", "scroll_ms")
+        ] + [f'{min(speeds):.1f}–{max(speeds):.1f} MiB/s'])
+        resources.append([app, f"{mid('cpu_pct'):.2f}%", f"{mid('energy_mj'):.1f} mJ",
+                          f"{mid('peak_mib'):.1f} MiB", f"{mid('switches'):,}", f"{speed:.1f} MiB/s"])
+        phases.append([app] + [f'{median(r["phases"][p]["cpu_pct"] for r in results):.2f}%'
+                               for p in PHASES])
+    scale = 10 * math.ceil(max(d["p95"] for e in echoes for d in e.values()) / 10)
+    html = []
+    for metric, title in (("streaming_ms", "Typing during output"), ("edits_ms", "Typing at rest")):
+        rows = []
+        html.append(f'<div class="echo {metric}"><div class="ranges" aria-hidden="true">')
+        for (key, label, color), summary in zip(versions, echoes):
+            d = summary[metric]
+            per_run = [median(run[metric]) for run in data["matched"][key]["visible"]]
+            x, y = [100 * d[k] / scale for k in ("median", "p95")]
+            html.append(f'<div class="range c{color}"><span>{label}</span>'
+                        f'<svg viewBox="0 0 1000 16" preserveAspectRatio="none">'
+                        f'<rect width="{y*10:.2f}" height="16" opacity=".32"/>'
+                        f'<rect width="{x*10:.2f}" height="16"/></svg>'
+                        f'<span>{d["median"]:.1f} <i>/</i> {d["p95"]:.1f} ms</span></div>')
+            rows.append([marker(color, label)] +
+                        [f'{d[k]:.1f} ms' for k in ("median", "p95", "p99", "worst")] +
+                        [f'{min(per_run):.1f}–{max(per_run):.1f} ms'])
+        html.append('</div><details><summary>Percentiles and variation between runs</summary>'
+                    + table(title, ["Terminal", "Median", "p95", "p99", "Slowest", "Run medians"], rows)
+                    + '<p>The first four values use all 90 edits. With 90 samples the 99th percentile '
+                      'is the slowest edit. The last column shows the range of the three separate '
+                      '30-key medians. Differences of a few milliseconds can vary across runs.</p>'
+                      '</details></div>')
+    html.append('<h3>Resource use and scroll speed</h3>'
+                '<p>The median of three runs per build on the same M1 Max, with the same 80 × 24 grid '
+                'and 14 pt Menlo. Each 24-second trace was followed by seven scroll bursts.</p>')
+    html.append(table("Matched process measurements",
+                      ["Terminal", "CPU", "Energy", "Peak RSS", "Switches", "Scrolling"], resources))
+    html.append('<p class="caption">CPU is relative to one core. Energy is the macOS estimate for the '
+                'main process in millijoules. Child processes, display power and total system energy '
+                'are outside this measurement.</p>')
+    html.append('<details><summary>Cursor replies, repaints and scroll range</summary>'
+                + table("Matched cursor reports", ["Terminal", "Move", "Repaint", "Scroll burst",
+                                                   "Scroll range"], responses)
+                + '<p>Each run timed 350 cursor moves, 210 colored repaints and seven 3.875 MiB bursts. '
+                  'We show the median of the three run medians and the range of scroll rates. '
+                  'These timers stop when the program reads a correct cursor reply. '
+                  'The typing charts above wait for the window to change.</p></details>')
+    html.append('<details><summary>CPU by workload and test conditions</summary>'
+                + table("Matched CPU by phase", ["Terminal", *PHASES], phases)
+                + '<p>We rotated the launch order on each pass. The terminal programs ran directly, '
+                  'with prewarming off and no user config. The visible test ran separately. '
+                  'Each key had to reach its own PTY and change the marker before the next key. '
+                  'Each streaming trial also repainted eight rows roughly every 2 ms. '
+                  'WindowServer polling adds overhead and stops before physical display scanout.</p>'
+                + '<p>' + ' · '.join(f'{label} {escape(data["matched"][key]["version"])}'
+                                      for key, label, _ in versions) + '</p></details>')
+    return "\n".join(html)
+
+
+def submission(data):
+    old, new = data["before_echo"], data["local"]["metrics"]["Streaming echo incl socket"]
+    rows = []
+    for label, key, stats in (("Termy before", "base", old), ("Termy", "current", new)):
+        values = [stats[k] for k in ("median", "p95", "p99", "max")]
+        if (stats["n"] != 100 or values != sorted(values)
+                or not all(0 < v < math.inf for v in values)):
+            raise ValueError("Expected 100 valid streaming echoes")
+        version = data["matched"][key]["version"]
+        rows.append([f'{label} · {escape(version)}'] + [f'{v:.3f} ms' for v in values])
+    return table("Echo through frame submission",
+                 ["Build", "Median", "p95", "p99", "Slowest"], rows)
+
+
+def sessions(run):
+    info = soak.summarize(run)
+    points = run["samples"]
+    elapsed = points[-1][0]
+    cpu = [(p[0], 100 * (p[1] - prev[1]) / (p[0] - prev[0]))
+           for prev, p in zip(points, points[1:])]
+    rss = [(p[0], p[2]) for p in points]
+    html = [f'<p>Ten hidden tabs submitted <strong>{info["updates"]:,} frames</strong> while '
+            'streaming code and Japanese text. Each tab returned its own final response. '
+            f'Over {run["seconds"]} seconds the app averaged <strong>{info["cpu"]:.2f}%</strong> '
+            f'of one core and reached <strong>{info["peak"]:.1f} MiB</strong> of resident memory.</p>',
+            '<div class="traces">']
+    for name, unit, color, series, low in [
+            ("CPU", "%", 0, cpu, 0),
+            ("Resident memory", " MiB", 3, rss, math.floor(min(v for _, v in rss)) - 1)]:
+        high = math.floor(max(v for _, v in series)) + 1
+        path = "M" + " L".join(f'{t * 1000 / elapsed:.1f},{100 * (high-v)/(high-low):.2f}'
+                               for t, v in series)
+        html.append(f'<figure class="c{color}"><figcaption>{name}'
+                    f'<span>{low}{unit} – {high}{unit}</span></figcaption>'
+                    f'<svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" '
+                    f'aria-label="{name} from 0 to {run["seconds"]} seconds, '
+                    f'minimum {min(v for _, v in series):.2f}{unit}, '
+                    f'maximum {max(v for _, v in series):.2f}{unit}">'
+                    f'<path d="{path}"/></svg><div>0 s<span>{run["seconds"]} s</span></div></figure>')
+    html.append('</div><p class="caption">One sample per second. Each chart shows its own vertical '
+                'range. These measurements include test capture buffers and exclude child processes. '
+                'The hidden test renders every tab. Covered windows can skip frames in normal use.</p>')
+    return "\n".join(html)
+
+
 def blocks(data):
+    yield "matched", matched(data)
     runs = data["terminals"]
     stats = [summarize(run) for run in runs]
     apps = [marker(i, t["name"]) for i, t in enumerate(runs)]
@@ -137,12 +260,16 @@ def blocks(data):
     yield "assistant", (f'<p>In the offline test, Termy submitted the first response frame in <strong>{first:.2f} ms</strong> '
                         f'and subsequent updates in <strong>{stream:.2f} ms</strong> at the median. '
                         'This isolates terminal interaction from model and network delays.</p>')
-    pairs = [("CPU frame", "CPU full frame", "CPU single row", "Full", "One row"),
+    pairs = [("16,384 lines", "VTE 16384 lines", "Parser 16384 lines", "VTE", "Plain text"),
+             ("Snapshot", "Full snapshot", "Single row snapshot", "Full", "One row"),
+             ("CPU frame", "CPU full frame", "CPU single row", "Full", "One row"),
              ("Frame encode", "Full redraw", "Streaming row", "Full", "One row"),
              ("Tab to prompt", "Cold prompt", "Prewarmed prompt", "Cold", "Prewarmed")]
     yield "rendering", table("Paired Termy workloads", ["Workload", "Baseline", "Comparison", "Time saved"], [
         [title, f'{left} · {m[a]["median"]:.3f} ms', f'{right} · {m[b]["median"]:.3f} ms',
          f'{1 - m[b]["median"] / m[a]["median"]:.1%}'] for title, a, b, left, right in pairs])
+    yield "submission", submission(data)
+    yield "sessions", sessions(data["soak"])
     yield "all", table("All Termy timings in milliseconds", ["Workload", "Samples", "Median", "p95", "p99", "Max"], [
         [escape(name), item["n"]] + [f'{item[k]:.3f}' for k in ("median", "p95", "p99", "max")]
         for name, item in m.items()])

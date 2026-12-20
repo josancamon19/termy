@@ -21,11 +21,63 @@
   </header>
   <main>
     <h1>Terminal benchmarks</h1>
-    <p class="lead">We replayed the same 24-second workload in six Mac terminals, from typing and streamed code to 61,440 lines of scrolling.</p>
+    <p class="lead">How soon does a keystroke show up while code streams past? Compare Termy and Ghostty on the same Mac, then explore CPU, memory and scrolling across six terminals.</p>
     <nav class="jump" aria-label="Test results">
-      <a href="#resources">Resources</a><a href="#speed">Output speed</a><a href="#agents">Claude &amp; Codex</a><a href="#rendering">Rendering</a><a href="#method">Run the tests</a>
+      <a href="#typing">Termy vs Ghostty</a><a href="#resources">Six terminals</a><a href="#speed">Output speed</a><a href="#agents">Claude &amp; Codex</a><a href="#rendering">Rendering</a><a href="#method">Run the tests</a>
     </nav>
+    <section id="typing">
+      <h2>From keystroke to visible change</h2>
+      <p>We watched the window change after each of 90 keys per build. The solid bar shows the median and the lighter end marks the 95th percentile. Shorter is faster.</p>
+      <div class="pick" role="group" aria-label="Typing workload">
+        <input type="radio" id="streaming" name="keys" checked><label for="streaming">While streaming</label>
+        <input type="radio" id="edits" name="keys"><label for="edits">At rest</label>
+      </div>
+      <!-- generated:matched -->
+<div class="echo streaming_ms"><div class="ranges" aria-hidden="true">
+<div class="range c0"><span>Termy</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="715.13" height="16" opacity=".32"/><rect width="541.10" height="16"/></svg><span>27.1 <i>/</i> 35.8 ms</span></div>
+<div class="range c6"><span>Termy before</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="707.44" height="16" opacity=".32"/><rect width="526.35" height="16"/></svg><span>26.3 <i>/</i> 35.4 ms</span></div>
+<div class="range c3"><span>Ghostty</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="638.73" height="16" opacity=".32"/><rect width="509.81" height="16"/></svg><span>25.5 <i>/</i> 31.9 ms</span></div>
+</div><details><summary>Percentiles and variation between runs</summary><div class="scroll" tabindex="0" role="region" aria-label="Typing during output"><table><caption class="sr">Typing during output</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Slowest</th><th scope="col">Run medians</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>27.1 ms</td><td>35.8 ms</td><td>45.9 ms</td><td>45.9 ms</td><td>23.8–29.3 ms</td></tr>
+<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>26.3 ms</td><td>35.4 ms</td><td>44.2 ms</td><td>44.2 ms</td><td>25.0–28.3 ms</td></tr>
+<tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>25.5 ms</td><td>31.9 ms</td><td>35.7 ms</td><td>35.7 ms</td><td>25.1–26.1 ms</td></tr>
+</tbody></table></div><p>The first four values use all 90 edits. With 90 samples the 99th percentile is the slowest edit. The last column shows the range of the three separate 30-key medians. Differences of a few milliseconds can vary across runs.</p></details></div>
+<div class="echo edits_ms"><div class="ranges" aria-hidden="true">
+<div class="range c0"><span>Termy</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="834.72" height="16" opacity=".32"/><rect width="577.39" height="16"/></svg><span>28.9 <i>/</i> 41.7 ms</span></div>
+<div class="range c6"><span>Termy before</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="778.22" height="16" opacity=".32"/><rect width="551.47" height="16"/></svg><span>27.6 <i>/</i> 38.9 ms</span></div>
+<div class="range c3"><span>Ghostty</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="846.88" height="16" opacity=".32"/><rect width="619.52" height="16"/></svg><span>31.0 <i>/</i> 42.3 ms</span></div>
+</div><details><summary>Percentiles and variation between runs</summary><div class="scroll" tabindex="0" role="region" aria-label="Typing at rest"><table><caption class="sr">Typing at rest</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Slowest</th><th scope="col">Run medians</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>28.9 ms</td><td>41.7 ms</td><td>49.7 ms</td><td>49.7 ms</td><td>26.8–33.1 ms</td></tr>
+<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>27.6 ms</td><td>38.9 ms</td><td>57.2 ms</td><td>57.2 ms</td><td>26.3–30.3 ms</td></tr>
+<tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>31.0 ms</td><td>42.3 ms</td><td>48.5 ms</td><td>48.5 ms</td><td>29.0–33.4 ms</td></tr>
+</tbody></table></div><p>The first four values use all 90 edits. With 90 samples the 99th percentile is the slowest edit. The last column shows the range of the three separate 30-key medians. Differences of a few milliseconds can vary across runs.</p></details></div>
+<h3>Resource use and scroll speed</h3><p>The median of three runs per build on the same M1 Max, with the same 80 × 24 grid and 14 pt Menlo. Each 24-second trace was followed by seven scroll bursts.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Matched process measurements"><table><caption class="sr">Matched process measurements</caption><thead><tr><th scope="col">Terminal</th><th scope="col">CPU</th><th scope="col">Energy</th><th scope="col">Peak RSS</th><th scope="col">Switches</th><th scope="col">Scrolling</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>2.17%</td><td>103.9 mJ</td><td>65.1 MiB</td><td>13,409</td><td>97.0 MiB/s</td></tr>
+<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>2.39%</td><td>153.0 mJ</td><td>65.0 MiB</td><td>13,224</td><td>79.6 MiB/s</td></tr>
+<tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>4.24%</td><td>178.3 mJ</td><td>105.8 MiB</td><td>17,330</td><td>199.7 MiB/s</td></tr>
+</tbody></table></div>
+<p class="caption">CPU is relative to one core. Energy is the macOS estimate for the main process in millijoules. Child processes, display power and total system energy are outside this measurement.</p>
+<details><summary>Cursor replies, repaints and scroll range</summary><div class="scroll" tabindex="0" role="region" aria-label="Matched cursor reports"><table><caption class="sr">Matched cursor reports</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Move</th><th scope="col">Repaint</th><th scope="col">Scroll burst</th><th scope="col">Scroll range</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>0.067 ms</td><td>0.091 ms</td><td>39.953 ms</td><td>93.5–110.6 MiB/s</td></tr>
+<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>0.043 ms</td><td>0.055 ms</td><td>48.707 ms</td><td>79.5–79.8 MiB/s</td></tr>
+<tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>0.085 ms</td><td>0.130 ms</td><td>19.404 ms</td><td>171.6–203.5 MiB/s</td></tr>
+</tbody></table></div><p>Each run timed 350 cursor moves, 210 colored repaints and seven 3.875 MiB bursts. We show the median of the three run medians and the range of scroll rates. These timers stop when the program reads a correct cursor reply. The typing charts above wait for the window to change.</p></details>
+<details><summary>CPU by workload and test conditions</summary><div class="scroll" tabindex="0" role="region" aria-label="Matched CPU by phase"><table><caption class="sr">Matched CPU by phase</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Idle</th><th scope="col">Typing</th><th scope="col">Streaming</th><th scope="col">Redraw</th><th scope="col">Scrolling</th><th scope="col">Recovery</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>0.06%</td><td>1.12%</td><td>2.66%</td><td>3.65%</td><td>5.53%</td><td>0.06%</td></tr>
+<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>0.08%</td><td>1.16%</td><td>3.20%</td><td>3.28%</td><td>7.16%</td><td>0.07%</td></tr>
+<tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>0.09%</td><td>1.49%</td><td>4.00%</td><td>5.17%</td><td>14.82%</td><td>0.07%</td></tr>
+</tbody></table></div><p>We rotated the launch order on each pass. The terminal programs ran directly, with prewarming off and no user config. The visible test ran separately. Each key had to reach its own PTY and change the marker before the next key. Each streaming trial also repainted eight rows roughly every 2 ms. WindowServer polling adds overhead and stops before physical display scanout.</p><p>Termy 528addf · Termy before 08c35bf · Ghostty 1.4.0</p></details>
+        <!-- end -->
+    </section>
     <section id="resources">
+      <h2>Six terminals on one Mac</h2>
+      <p>This earlier run used Termy before the changes above. It gives each app its usual font and settings. Each plot follows a single 24-second run, so the numbers can differ from the matched trials.</p>
       <div class="monitor">
         <div class="toolbar">
           <h2>Resource use</h2>
@@ -192,14 +244,14 @@
       <!-- generated:agents -->
 <div class="scroll" tabindex="0" role="region" aria-label="Real client input in Termy"><table><caption class="sr">Real client input in Termy</caption><thead><tr><th scope="col">Client</th><th scope="col">Ready</th><th scope="col">Key median</th><th scope="col">Key p95</th><th scope="col">Pixels changed</th></tr></thead>
 <tbody>
-<tr><th scope="row">Claude Code 2.1.353</th><td>396 ms</td><td>8.6 ms</td><td>25.3 ms</td><td>734–751</td></tr>
-<tr><th scope="row">Codex CLI 0.178.0</th><td>830 ms</td><td>11.0 ms</td><td>66.1 ms</td><td>713</td></tr>
+<tr><th scope="row">Claude Code 2.1.353</th><td>394 ms</td><td>8.8 ms</td><td>33.6 ms</td><td>749–751</td></tr>
+<tr><th scope="row">Codex CLI 0.178.0</th><td>817 ms</td><td>16.3 ms</td><td>60.3 ms</td><td>713</td></tr>
 </tbody></table></div>
         <!-- end -->
       <p class="caption">Ready includes client startup. Key timings include client processing and the test socket through frame submission. Each client received 30 keystrokes.</p>
       <h3>Sending a message</h3>
       <!-- generated:assistant -->
-<p>In the offline test, Termy submitted the first response frame in <strong>8.37 ms</strong> and subsequent updates in <strong>8.30 ms</strong> at the median. This isolates terminal interaction from model and network delays.</p>
+<p>In the offline test, Termy submitted the first response frame in <strong>8.36 ms</strong> and subsequent updates in <strong>8.61 ms</strong> at the median. This isolates terminal interaction from model and network delays.</p>
         <!-- end -->
       <p>The offline test sends 12 messages to a local program through a real terminal session. It checks progress updates, a table with Japanese text, a code block and the cleared screen. A separate pixel test verifies each change without adding screenshot time to the benchmark.</p>
     </section>
@@ -209,38 +261,62 @@
       <!-- generated:rendering -->
 <div class="scroll" tabindex="0" role="region" aria-label="Paired Termy workloads"><table><caption class="sr">Paired Termy workloads</caption><thead><tr><th scope="col">Workload</th><th scope="col">Baseline</th><th scope="col">Comparison</th><th scope="col">Time saved</th></tr></thead>
 <tbody>
-<tr><th scope="row">CPU frame</th><td>Full · 0.350 ms</td><td>One row · 0.105 ms</td><td>70.0%</td></tr>
-<tr><th scope="row">Frame encode</th><td>Full · 0.352 ms</td><td>One row · 0.128 ms</td><td>63.6%</td></tr>
-<tr><th scope="row">Tab to prompt</th><td>Cold · 327.547 ms</td><td>Prewarmed · 65.550 ms</td><td>80.0%</td></tr>
+<tr><th scope="row">16,384 lines</th><td>VTE · 4.055 ms</td><td>Plain text · 2.155 ms</td><td>46.9%</td></tr>
+<tr><th scope="row">Snapshot</th><td>Full · 0.147 ms</td><td>One row · 0.002 ms</td><td>98.6%</td></tr>
+<tr><th scope="row">CPU frame</th><td>Full · 0.359 ms</td><td>One row · 0.108 ms</td><td>69.9%</td></tr>
+<tr><th scope="row">Frame encode</th><td>Full · 0.367 ms</td><td>One row · 0.136 ms</td><td>62.9%</td></tr>
+<tr><th scope="row">Tab to prompt</th><td>Cold · 308.805 ms</td><td>Prewarmed · 52.765 ms</td><td>82.9%</td></tr>
 </tbody></table></div>
         <!-- end -->
+      <h3>Typing while 18 rows redraw</h3>
+      <p>We sent 100 keys to each Termy build through the test socket. A local program numbered each reply while it redrew 18 rows every few milliseconds. The timer stopped when Termy submitted a frame containing the right reply.</p>
+      <!-- generated:submission -->
+<div class="scroll" tabindex="0" role="region" aria-label="Echo through frame submission"><table><caption class="sr">Echo through frame submission</caption><thead><tr><th scope="col">Build</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Slowest</th></tr></thead>
+<tbody>
+<tr><th scope="row">Termy before · 08c35bf</th><td>32.919 ms</td><td>36.829 ms</td><td>38.922 ms</td><td>42.933 ms</td></tr>
+<tr><th scope="row">Termy · 528addf</th><td>8.203 ms</td><td>10.661 ms</td><td>13.213 ms</td><td>17.050 ms</td></tr>
+</tbody></table></div>
+        <!-- end -->
+      <p class="caption">This hidden-window test includes the socket and skips the macOS compositor. The <a href="#typing">visible typing test</a> uses a different workload and waits for a change in the window image.</p>
+      <h3 id="sessions">Ten simultaneous sessions</h3>
+      <!-- generated:sessions -->
+<p>Ten hidden tabs submitted <strong>11,123 frames</strong> while streaming code and Japanese text. Each tab returned its own final response. Over 120 seconds the app averaged <strong>5.40%</strong> of one core and reached <strong>94.4 MiB</strong> of resident memory.</p>
+<div class="traces">
+<figure class="c0"><figcaption>CPU<span>0% – 9%</span></figcaption><svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="CPU from 0 to 120 seconds, minimum 3.23%, maximum 8.71%"><path d="M8.4,49.75 L16.7,36.76 L25.1,41.66 L33.4,32.41 L41.7,39.34 L50.1,39.89 L58.4,38.52 L66.7,38.10 L75.1,44.29 L83.4,36.09 L91.7,37.34 L100.0,56.37 L108.4,38.04 L116.7,36.74 L125.1,32.21 L133.4,43.61 L141.7,37.33 L150.1,37.43 L158.4,53.64 L166.7,50.57 L175.1,36.67 L183.4,39.25 L191.7,40.81 L200.1,56.80 L208.4,53.99 L216.7,42.73 L225.1,42.58 L233.4,43.63 L241.7,41.14 L250.1,37.02 L258.4,64.08 L266.7,44.75 L275.0,42.97 L283.4,37.22 L291.7,38.26 L300.1,37.48 L308.4,42.66 L316.7,52.75 L325.1,33.14 L333.4,34.42 L341.7,31.05 L350.0,34.81 L358.4,40.12 L366.7,39.94 L375.0,46.01 L383.4,53.27 L391.7,41.50 L400.0,43.35 L408.4,46.45 L416.7,46.30 L425.0,36.68 L433.3,37.82 L441.6,37.47 L450.0,33.73 L458.4,35.36 L466.7,44.00 L475.0,35.15 L483.4,35.78 L491.7,29.68 L500.0,9.05 L508.4,23.17 L516.7,22.52 L525.0,3.17 L533.4,29.42 L541.7,41.48 L550.0,42.95 L558.4,37.76 L566.7,36.74 L575.0,19.55 L583.4,30.69 L591.7,39.28 L600.0,35.46 L608.4,33.63 L616.7,45.21 L625.0,40.86 L633.4,45.38 L641.7,44.34 L650.0,48.86 L658.4,45.15 L666.7,42.08 L675.0,46.37 L683.4,38.43 L691.6,38.87 L700.0,36.19 L708.3,34.94 L716.7,34.01 L725.0,49.17 L733.3,51.38 L741.7,51.07 L750.0,43.87 L758.4,40.16 L766.7,36.30 L775.0,42.14 L783.3,43.34 L791.6,39.93 L800.0,32.40 L808.4,37.56 L816.7,56.66 L825.0,39.04 L833.3,37.89 L841.7,45.69 L850.0,51.77 L858.3,43.98 L866.7,43.14 L875.0,43.69 L883.4,48.28 L891.7,40.69 L900.0,38.98 L908.4,34.84 L916.7,39.40 L925.0,43.08 L933.3,36.63 L941.6,41.10 L950.0,43.88 L958.3,41.37 L966.7,38.34 L975.0,35.48 L983.3,34.95 L991.6,38.63 L1000.0,37.51"/></svg><div>0 s<span>120 s</span></div></figure>
+<figure class="c3"><figcaption>Resident memory<span>79 MiB – 95 MiB</span></figcaption><svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="Resident memory from 0 to 120 seconds, minimum 80.89 MiB, maximum 94.39 MiB"><path d="M0.0,15.72 L8.4,15.53 L16.7,15.33 L25.1,15.04 L33.4,15.14 L41.7,15.33 L50.1,14.94 L58.4,14.65 L66.7,14.45 L75.1,14.45 L83.4,14.36 L91.7,14.26 L100.0,14.06 L108.4,13.38 L116.7,13.09 L125.1,12.99 L133.4,12.99 L141.7,12.99 L150.1,12.99 L158.4,12.99 L166.7,12.99 L175.1,12.89 L183.4,12.89 L191.7,12.79 L200.1,12.79 L208.4,12.79 L216.7,12.60 L225.1,11.62 L233.4,11.62 L241.7,11.23 L250.1,11.04 L258.4,11.04 L266.7,11.04 L275.0,10.25 L283.4,10.25 L291.7,10.25 L300.1,10.25 L308.4,10.25 L316.7,10.25 L325.1,10.25 L333.4,10.25 L341.7,10.25 L350.0,10.25 L358.4,10.06 L366.7,9.47 L375.0,9.38 L383.4,9.38 L391.7,9.38 L400.0,9.38 L408.4,9.38 L416.7,9.38 L425.0,9.38 L433.3,9.38 L441.6,7.81 L450.0,6.25 L458.4,6.25 L466.7,6.25 L475.0,6.05 L483.4,5.57 L491.7,5.47 L500.0,5.47 L508.4,5.47 L516.7,5.47 L525.0,5.47 L533.4,5.47 L541.7,5.47 L550.0,5.47 L558.4,5.47 L566.7,5.47 L575.0,5.47 L583.4,5.47 L591.7,5.47 L600.0,5.08 L608.4,4.59 L616.7,4.59 L625.0,4.59 L633.4,4.59 L641.7,4.59 L650.0,4.59 L658.4,4.59 L666.7,4.59 L675.0,4.59 L683.4,4.59 L691.6,4.59 L700.0,4.59 L708.3,4.59 L716.7,4.49 L725.0,4.10 L733.3,3.81 L741.7,3.81 L750.0,3.81 L758.4,3.81 L766.7,3.81 L775.0,3.81 L783.3,3.81 L791.6,3.81 L800.0,3.81 L808.4,3.81 L816.7,88.18 L825.0,88.18 L833.3,88.18 L841.7,87.89 L850.0,87.70 L858.3,87.60 L866.7,87.60 L875.0,87.60 L883.4,86.82 L891.7,85.35 L900.0,83.79 L908.4,83.79 L916.7,83.79 L925.0,83.79 L933.3,83.79 L941.6,83.79 L950.0,83.79 L958.3,83.59 L966.7,83.30 L975.0,83.11 L983.3,83.11 L991.6,83.11 L1000.0,83.11"/></svg><div>0 s<span>120 s</span></div></figure>
+</div><p class="caption">One sample per second. Each chart shows its own vertical range. These measurements include test capture buffers and exclude child processes. The hidden test renders every tab. Covered windows can skip frames in normal use.</p>
+        <!-- end -->
       <details>
-        <summary>All 21 local timing results</summary>
+        <summary>All 25 local timing results</summary>
         <p>Times are in milliseconds. The 95th percentile is the time at or below which 95% of samples finished. In short runs the upper percentiles can equal the slowest sample.</p>
         <!-- generated:all -->
 <div class="scroll" tabindex="0" role="region" aria-label="All Termy timings in milliseconds"><table><caption class="sr">All Termy timings in milliseconds</caption><thead><tr><th scope="col">Workload</th><th scope="col">Samples</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Max</th></tr></thead>
 <tbody>
-<tr><th scope="row">CPU full frame</th><td>200</td><td>0.350</td><td>0.378</td><td>0.418</td><td>0.452</td></tr>
-<tr><th scope="row">CPU single row</th><td>200</td><td>0.105</td><td>0.118</td><td>0.127</td><td>0.159</td></tr>
-<tr><th scope="row">Key to submission</th><td>200</td><td>0.715</td><td>1.623</td><td>2.400</td><td>5.999</td></tr>
-<tr><th scope="row">New tab first frame</th><td>10</td><td>15.650</td><td>37.800</td><td>37.800</td><td>37.800</td></tr>
-<tr><th scope="row">Assistant message to frame</th><td>12</td><td>8.365</td><td>9.633</td><td>9.633</td><td>9.633</td></tr>
-<tr><th scope="row">Assistant streamed frame</th><td>24</td><td>8.296</td><td>14.781</td><td>27.708</td><td>27.708</td></tr>
-<tr><th scope="row">Cold prompt</th><td>6</td><td>327.547</td><td>341.184</td><td>341.184</td><td>341.184</td></tr>
-<tr><th scope="row">Prewarmed prompt</th><td>6</td><td>65.550</td><td>82.440</td><td>82.440</td><td>82.440</td></tr>
-<tr><th scope="row">Streaming echo incl socket</th><td>100</td><td>33.202</td><td>42.176</td><td>49.138</td><td>49.958</td></tr>
-<tr><th scope="row">Startup from main</th><td>10</td><td>92.120</td><td>116.800</td><td>116.800</td><td>116.800</td></tr>
-<tr><th scope="row">Ultrawide encode</th><td>200</td><td>0.385</td><td>0.433</td><td>0.490</td><td>0.506</td></tr>
-<tr><th scope="row">Ultrawide incl GPU</th><td>200</td><td>0.929</td><td>1.074</td><td>1.399</td><td>2.202</td></tr>
-<tr><th scope="row">Full redraw</th><td>200</td><td>0.352</td><td>0.360</td><td>0.367</td><td>0.370</td></tr>
-<tr><th scope="row">Streaming row</th><td>200</td><td>0.128</td><td>0.137</td><td>0.147</td><td>0.246</td></tr>
-<tr><th scope="row">Assistant PTY first update</th><td>12</td><td>0.037</td><td>0.057</td><td>0.057</td><td>0.057</td></tr>
-<tr><th scope="row">Assistant PTY streamed update</th><td>24</td><td>0.038</td><td>0.057</td><td>0.057</td><td>0.057</td></tr>
-<tr><th scope="row">8 MiB through PTY</th><td>7</td><td>153.956</td><td>162.542</td><td>162.542</td><td>162.542</td></tr>
-<tr><th scope="row">Resize 10000 caller</th><td>5</td><td>0.004</td><td>0.007</td><td>0.007</td><td>0.007</td></tr>
-<tr><th scope="row">Resize 10000 settled</th><td>5</td><td>7.247</td><td>7.556</td><td>7.556</td><td>7.556</td></tr>
-<tr><th scope="row">Resize 100000 caller</th><td>5</td><td>0.003</td><td>0.005</td><td>0.005</td><td>0.005</td></tr>
-<tr><th scope="row">Resize 100000 settled</th><td>5</td><td>84.278</td><td>97.758</td><td>97.758</td><td>97.758</td></tr>
+<tr><th scope="row">CPU full frame</th><td>200</td><td>0.359</td><td>0.367</td><td>0.372</td><td>0.376</td></tr>
+<tr><th scope="row">CPU single row</th><td>200</td><td>0.108</td><td>0.112</td><td>0.119</td><td>0.124</td></tr>
+<tr><th scope="row">VTE 16384 lines</th><td>13</td><td>4.055</td><td>4.330</td><td>4.330</td><td>4.330</td></tr>
+<tr><th scope="row">Parser 16384 lines</th><td>13</td><td>2.155</td><td>2.284</td><td>2.284</td><td>2.284</td></tr>
+<tr><th scope="row">Full snapshot</th><td>200</td><td>0.147</td><td>0.151</td><td>0.156</td><td>0.176</td></tr>
+<tr><th scope="row">Single row snapshot</th><td>200</td><td>0.002</td><td>0.002</td><td>0.002</td><td>0.002</td></tr>
+<tr><th scope="row">Key to submission</th><td>200</td><td>0.354</td><td>0.621</td><td>1.639</td><td>3.284</td></tr>
+<tr><th scope="row">New tab first frame</th><td>10</td><td>21.300</td><td>45.100</td><td>45.100</td><td>45.100</td></tr>
+<tr><th scope="row">Assistant message to frame</th><td>12</td><td>8.361</td><td>10.149</td><td>10.149</td><td>10.149</td></tr>
+<tr><th scope="row">Assistant streamed frame</th><td>24</td><td>8.612</td><td>14.405</td><td>28.428</td><td>28.428</td></tr>
+<tr><th scope="row">Cold prompt</th><td>6</td><td>308.805</td><td>332.806</td><td>332.806</td><td>332.806</td></tr>
+<tr><th scope="row">Prewarmed prompt</th><td>6</td><td>52.765</td><td>77.489</td><td>77.489</td><td>77.489</td></tr>
+<tr><th scope="row">Streaming echo incl socket</th><td>100</td><td>8.203</td><td>10.661</td><td>13.213</td><td>17.050</td></tr>
+<tr><th scope="row">Startup from main</th><td>10</td><td>94.215</td><td>121.330</td><td>121.330</td><td>121.330</td></tr>
+<tr><th scope="row">Ultrawide encode</th><td>200</td><td>0.372</td><td>0.385</td><td>0.405</td><td>0.468</td></tr>
+<tr><th scope="row">Ultrawide incl GPU</th><td>200</td><td>0.872</td><td>1.069</td><td>1.639</td><td>2.004</td></tr>
+<tr><th scope="row">Full redraw</th><td>200</td><td>0.367</td><td>0.377</td><td>0.389</td><td>0.395</td></tr>
+<tr><th scope="row">Streaming row</th><td>200</td><td>0.136</td><td>0.146</td><td>0.178</td><td>0.184</td></tr>
+<tr><th scope="row">Assistant PTY first update</th><td>12</td><td>0.040</td><td>0.052</td><td>0.052</td><td>0.052</td></tr>
+<tr><th scope="row">Assistant PTY streamed update</th><td>24</td><td>0.039</td><td>0.048</td><td>0.052</td><td>0.052</td></tr>
+<tr><th scope="row">8 MiB through PTY</th><td>7</td><td>133.790</td><td>146.276</td><td>146.276</td><td>146.276</td></tr>
+<tr><th scope="row">Resize 10000 caller</th><td>5</td><td>0.005</td><td>0.007</td><td>0.007</td><td>0.007</td></tr>
+<tr><th scope="row">Resize 10000 settled</th><td>5</td><td>8.184</td><td>9.015</td><td>9.015</td><td>9.015</td></tr>
+<tr><th scope="row">Resize 100000 caller</th><td>5</td><td>0.004</td><td>0.007</td><td>0.007</td><td>0.007</td></tr>
+<tr><th scope="row">Resize 100000 settled</th><td>5</td><td>89.264</td><td>98.284</td><td>98.284</td><td>98.284</td></tr>
 </tbody></table></div>
         <!-- end -->
       </details>

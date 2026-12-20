@@ -57,6 +57,7 @@ background = "#101214"
 |---|---|
 | ⌘N, ⌘T, ⌘W | New window, new tab, close tab |
 | ⌘⇧], ⌘⇧[, ⌃Tab, ⌃⇧Tab, ⌘1–9 | Switch tabs |
+| ⌘⇧A | Jump to the next tab that needs attention, across all windows |
 | ⌘C, ⌘V | Copy, paste (copied files paste as their paths) |
 | ⌘F | Find literal text in scrollback. Return goes older, Shift+Return goes newer and Escape closes search |
 | ⌘K | Clear |
@@ -74,7 +75,8 @@ While searching, ⌘G and ⇧⌘G also move between matches.
 ## With Claude Code and Codex
 
 - When an agent in a background tab finishes or needs an answer, its tab gets a dot and the
-  Dock icon a count. The tab you're in is never marked.
+  Dock icon a count. Press ⌘⇧A to cycle through marked tabs in creation order.
+  To rebind it, use the action `next_attention`. The tab you're in is never marked.
 - Drop a screenshot onto the window, or paste a copied file, and the agent attaches it.
 - Shift+Enter adds a line; the Mac's editing keys work in both agents.
 
@@ -101,8 +103,25 @@ measurements and the terminal comparison.
 cargo test --all-features
 ```
 
-The tests that start the real Claude Code and Codex are opt-in, use your own sign-in and send
-a few one-line prompts to the cheapest models:
+The [performance guide](docs/performance.md) also covers the visible-window
+comparison with Ghostty and a ten-tab soak test. CI runs a ten-second sample.
+For a 30-minute run with isolated homes and offline PTYs, use
+
+```sh
+cargo build --release --locked --features automation --bin termy
+python3 -B scripts/soak.py soak.json
+```
+
+To time Claude Code and Codex using your own sign-in, this opt-in test
+opens both clients, types into each composer, checks the changed pixels
+and clears the text without sending it.
+
+```sh
+TERMY_AGENT_TESTS=1 cargo test --release --locked --all-features --test matrix -- \
+  --ignored --exact --nocapture live_composer_latency
+```
+
+The full opt-in suite sends a few one-line prompts to the cheapest models.
 
 ```sh
 TERMY_AGENT_TESTS=1 cargo test --all-features --test matrix -- --nocapture --test-threads 1
