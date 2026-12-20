@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'none'; worker-src 'none'">
+  <meta name="color-scheme" content="light dark">
+  <title>Credits — Termy</title>
+  <link rel="icon" href="/termy.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="notices">
+    <a href="/">Termy for Mac</a>
+    <h1>Credits</h1>
+    <p>Termy is built on open source libraries. The terminal itself runs on Alacritty’s engine, <a href="https://github.com/alacritty/alacritty">alacritty_terminal</a> (Apache 2.0). Windows and keys come through <a href="https://github.com/rust-windowing/winit">winit</a> (Apache 2.0), and macOS through <a href="https://github.com/madsmtm/objc2">objc2</a> (MIT) and the <a href="https://github.com/servo/core-foundation-rs">core-foundation, core-graphics and core-text</a> crates (MIT or Apache 2.0).</p>
+    <p>Termy also uses serde and toml for its settings file, and unicode-width, bitflags, libc, log, memchr and foreign-types. Each is under MIT, Apache 2.0 or both; memchr is also offered under the Unlicense.</p>
+    <p>Termy includes no fonts: it uses the ones on your Mac. See <a href="https://github.com/josancamon19/termy/blob/main/Cargo.toml">every library Termy depends on</a>.</p>
+  </main>
+</body>
+</html>

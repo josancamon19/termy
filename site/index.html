@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'none'; worker-src 'none'">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="A fast, minimal terminal for Mac, made for working with Claude Code and Codex. Native tabs, one settings file, no panels or popups.">
+  <title>Termy for Mac</title>
+  <link rel="icon" href="/termy.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <svg class="icon" viewBox="0 0 112 112" width="112" height="112" aria-hidden="true">
+      <rect class="window" x="3" y="3" width="106" height="106" rx="25"/>
+      <path class="prompt" d="M31 39 45 53 31 67"/>
+      <rect class="cursor" x="53" y="62" width="25" height="7" rx="1.5"/>
+    </svg>
+    <h1>Termy</h1>
+    <p class="intro">A fast, minimal terminal for Mac, made for working with Claude&nbsp;Code and Codex. No panels, no popups: just your shell.</p>
+    <a class="tested" href="https://github.com/josancamon19/termy/blob/main/docs/compat.md#the-agent-matrix">Tested with the real Claude Code and Codex <span aria-hidden="true">→</span></a>
+    <a class="source-button" href="https://github.com/josancamon19/termy">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M7 5.5 2.5 10 7 14.5M13 5.5l4.5 4.5-4.5 4.5"/>
+      </svg>
+      Get the source
+    </a>
+    <p class="compatibility">Apple silicon <span>·</span> macOS 15+ <span>·</span> Built with Rust</p>
+    <p class="status">An early version: there’s no app to download yet.</p>
+    <details>
+      <summary>How to install</summary>
+      <div class="help">
+        <ol>
+          <li>Install Rust from <a href="https://rustup.rs">rustup.rs</a>.</li>
+          <li>Build Termy:
+<pre><code>git clone https://github.com/josancamon19/termy
+cd termy
+cargo build --release</code></pre></li>
+          <li>Open it: <code>target/release/termy</code></li>
+        </ol>
+        <p>Termy starts your login shell with your own setup, plugins and all.</p>
+      </div>
+    </details>
+    <details>
+      <summary>Working with Claude Code and Codex</summary>
+      <div class="help">
+        <p>When an agent in a background tab finishes or needs an answer, its tab gets a dot and the Dock icon a count. The tab you’re in is never marked.</p>
+        <p>Drop a screenshot onto the window, or paste a copied file, and the agent attaches it.</p>
+        <p>Shift+Enter adds a line. Option and Command with the arrow keys move by word and by line, as elsewhere on the Mac.</p>
+        <p>⌘-click a file path, even a grep result like <code>src/main.rs:42</code>, to open it in Zed or your default app. ⌘-click a link to open it in your browser.</p>
+      </div>
+    </details>
+    <details>
+      <summary>Settings</summary>
+      <div class="help">
+        <p>Settings live in one text file, <code>~/.config/termy/config.toml</code>, which ⌘, opens. Changes apply as soon as you save. There’s no settings window.</p>
+<pre><code>[font]
+family = "Fira Code"
+size = 15
+
+[colors]
+background = "#101214"</code></pre>
+        <p>The default font is Fira Code Light at 14 points. Without Fira Code, Termy uses Menlo.</p>
+      </div>
+    </details>
+    <details>
+      <summary>How fast is it?</summary>
+      <div class="help">
+        <p>On an M1 Max, Termy draws its first frame about a tenth of a second after it starts. A new tab shows its first frame in about 20&nbsp;ms, and a key press becomes a new frame in under a millisecond.</p>
+        <p>These are medians from Termy’s own timers. Comparisons with other terminals are still to come.</p>
+      </div>
+    </details>
+  </main>
+  <footer>Termy 0.1.0 <span>·</span> <a class="source" href="https://github.com/josancamon19/termy">Source on GitHub</a> <span>·</span> <a href="/credits.html">Credits</a></footer>
+</body>
+</html>

@@ -2,3 +2,5 @@
 .DS_Store
 *.recording
 .*.sw?
+/.firebase/
+/.superpowers/

@@ -1,0 +1,91 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light dark;
+  --paper: #fcfcfd;
+  --ink: #171719;
+  --description: #46464c;
+  --subtle: #64646a;
+  --line: #d6d6db;
+  --hover: #303033;
+  --well: #f0f0f3;
+  --frame: transparent;
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+/* Dark is Termy Dark, the terminal's own palette. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #0f1112;
+    --ink: #f2f3f6;
+    --description: #c4c7cc;
+    --subtle: #9a9ea5;
+    --line: #2c2f33;
+    --hover: #d6d9de;
+    --well: #181b1d;
+    --frame: #2c2f33;
+  }
+}
+body { margin: 0; min-height: 100vh; min-height: 100svh; display: grid; grid-template-rows: 1fr auto; text-align: center }
+main { align-self: center; width: min(100% - 40px, 28rem); margin: 0 auto; padding: clamp(2rem, 7vh, 5rem) 0 2rem }
+
+/* The icon: a Termy window at its prompt, the cursor blinking. */
+.icon { display: block; margin: 0 auto; width: clamp(88px, 14vh, 112px); height: auto }
+.icon .window { fill: #0f1112; stroke: var(--frame); stroke-width: 2 }
+.icon .prompt { fill: none; stroke: #82cc8d; stroke-width: 7; stroke-linecap: round; stroke-linejoin: round }
+.icon .cursor { fill: #d6d9de; animation: blink 1.1s steps(1, end) infinite }
+@keyframes blink { 50% { opacity: 0 } }
+@media (prefers-reduced-motion: reduce) { .icon .cursor { animation: none } }
+
+h1 { margin: 12px 0 18px; font-size: clamp(3.1rem, 10vw, 4.4rem); line-height: 1.05; font-weight: 660; letter-spacing: -.048em; padding-right: .05em }
+p { margin: 0 }
+.intro { color: var(--description); font-size: clamp(1.08rem, 3.7vw, 1.24rem); letter-spacing: -.023em; text-wrap: balance; line-height: 1.43 }
+a { color: inherit; text-underline-offset: .2em }
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 5px }
+.source-button { display: inline-flex; justify-content: center; align-items: center; gap: .6rem; margin: 35px 0 15px;
+  border-radius: 999px; min-height: 54px; padding: 12px 28px; max-width: 100%; background: var(--ink);
+  color: var(--paper); font-weight: 590; font-size: 1.07rem; letter-spacing: -.012em; text-decoration: none }
+.source-button:hover { background: var(--hover) }
+.source-button:active { transform: translateY(1px) }
+.tested { display: block; margin: 1.05rem auto 0; color: var(--description); font-size: .905rem;
+  letter-spacing: -.012em; text-decoration: none; text-wrap: balance }
+.tested span { margin: 0 .1em }
+.tested:hover { color: var(--ink); text-decoration: underline }
+.tested + .source-button { margin-top: 1.7rem }
+.compatibility, .status, summary, footer { font-size: .85rem; color: var(--subtle) }
+.compatibility span, footer span { margin-inline: .22em }
+.status { margin-top: .3rem }
+summary { display: inline-block; padding: 9px 8px; list-style: none; color: var(--description); cursor: pointer; border-radius: 4px }
+summary::-webkit-details-marker { display: none }
+summary::after { content: ""; display: inline-block; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; margin: 0 3px .19em .62em; transform: rotate(45deg) }
+details[open] > summary::after { transform: rotate(225deg); vertical-align: -.17em }
+summary:hover, footer a:hover, .help a:hover { color: var(--ink) }
+details { margin-top: .35rem }
+.status + details { margin-top: 1rem }
+.help { text-align: left; margin: 12px auto 0; border-top: 1px solid var(--line); padding-top: 18px; color: var(--description); font-size: .94rem; overflow-wrap: anywhere }
+ol { padding-left: 1.45rem; margin: 0 }
+li + li { margin-top: 6px }
+.help p, .notices p { margin-top: 1rem }
+.help p:first-child { margin-top: 0 }
+details[open] + details { margin-top: 1rem }
+code { font: .88em/1.5 ui-monospace, "SF Mono", Menlo, monospace; overflow-wrap: anywhere }
+pre { margin: .55rem 0 0; padding: .7rem .85rem; border-radius: 10px; background: var(--well); color: var(--ink); overflow-x: auto; text-align: left }
+pre code { font-size: .83rem; overflow-wrap: normal; white-space: pre }
+footer { padding: 0 20px max(24px, env(safe-area-inset-bottom)); font-size: .78rem }
+footer a { text-decoration: none }
+footer .source { color: var(--description); font-weight: 550; white-space: nowrap }
+footer a:hover { text-decoration: underline }
+.notices { width: min(100% - 44px, 39rem); text-align: left; color: var(--description); padding-bottom: 4rem; overflow-wrap: anywhere }
+.notices h1 { font-size: 2.1rem; color: var(--ink); letter-spacing: -.045em; margin-top: 2rem }
+@media (max-width: 340px) {
+  footer { font-size: .75rem; padding-inline: 10px }
+  .source-button { padding: 10px 19px }
+  .compatibility { font-size: .8rem; text-wrap: balance }
+}
+@media (max-height: 590px) { main { padding-top: 1rem } .source-button { margin-top: 22px } }
+@media (max-height: 635px) {
+  .tested { margin-top: .75rem; font-size: .84rem }
+  .tested + .source-button { margin-top: 1.25rem }
+}
