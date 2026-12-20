@@ -36,7 +36,10 @@ def transact(data, expected):
     while not reply.endswith(b"R"):
         if len(reply) > 32 or not select.select([0], [], [], 5)[0]:
             raise TimeoutError("No valid cursor report")
-        reply += os.read(0, 64)
+        chunk = os.read(0, 64)
+        if not chunk:
+            raise EOFError("Terminal closed before its cursor report")
+        reply += chunk
     elapsed = time.monotonic_ns() - start
     match = re.fullmatch(rb"\x1b\[(\d+);(\d+)R", reply)
     if not match or tuple(map(int, match.groups())) != expected:
@@ -75,8 +78,10 @@ def run():
                     scroll_ms=report(scroll), scroll_bytes=len(bulk),
                     scroll_MiB_s=len(bulk) * 1000 / (1024**2 * statistics.median(scroll)))
     finally:
-        send(b"\x1b[0m\x1b[r\x1b[?25h\x1b[?1049l")
-        termios.tcsetattr(0, termios.TCSADRAIN, original)
+        try:
+            send(b"\x1b[0m\x1b[r\x1b[?25h\x1b[?1049l")
+        finally:
+            termios.tcsetattr(0, termios.TCSADRAIN, original)
 
 
 if __name__ == "__main__":

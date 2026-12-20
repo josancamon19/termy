@@ -79,6 +79,11 @@ footer .source { color: var(--description); font-weight: 550; white-space: nowra
 footer a:hover { text-decoration: underline }
 .notices { width: min(100% - 44px, 39rem); text-align: left; color: var(--description); padding-bottom: 4rem; overflow-wrap: anywhere }
 .notices h1 { font-size: 2.1rem; color: var(--ink); letter-spacing: -.045em; margin-top: 2rem }
+.page-tabs { display: inline-flex; padding: 4px; border-radius: 12px; background: var(--well); font-size: .9rem; font-weight: 530 }
+.page-tabs a { padding: .42rem .95rem; text-decoration: none; color: var(--subtle); border-radius: 9px }
+.page-tabs a:hover { color: var(--ink) }
+.page-tabs a[aria-current] { color: var(--ink); background: var(--paper); box-shadow: 0 1px 4px #0002 }
+main > .page-tabs { margin-bottom: clamp(1.3rem, 4vh, 2.4rem) }
 @media (max-width: 340px) {
   footer { font-size: .75rem; padding-inline: 10px }
   .source-button { padding: 10px 19px }

@@ -34,6 +34,79 @@ The tests enforce time budgets and compare paired workloads on the same Mac.
 
 ## Comparing terminals
 
+The [interactive comparison](https://termy.web.app/comparisons.html) shows
+six terminal processes on one M1 Max. The
+[downloadable measurements](../site/benchmarks.json) include each trace,
+reply statistics and local Termy timings. The page is a fixed snapshot.
+The rolling release measures the current Termy build on a separate Mac.
+
+### Record a resource trace
+
+In each app, open a fresh local terminal around 80 × 24. Leave the window
+visible, avoid other work, and let the test finish without typing or resizing.
+Choose a new filename each time. Use macOS and Python 3.9 or later.
+
+```sh
+python3 scripts/profile_terminal.py run.json --compare
+```
+
+Without `--compare` the script stops after the resource trace. A warmup and
+cursor check precede 96 quarter-second intervals. Every four seconds the
+workload changes. Each phase ends with a verified cursor position.
+
+| Phase | Work within four seconds |
+|---|---|
+| Idle | Wait with the alternate screen clear |
+| Typing | Draw 48 incremental prompt edits |
+| Streaming | Write 120 partial replies with Japanese text and code |
+| Redraw | Replace 70 × 20 colored cells 120 times |
+| Scrolling | Write 120 batches of 512 lines of 64 bytes each |
+| Recovery | Stop producing output and watch the process settle |
+
+The sampler follows the parent process chain to the terminal. Run outside
+tmux and SSH. Darwin's `proc_pidinfo` supplies cumulative user and system
+time, RSS, context switches and thread count. The CPU percentage is CPU time
+divided by actual elapsed time after the Mach timebase conversion. One fully
+occupied core reads 100%. The JSON samples start at zero and contain elapsed
+ms, CPU ms, resident bytes, cumulative context switches and current threads.
+The first sample supplies the baseline. RSS change is end minus start.
+
+The main process can include other tabs and shared memory. Its counters
+exclude child processes, helper processes, WindowServer and GPU work.
+Low process CPU alone cannot establish energy efficiency. Neither the typing
+simulation nor the status reports measure physical key-to-display latency.
+
+### Results from the six-terminal run
+
+Each row uses one complete trace followed by a separate reply test on
+macOS 15.7.3. All six used the same active area. iTerm2 had one additional
+unused row. Termy ran the production build at `bf20f59` with shell prewarming
+off and a command supplied directly. Ghostty, kitty and Alacritty used
+temporary copies with default settings. The macOS apps used their installed
+profiles. These results include differences in fonts, process age and
+scheduling. Interrupted and overlapping attempts were discarded.
+
+| App | Mean CPU | Peak RSS (MiB) | Cursor (ms) | Repaint (ms) | Scroll (MiB/s) |
+|---|---:|---:|---:|---:|---:|
+| Termy 0.1.0 | 2.38% | 70.7 | 0.037 | 0.057 | 71.9 |
+| Apple Terminal 2.14 | 10.59% | 92.3 | 0.165 | 0.232 | 12.3 |
+| iTerm2 3.7.10 | 22.35% | 193.9 | 7.079 | 13.573 | 4.6 |
+| Ghostty 1.4.0 | 1.29% | 105.7 | 0.072 | 0.102 | 125.8 |
+| Alacritty 0.17.0 | 4.16% | 79.4 | 0.061 | 0.064 | 95.4 |
+| kitty 0.51.1 | 0.77% | 117.8 | 0.575 | 3.661 | 63.5 |
+
+Termy used the least peak resident memory and had the shortest median cursor
+and repaint replies. Ghostty led scrolling and kitty used the least main
+process CPU. Compare the earlier run below to see how much results can vary.
+
+After replacing measurements in `site/benchmarks.json`, regenerate the page
+with `python3 -B scripts/benchmark_page.py`. CI runs the same command with
+`--check` to reject stale tables and charts. Metal-enabled CI also runs the
+24-second profile inside a hidden Termy window. The release report summarizes
+each phase and `metrics.json` includes the raw trace under `resources`.
+
+### Earlier development comparisons
+
 Run `python3 scripts/compare.py` in a new 80 × 24 window in each app. Leave the
 keyboard alone until it finishes. The script restores terminal modes and
 reports JSON. It times 350 cursor moves, 210 colored 70 × 20 repaints and

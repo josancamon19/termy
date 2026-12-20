@@ -1,5 +1,6 @@
 """Check the publication gate with small, deliberately incomplete logs."""
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +48,26 @@ class ReleaseReport(unittest.TestCase):
         self.metal.write_text("yes")
         with self.assertRaisesRegex(ValueError, "Assistant message to frame"):
             report.read(self.root)
+
+    def test_metal_requires_a_real_complete_termy_trace(self):
+        self.metal.write_text("yes")
+        with self.measurements.open("a") as output:
+            for name, n in report.METAL.items():
+                output.write(f"PERF|{name}|{n}|1|2|3|4\n")
+        with self.assertRaisesRegex(ValueError, "profile"):
+            report.read(self.root)
+        trace = dict(version=1, host="termy", grid=[80, 24],
+                     verified=["Idle", "Typing", "Streaming", "Redraw", "Scrolling", "Recovery"],
+                     samples=[[i * 250, i, 60 * 2**20, i * 10, 6] for i in range(97)])
+        path = self.root / "profile.json"
+        path.write_text(json.dumps(trace))
+        result = report.read(self.root)
+        self.assertEqual(result["resources"], trace)
+        self.assertIn("| Recovery | 0.40% |", report.markdown(result))
+        for change in ({"host": "another"}, {"grid": [120, 36]}, {"samples": trace["samples"][:-1]}):
+            with self.subTest(change=next(iter(change))), self.assertRaises(ValueError):
+                path.write_text(json.dumps({**trace, **change}))
+                report.read(self.root)
 
     def test_only_compare_matching_runs_and_sample_counts(self):
         current = report.read(self.root)

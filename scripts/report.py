@@ -6,6 +6,8 @@ import re
 import sys
 from pathlib import Path
 
+from profile_terminal import summarize
+
 CPU = {
     "Assistant PTY first update": 12, "Assistant PTY streamed update": 24,
     "CPU full frame": 200, "CPU single row": 200, "8 MiB through PTY": 7,
@@ -49,8 +51,18 @@ def read(directory):
     for label, n in expected.items():
         if numbers.get(label, {}).get("n") != n:
             raise ValueError(f"Incomplete measurements for {label}")
-    return dict(commit=os.environ.get("GITHUB_SHA", "local"),
-                metal=metal, passed=passed, skipped=skipped, metrics=numbers)
+    result = dict(commit=os.environ.get("GITHUB_SHA", "local"),
+                  metal=metal, passed=passed, skipped=skipped, metrics=numbers)
+    if metal == "yes":
+        path = directory / "profile.json"
+        if not path.is_file():
+            raise ValueError("Missing terminal resource profile")
+        trace = json.loads(path.read_text())
+        if trace["host"] != "termy" or trace["grid"] != [80, 24]:
+            raise ValueError("Unexpected process or window in terminal profile")
+        summarize(trace)
+        result["resources"] = trace
+    return result
 
 
 def markdown(report, previous=None):
@@ -87,6 +99,17 @@ def markdown(report, previous=None):
     lines.append("Assistant timings use an offline interactive child with 12 typed messages, progress updates, wide characters, a table and a code block. They exclude model and network time.")
     if report["metal"] == "yes":
         lines.append("Key times end at frame submission. Streaming echo also includes the automation socket. Prompt tests add 270 ms to shell startup.")
+        resources = summarize(report["resources"])
+        lines.extend(["", "### Terminal resources over 24 seconds", "",
+                      "One hidden 80 × 24 Termy window running six four-second phases. "
+                      "CPU is relative to one core. RSS is resident memory. Both cover "
+                      "the terminal process alone. The 250 ms samples are in `metrics.json`.", "",
+                      "| Phase | Mean CPU | CPU time (ms) | Peak RSS (MiB) | End RSS (MiB) | Context switches |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for name, phase in resources["phases"].items():
+            lines.append(f"| {name} | {phase['cpu_pct']:.2f}% | {phase['cpu_ms']:.1f} | "
+                         f"{phase['peak_mib']:.1f} | {phase['rss_mib']:.1f} | {phase['switches']} |")
+        lines.extend(["", "[Compare six terminals on the same Mac](https://termy.web.app/comparisons.html)"])
     if "GITHUB_RUN_ID" in os.environ:
         link = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
         lines.extend(["", f"[Test log and artifacts]({link})"])

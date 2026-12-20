@@ -1,0 +1,148 @@
+.bench {
+  --wide: min(100% - 48px, 59rem);
+  --green: #167148;
+  display: block;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.bench header, .bench main, .bench footer { width: var(--wide); margin-inline: auto }
+.bench header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 28px }
+.wordmark { display: inline-flex; align-items: center; gap: 9px; font-weight: 675; font-size: 1.36rem; letter-spacing: -.04em; text-decoration: none }
+.bench main { padding: clamp(2.5rem, 6vh, 5rem) 0 3rem }
+.bench h1 { font-size: clamp(2.4rem, 6.2vw, 4.1rem); margin: 0 0 .9rem; line-height: 1.08; text-wrap: balance }
+.bench h2, .bench h3, .bench h4 { text-wrap: balance; line-height: 1.22; letter-spacing: -.037em; margin: 0 }
+.bench h2 { font-size: clamp(1.85rem, 4vw, 2.55rem) }
+.bench h3 { font-size: 1.45rem; margin: 2.4rem 0 .65rem }
+.bench h4 { font-size: 1.05rem; margin-top: 1.5rem; letter-spacing: -.015em }
+.bench p { color: var(--description); margin-top: .9rem; max-width: 73ch; line-height: 1.6 }
+.bench .lead { font-size: clamp(1.06rem, 2vw, 1.22rem); line-height: 1.48; max-width: 63ch; letter-spacing: -.014em }
+.jump, .actions { display: flex; flex-wrap: wrap; gap: .5rem 1.4rem; font-weight: 540; letter-spacing: -.01em; font-size: .94rem; margin: 1.3rem 0 2rem }
+.jump a, .actions a { text-underline-offset: .23em; text-decoration-color: var(--line) }
+.jump a:hover, .actions a:hover, .bench strong { color: var(--green) }
+.bench section { scroll-margin-top: 1.25rem }
+.bench section + section { margin-top: 3.4rem; padding-top: 3rem; border-top: 1px solid var(--line) }
+.bench footer { border-top: 1px solid var(--line); padding: 1.2rem 0 2.6rem; text-align: center }
+.bench .caption, .bench .response p, .bench details p { font-size: .925rem; color: var(--subtle); max-width: 87ch }
+.bench summary { color: var(--ink); font-weight: 560; padding-left: 0; font-size: 1rem }
+.bench summary:hover { text-decoration: underline; text-underline-offset: .22rem }
+.bench details { margin-top: .95rem }
+.bench code { overflow-wrap: anywhere }
+.bench pre { padding: 1rem; margin-top: 1.2rem }
+.bench pre code { font-size: .93rem; white-space: pre-wrap }
+.c0 { --color: #26875b }
+.c1 { --color: #5584ce }
+.c2 { --color: #c87438 }
+.c3 { --color: #9272d0 }
+.c4 { --color: #2a9ca9 }
+.c5 { --color: #d46687 }
+/* Use the app's own dark canvas, with a separate line color per process. */
+.monitor {
+  --ink: #f2f3f6;
+  --paper: #101315;
+  --well: #22272a;
+  --plot-gutter: 3rem;
+  --description: #c4c7cc;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid #303638;
+  border-radius: 18px;
+  padding: 1.4rem 1.7rem 1.55rem;
+  color-scheme: dark;
+}
+.monitor .c0 { --color: #82dc99 }
+.monitor .c1 { --color: #77aafe }
+.monitor .c2 { --color: #ffb674 }
+.monitor .c3 { --color: #bca2fc }
+.monitor .c4 { --color: #62d4e0 }
+.monitor .c5 { --color: #ff90ae }
+.toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem }
+.toolbar h2 { font-size: 1.4rem; letter-spacing: -.025em; font-weight: 600 }
+.pick { display: inline-flex; gap: .1rem; background: var(--well); border-radius: 10px; padding: 3px; max-width: 100% }
+.pick label { font-size: .875rem; font-weight: 540; color: var(--description); padding: .43rem .84rem; cursor: pointer; border-radius: 7px }
+.pick label:hover { color: var(--ink) }
+.pick input:checked + label { color: var(--ink); background: var(--paper); box-shadow: 0 1px 3px #0002 }
+.monitor .pick input:checked + label { background: #3a4246 }
+.sr, .pick input { position: absolute; overflow: hidden; white-space: nowrap; clip-path: inset(50%); width: 1px; height: 1px; padding: 0; margin: 0 }
+.pick input:focus-visible + label, .legend input:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
+.legend { display: flex; flex-wrap: wrap; column-gap: clamp(1rem, 3vw, 2rem); margin: 1rem 0 }
+.legend label { font-size: .9rem; display: inline-flex; align-items: center; gap: .5rem; cursor: pointer; padding: .35rem 0 }
+.legend input { accent-color: var(--color); width: 16px; height: 16px; margin: 0; cursor: pointer }
+.legend label:has(:not(:checked)) { color: #9aa3a7 }
+.monitor:has(#show0:not(:checked)) svg .c0,
+.monitor:has(#show1:not(:checked)) svg .c1,
+.monitor:has(#show2:not(:checked)) svg .c2,
+.monitor:has(#show3:not(:checked)) svg .c3,
+.monitor:has(#show4:not(:checked)) svg .c4,
+.monitor:has(#show5:not(:checked)) svg .c5,
+.chart, .response { display: none }
+.monitor:has(#cpu:checked) .cpu-view, .monitor:has(#rss:checked) .rss-view,
+.monitor:has(#switches:checked) .switches-view, .monitor:has(#threads:checked) .threads-view,
+#speed:has(#cursor:checked) .cursor-view, #speed:has(#paint:checked) .paint-view,
+#speed:has(#burst:checked) .burst-view { display: block }
+.chart { margin: 1.4rem .55rem 0 0; font-size: .8rem; color: #bbc4c9 }
+.chart p { margin: 0 0 .95rem; font-size: .86rem }
+.names, .time, .plot { margin-left: var(--plot-gutter) }
+.names { display: grid; grid-template-columns: repeat(6, 1fr); text-align: center; color: #dde2e5; margin-bottom: .6rem; font-weight: 520 }
+.names span:nth-child(even) { display: none }
+.plot { position: relative; height: clamp(13rem, 24vw, 16.2rem); background: repeating-linear-gradient(90deg, #ffffff06 0 16.6667%, transparent 16.6667% 33.3333%) }
+.axis, .time { display: flex; justify-content: space-between; font-size: .76rem }
+.axis { position: absolute; top: -.58rem; bottom: -.58rem; right: calc(100% + .7rem); align-items: flex-end; flex-direction: column }
+.time { margin-top: .6rem }
+.time span { width: 0; display: flex; justify-content: center; white-space: nowrap }
+.plot svg { width: 100%; height: 100%; display: block; overflow: visible; fill: none }
+.grid { stroke: #ffffff20; vector-effect: non-scaling-stroke }
+.plot polyline { stroke: var(--color); stroke-linejoin: round; stroke-width: 2; vector-effect: non-scaling-stroke }
+.plot polyline.c0 { stroke-width: 2.75 }
+.scroll { overflow-x: auto; margin: .7rem 0; padding-bottom: .1rem }
+.scroll:focus-visible { outline: 2px solid var(--green); outline-offset: 3px }
+table { font-size: .93rem; border-spacing: 0; width: 100%; text-align: right; white-space: nowrap }
+th, td { padding: .72rem .75rem; border-bottom: 1px solid var(--line) }
+th { font-weight: 550 }
+thead { font-size: .84rem; color: var(--subtle) }
+th:first-child { position: sticky; left: 0; background: var(--paper); padding-left: 0; text-align: left }
+th:last-child, td:last-child { padding-right: .1rem }
+td { font-family: ui-monospace, Menlo, monospace; font-size: .88rem; letter-spacing: -.02em }
+.dot { background: var(--color); display: inline-block; width: .63rem; height: .63rem; margin-right: .56rem; border-radius: 3px }
+.bars { margin: 1.5rem 0 }
+.bar { display: grid; grid-template-columns: 8rem 1fr 7rem; align-items: center; gap: .85rem; padding-block: .5rem; font-size: .94rem; font-weight: 520 }
+.bar svg { display: block; width: 100%; height: 14px; border-radius: 3px; background: var(--well); fill: var(--color) }
+.bar b { text-align: right; font: .9rem ui-monospace, Menlo, monospace }
+@media (prefers-color-scheme: dark) {
+  .bench { --green: #82dc99 }
+  .c0 { --color: #82dc99 }
+  .c1 { --color: #77aafe }
+  .c2 { --color: #ffb674 }
+  .c3 { --color: #bca2fc }
+  .c4 { --color: #62d4e0 }
+  .c5 { --color: #ff90ae }
+}
+@media (max-width: 660px) {
+  .bench { --wide: calc(100% - 36px) }
+  .bench header { padding-top: 18px }
+  .bench .page-tabs a { padding-inline: .64rem; font-size: .83rem }
+  .wordmark { font-size: 1.18rem; gap: 6px }
+  .wordmark img { width: 30px; height: 30px }
+  .monitor { padding: 1.1rem .85rem; margin-inline: -.4rem; --plot-gutter: 2.3rem }
+  .pick { display: flex; width: 100% }
+  .pick label { flex: 1; font-size: .8rem; padding: .5rem .1rem; text-align: center }
+  .legend { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: .2rem .4rem }
+  .legend label { font-size: .76rem; gap: .36rem }
+  .chart { margin-top: .9rem }
+  .chart p { margin-bottom: .6rem }
+  .names { font-size: clamp(.59rem, 2.65vw, .76rem) }
+  .names span:nth-child(odd) { display: none }
+  .names span:nth-child(even) { display: block }
+  .time, .axis { font-size: .68rem }
+  .bar { gap: .5rem; grid-template-columns: 6.4rem 1fr 5.3rem; font-size: .8rem }
+  .bar b, td { font-size: .76rem }
+  th, td { padding: .63rem .48rem }
+  table, thead { font-size: .82rem }
+  th:first-child { max-width: 9.2rem; white-space: normal }
+  .jump { font-size: .875rem; gap: .45rem 1.1rem }
+  .bench section + section { margin-top: 2rem; padding-top: 2.2rem }
+}
+@media (max-width: 470px) { .legend { grid-template-columns: 1fr 1fr } }
+@media (max-width: 345px) {
+  .bench .page-tabs a { padding-inline: .46rem }
+  .wordmark img { display: none }
+}

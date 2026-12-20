@@ -4,7 +4,7 @@ A fast, minimal terminal for Mac, made for working with Claude Code and Codex. N
 one settings file applied as you save, and nothing else: no panels, no popups, no settings
 window.
 
-[termy.web.app](https://termy.web.app)
+[termy.web.app](https://termy.web.app) · [Compare six terminals](https://termy.web.app/comparisons.html)
 
 ## Status
 
@@ -81,6 +81,14 @@ While searching, ⌘G and ⇧⌘G also move between matches.
 [docs/compat.md](docs/compat.md) records what was checked against the real agents.
 
 ## Development
+
+To record CPU, resident memory, thread count and context switches every
+250 ms, then measure cursor replies, repaints and scrolling, run this inside
+a fresh terminal window. Pick a new file for each run.
+
+```sh
+python3 scripts/profile_terminal.py run.json --compare
+```
 
 [GitHub Actions](https://github.com/josancamon19/termy/actions/workflows/ci.yml)
 runs checks on pushes and pull requests. A green push to `main` updates
