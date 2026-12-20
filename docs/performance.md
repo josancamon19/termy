@@ -70,3 +70,33 @@ glyph change alone it took 0.355 ms. Initial resize was one observation.
 The final reflow still took 93.5 ms to settle on the reader. First-frame
 and idle-key timings varied with load. p95 and p99 of short series often
 equal the maximum and should be read with the sample count.
+
+## Assistant workloads
+
+Every CI run drives a deterministic child through 12 typed messages. It
+checks the exact sequence of progress, table, code and clear operations.
+The PTY test inspects cell attributes and verifies the original screen comes
+back. The Metal run also waits for each marker in a submitted frame. The child
+requires an acknowledgment before advancing. No keys, accounts or model
+traffic are needed.
+
+For the real apps, install and sign in to both clients and run this single
+test. It uses their usual local setup in scratch directories. It types
+`quickcheck` into each composer, verifies the typed text in the submitted
+frames and counts changed pixels on the input row. It clears the text and
+exits without submitting a prompt. Screenshots stay in the disposable
+test directory unless `TERMY_MATRIX_PICTURES` is set.
+
+```sh
+TERMY_AGENT_TESTS=1 cargo test --release --locked --all-features --test matrix -- \
+  --ignored --exact --nocapture live_composer_latency
+```
+
+Local M1 Max measurements include process and CLI startup until a ready
+composer and an Idle event, then 30 edits timed through the automation socket.
+The key timing includes client processing up to the submitted frame.
+
+| Client | Ready median (3 starts) | Key median | Key p95 | Changed input pixels |
+|---|---:|---:|---:|---:|
+| Claude Code 2.1.353 | 382 ms | 8.9 ms | 49.0 ms | 598–751 |
+| Codex CLI 0.178.0 | 914 ms | 18.7 ms | 76.3 ms | 713 |

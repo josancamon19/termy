@@ -7,11 +7,13 @@ import sys
 from pathlib import Path
 
 CPU = {
+    "Assistant PTY first update": 12, "Assistant PTY streamed update": 24,
     "CPU full frame": 200, "CPU single row": 200, "8 MiB through PTY": 7,
     **{f"Resize {size} {phase}": 5 for size in (10000, 100000)
        for phase in ("caller", "settled")},
 }
 METAL = {
+    "Assistant message to frame": 12, "Assistant streamed frame": 24,
     "Key to submission": 200, "New tab first frame": 10, "Streaming echo incl socket": 100,
     "Cold prompt": 6, "Prewarmed prompt": 6, "Startup from main": 10,
     "Ultrawide encode": 200, "Ultrawide incl GPU": 200, "Full redraw": 200, "Streaming row": 200,
@@ -68,6 +70,7 @@ def markdown(report):
         lines.append(f"| {name} | {stats['n']} | {stats['median']:.3f} | {stats['p95']:.3f} | {stats['p99']:.3f} | {stats['max']:.3f} |")
     lines.extend(["", "Times include a real PTY for bulk output. Resize separates time on the caller from time until the grid settles.",
                   "CPU frames use 379 × 78 cells and are checked against a fresh rebuild. Short series have limited tail precision."])
+    lines.append("Assistant timings use an offline interactive child with 12 typed messages, progress updates, wide characters, a table and a code block. They exclude model and network time.")
     if report["metal"] == "yes":
         lines.append("Key times end at frame submission. Streaming echo also includes the automation socket. Prompt tests add 270 ms to shell startup.")
     if "GITHUB_RUN_ID" in os.environ:

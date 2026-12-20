@@ -154,6 +154,8 @@ pub struct Tab {
     frames: u64,
     #[cfg(feature = "automation")]
     pub(super) submitted_row: String,
+    #[cfg(feature = "automation")]
+    pub(super) submitted_screen: Option<String>,
     /// The titles the program set: the window's, and the tab's.
     title: Option<String>,
     tab_title: Option<String>,
@@ -253,6 +255,10 @@ impl Tab {
             frames: 0,
             #[cfg(feature = "automation")]
             submitted_row: String::new(),
+            #[cfg(feature = "automation")]
+            submitted_screen: std::env::var_os("TERMY_TRACE_SCREEN")
+                .filter(|value| value == "1")
+                .map(|_| String::new()),
             title: None,
             tab_title: None,
             directory: None,
@@ -401,6 +407,28 @@ impl Tab {
                     .take(self.snapshot.cols)
                     .map(|cell| cell.c),
             );
+        }
+        #[cfg(feature = "automation")]
+        if let Some(text) = self
+            .submitted_screen
+            .as_mut()
+            .filter(|_| !renderer.unfinished())
+        {
+            text.clear();
+            for line in self.snapshot.cells.chunks(self.snapshot.cols.max(1)) {
+                for cell in line {
+                    if cell.flags.contains(CellFlags::WIDE_SPACER) {
+                        continue;
+                    }
+                    if let Some(cluster) = self.snapshot.cluster(cell) {
+                        text.push_str(cluster);
+                    } else {
+                        text.push(cell.c);
+                    }
+                }
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push('\n');
+            }
         }
         if let Some((pressed, true)) = self.traced_key {
             trace::key_shown(pressed.elapsed(), waited);

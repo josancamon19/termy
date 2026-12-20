@@ -1924,3 +1924,77 @@ fn damage_hints_cover_changes_and_full_frames_survive_resize_and_scrolling() {
     refresh(&mut screen, &mut rows);
     assert!(rows.is_empty() && screen.scrolled_back > 0);
 }
+
+/// Exchange input with an actual child, including progress, a table and a
+/// code block. Synchronize on content so no update can be silently skipped.
+fn agent_conversation() -> (Vec<f64>, Vec<f64>) {
+    let (tx, rx) = mpsc::channel();
+    let script = include_str!("fixtures/agent.py");
+    let s = Session::spawn(
+        options("/usr/bin/python3", &["-I", "-c", script]),
+        Arc::new(tx),
+    )
+    .unwrap();
+    let wait = |mark: &str| {
+        let start = Instant::now();
+        loop {
+            let text = s.screen_text();
+            if text.contains(mark) {
+                return text;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5) && s.exit_code().is_none(),
+                "missing {mark}, got {text}"
+            );
+            let _ = rx.recv_timeout(Duration::from_millis(10));
+        }
+    };
+    wait("Offline assistant");
+    let mut first = Vec::new();
+    let mut stream = Vec::new();
+    for n in 1..=12 {
+        let question = format!("render {n:02}");
+        s.write(question.as_bytes().to_vec());
+        let text = wait(&question);
+        assert_eq!(text.matches(&question).count(), 1);
+        for (index, mark) in ["Working", "Answer", "Complete"].iter().enumerate() {
+            let start = Instant::now();
+            s.write(if index == 0 { &b"\r"[..] } else { &b"+"[..] });
+            let screen = wait(&format!("{mark} {n:02}"));
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if index == 0 {
+                first.push(elapsed);
+            } else {
+                stream.push(elapsed);
+                assert!(screen.contains("日本語") && !screen.contains("Working"));
+            }
+            if index == 2 {
+                assert!(screen.contains(&format!("let result = {};", n * n)));
+                let mut snapshot = Snapshot::default();
+                s.snapshot(&mut snapshot);
+                assert!(snapshot.cell(4, 0).flags.contains(CellFlags::BOLD));
+                assert_eq!(snapshot.cell(10, 0).fg, Config::default().colors.cyan);
+            }
+        }
+        s.write(&b"+"[..]);
+        let fresh = wait(&format!("Offline assistant {n:02}"));
+        assert!(!fresh.contains("Complete") && !fresh.contains("日本語"));
+    }
+    s.write(&b"!"[..]);
+    wait("Restored");
+    assert!(!s.modes().alt_screen);
+    (first, stream)
+}
+
+#[test]
+fn every_assistant_update_is_visible_and_the_shell_screen_returns() {
+    agent_conversation();
+}
+
+#[test]
+#[ignore = "time twelve offline assistant turns on a real PTY"]
+fn agent_pty_latency() {
+    let (first, stream) = agent_conversation();
+    assert!(perf::report("Assistant PTY first update", &first) < 25.);
+    assert!(perf::report("Assistant PTY streamed update", &stream) < 25.);
+}

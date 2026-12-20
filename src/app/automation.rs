@@ -385,6 +385,7 @@ fn window_json(window: &Window, tab: &Tab, number: u64, background: Option<Rgb>)
         "fullscreen": window.fullscreen().is_some(),
         "frames": tab.frames(),
         "submitted_row": tab.submitted_row,
+        "submitted_screen": tab.submitted_screen,
         "scrolled_back": tab.scrolled_back(),
         "background": background.map(|color| format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)),
     })

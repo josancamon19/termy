@@ -1897,3 +1897,77 @@ fn streaming_key_latency() {
         "repeated stalls over 100 ms"
     );
 }
+
+fn assistant_frames(turns: usize) -> (Vec<f64>, Vec<f64>) {
+    let app = App::start_with(
+        None,
+        &[("TERMY_TRACE_SCREEN", "1")],
+        &[
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            include_str!("fixtures/agent.py"),
+        ],
+    );
+    let submitted = |mark: &str| {
+        let start = Instant::now();
+        loop {
+            let window = app.window();
+            let text = window["submitted_screen"]
+                .as_str()
+                .expect("missing frame capture");
+            if text.contains(mark) {
+                return text.to_owned();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "missing frame with {mark}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    submitted("Offline assistant");
+    let mut first = Vec::new();
+    let mut stream = Vec::new();
+    for n in 1..=turns {
+        let question = format!("render {n:02}");
+        type_text(&app, &question);
+        submitted(&question);
+        for (index, mark) in ["Working", "Answer", "Complete"].iter().enumerate() {
+            let start = Instant::now();
+            if index == 0 {
+                tap(&app, code::RETURN, "\r", "\r", "");
+            } else {
+                app.ok(&Request::Send { text: "+".into() });
+            }
+            let screen = submitted(&format!("{mark} {n:02}"));
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if index == 0 {
+                first.push(elapsed);
+            } else {
+                stream.push(elapsed);
+                assert!(screen.contains("日本語") && !screen.contains("Working"));
+            }
+            if index == 2 {
+                assert!(screen.contains(&format!("let result = {};", n * n)));
+            }
+        }
+        app.ok(&Request::Send { text: "+".into() });
+        let fresh = submitted(&format!("Offline assistant {n:02}"));
+        assert!(!fresh.contains("Complete") && !fresh.contains("日本語"));
+    }
+    (first, stream)
+}
+
+#[test]
+fn a_message_is_typed_once_and_each_response_reaches_a_frame() {
+    assistant_frames(2);
+}
+
+#[test]
+#[ignore = "time assistant input and synchronized updates through Metal submission"]
+fn agent_frame_latency() {
+    let (first, stream) = assistant_frames(12);
+    assert!(perf::report("Assistant message to frame", &first) < 100.);
+    assert!(perf::report("Assistant streamed frame", &stream) < 100.);
+}

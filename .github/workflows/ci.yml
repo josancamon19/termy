@@ -1,6 +1,8 @@
 name: Termy CI
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -9,7 +11,7 @@ permissions:
 
 concurrency:
   group: termy-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -59,9 +61,9 @@ jobs:
             target/ci/report.md
             target/ci/metrics.json
 
-  prerelease:
+  publish:
     needs: check
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,13 +71,31 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Termy-arm64
-      - name: Publish a prerelease for the tested commit
+      - name: Publish only the tested commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           (cd release && sha256sum -c Termy-arm64.zip.sha256)
-          gh release create "ci-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Termy CI $GITHUB_RUN_NUMBER · ${GITHUB_SHA:0:7}" \
-            --notes-file ci/report.md release/Termy-arm64.zip \
-            release/Termy-arm64.zip.sha256 ci/metrics.json ci/report.md
+          assets=(release/Termy-arm64.zip release/Termy-arm64.zip.sha256 ci/metrics.json ci/report.md)
+          export GH_REPO="$GITHUB_REPOSITORY"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Termy $GITHUB_REF_NAME" \
+              --notes-file ci/report.md "${assets[@]}"
+            exit 0
+          fi
+          # A slow run or a rerun of an older commit must never roll CI back.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          [[ "$GITHUB_SHA" == "$head" ]] || exit 0
+          title="Termy CI · ${GITHUB_SHA:0:7}"
+          if gh release view continuous >/dev/null 2>&1; then
+            test "$(gh release view continuous --json isPrerelease --jq .isPrerelease)" = true
+            gh release upload continuous --clobber "${assets[@]}"
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/continuous" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release edit continuous --prerelease --title "$title" --notes-file ci/report.md
+          else
+            gh release create continuous --target "$GITHUB_SHA" --prerelease \
+              --title "$title" --notes-file ci/report.md "${assets[@]}"
+          fi

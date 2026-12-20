@@ -9,7 +9,7 @@ window.
 ## Status
 
 Termy runs on Apple silicon Macs with macOS 15 or later.
-[CI prereleases](https://github.com/josancamon19/termy/releases) include a ZIP,
+[The rolling CI prerelease](https://github.com/josancamon19/termy/releases/tag/continuous) includes a ZIP,
 SHA-256 checksum and test report. These early builds use an ad hoc signature
 and have no Apple notarization. macOS may block a downloaded build.
 
@@ -83,8 +83,9 @@ While searching, ⌘G and ⇧⌘G also move between matches.
 ## Development
 
 [GitHub Actions](https://github.com/josancamon19/termy/actions/workflows/ci.yml)
-runs checks on pushes and pull requests. A passing push to `ci` or `main`
-publishes a prerelease. Run `scripts/ci.sh` for the local release checks,
+runs checks on pushes and pull requests. A green push to `main` updates
+the `continuous` prerelease. A green version tag such as `v0.1.0` publishes
+a stable release. Run `scripts/ci.sh` for the local release checks,
 timings and package. [Performance notes](docs/performance.md) describe the
 measurements and the terminal comparison.
 

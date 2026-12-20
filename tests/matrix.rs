@@ -1482,3 +1482,91 @@ fn the_guard_sees_a_prompt_that_was_sent() {
     std::thread::sleep(Duration::from_millis(200));
     assert_nothing_sent(&app, "the test");
 }
+
+mod perf;
+
+/// Time the real composer, including the app process, client startup and
+/// polling the test socket. Nothing is submitted to either service.
+#[test]
+#[ignore = "requires installed and signed-in Claude Code and Codex"]
+fn live_composer_latency() {
+    assert!(wanted("live_composer_latency"));
+    for (mut agent, ready) in both_agents() {
+        if !only(agent.name) {
+            continue;
+        }
+        agent.env.push(("TERMY_TRACE_SCREEN".into(), "1".into()));
+        let mark = if agent.name == "claude" { '❯' } else { '›' };
+        let (mut starts, mut edits) = (Vec::new(), Vec::new());
+        for round in 1..=3 {
+            let start = Instant::now();
+            let app = App::start_agent(&agent, None);
+            let submitted = || {
+                let window = app.window();
+                window["submitted_screen"].as_str().unwrap().to_string()
+            };
+            let mut idle = false;
+            loop {
+                idle |= states(&app.status()).contains(&"Idle");
+                if idle && ready(&submitted()) {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(25),
+                    "{} never showed a ready composer",
+                    agent.name
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            starts.push(start.elapsed().as_secs_f64() * 1000.);
+            let before = keep_picture(&app, &format!("{}-empty.png", agent.name));
+            let mut typed = String::new();
+            for c in "quickcheck".chars() {
+                typed.push(c);
+                let start = Instant::now();
+                type_text(&app, &c.to_string());
+                while !bare(input_line(&submitted(), mark)).starts_with(&typed) {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "{} lost a keystroke",
+                        agent.name
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                edits.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            let screen = submitted();
+            assert_nothing_leaked(&screen);
+            let row = screen
+                .lines()
+                .position(|line| line.starts_with(mark) && bare(line).starts_with(&typed))
+                .unwrap();
+            let after = keep_picture(&app, &format!("{}-typed.png", agent.name));
+            assert_eq!((before.width, before.height), (after.width, after.height));
+            let window = app.window();
+            let pad = parse("").unwrap().window.padding;
+            let scale = window["scale"].as_f64().unwrap();
+            let height = number(&window["cell_height"]);
+            let top = (scale * f64::from(pad[1])).round() as u64 + row as u64 * height;
+            let left = (scale * f64::from(pad[0])).round() as u64;
+            let mut changed = 0;
+            for y in top..top + height {
+                for x in left..left + 14 * number(&window["cell_width"]) {
+                    if pixel(&before, x, y) != pixel(&after, x, y) {
+                        changed += 1;
+                    }
+                }
+            }
+            assert!(changed > 50, "{} input pixels did not change", agent.name);
+            eprintln!(
+                "{} round {round} changed {changed} input pixels",
+                agent.name
+            );
+            assert_nothing_sent(&app, agent.name);
+            ctrl_c(&app);
+            leave_with_ctrl_c(app);
+        }
+        perf::report(&format!("{} ready composer", agent.name), &starts);
+        perf::report(&format!("{} typed key incl socket", agent.name), &edits);
+    }
+}
