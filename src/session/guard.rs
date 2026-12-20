@@ -8,6 +8,8 @@
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
@@ -70,6 +72,35 @@ macro_rules! hand_on {
 impl<T: EventListener> Handler for Guard<'_, T> {
     #[inline]
     fn input(&mut self, c: char) {
+        // The parser still consumes every byte, including REP and partial
+        // sequences. Only specialize a one-cell overwrite in the middle of
+        // a row. Let Term handle charset mapping, wrap, insert, wide-cell
+        // cleanup and decoration metadata.
+        if (' '..='~').contains(&c) && !self.0.mode().contains(TermMode::INSERT) {
+            let grid = self.0.grid_mut();
+            let cursor = &grid.cursor;
+            if !cursor.input_needs_wrap
+                && cursor.point.column.0 + 1 < grid.columns()
+                && cursor.charsets == Default::default()
+                && cursor.template.extra.is_none()
+            {
+                let template = &cursor.template;
+                let (fg, bg, flags) = (template.fg, template.bg, template.flags);
+                let cell = grid.cursor_cell();
+                if !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
+                {
+                    cell.c = c;
+                    cell.fg = fg;
+                    cell.bg = bg;
+                    cell.flags = flags;
+                    cell.extra = None;
+                    grid.cursor.point.column += 1;
+                    return;
+                }
+            }
+        }
         if without_width(c) && self.full() {
             return;
         }
@@ -414,10 +445,52 @@ mod tests {
     }
 
     #[test]
+    fn ascii_overwrites_match_the_engine_at_every_boundary() {
+        let output = [
+            "12345678",
+            "abcdefghi",
+            "\r\x1b[4hinsert\x1b[4l",
+            "\x1b[?7lno wrap     \x1b[?7h",
+            "\r日文😀\rXX\x1b[1CY\rZ",
+            "\x1b[1;3;4;31mred\x1b[0m",
+            "e\u{301}\x08z",
+            "\x1b(0lqqqqk\x1b(Babc",
+            "\x1b)0\x0exxx\x0fxxx\x1b)B",
+            "\x1b]8;id=A;https://a.test\x07link\x1b]8;;\x07end",
+            "\x1b[3b",
+            "\x1b[?1049h\x1b[2;4r\x1b[4;1Hregion\r\nmore\x1b[?1049l",
+            "back\x1b[6n\x1b[?2026hsync\x1b[?2026l",
+            "\x1bcreset",
+        ]
+        .concat();
+        for cols in [2, 8, 17] {
+            let (a, b) = (Heard::default(), Heard::default());
+            let mut reference = engine(cols, 4, a.clone());
+            let mut guarded = engine(cols, 4, b.clone());
+            let (mut parser, mut other): (Processor, Processor) =
+                (Processor::new(), Processor::new());
+            for (index, byte) in output.as_bytes().chunks(1).enumerate() {
+                parser.advance(&mut reference, byte);
+                other.advance(&mut Guard(&mut guarded), byte);
+                assert_eq!(
+                    reference.grid().cursor,
+                    guarded.grid().cursor,
+                    "byte {index}"
+                );
+                assert_eq!(state(&reference, &a), state(&guarded, &b), "byte {index}");
+            }
+        }
+    }
+
+    #[test]
     fn the_guard_is_for_this_version_of_the_parser() {
         // A newer parser may have methods the guard does not hand on. Compare its
         // `Handler` with the guard's, method by method, then name the version here.
         let lock = include_str!("../../Cargo.lock");
+        assert!(
+            lock.contains("name = \"alacritty_terminal\"\nversion = \"0.26.0\"\n"),
+            "verify the ASCII overwrite path against the new Term::input"
+        );
         assert!(
             lock.contains("name = \"vte\"\nversion = \"0.15.0\"\n"),
             "another version of vte: see the comment in this test"
