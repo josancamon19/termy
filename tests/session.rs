@@ -1998,3 +1998,53 @@ fn agent_pty_latency() {
     assert!(perf::report("Assistant PTY first update", &first) < 25.);
     assert!(perf::report("Assistant PTY streamed update", &stream) < 25.);
 }
+
+#[test]
+fn retained_window_tracks_selection_clear_palette_and_other_consumers() {
+    use termy::session::WindowSnapshot;
+    let (s, _) = start("stty raw -echo; printf ready; exec cat");
+    wait_text(&s, "ready");
+    let refresh = |frame: &mut WindowSnapshot| {
+        assert!(s.settle(Duration::from_secs(3)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !s.update_window(frame) {
+            assert!(Instant::now() < deadline);
+        }
+        let mut full = Snapshot::default();
+        s.snapshot(&mut full);
+        assert_eq!(frame.screen, full);
+    };
+    let (mut a, mut b) = (WindowSnapshot::default(), WindowSnapshot::default());
+    refresh(&mut a);
+    s.write(&b"\x1b[4;1Hline4\x1b[6;1Hline6"[..]);
+    wait_text(&s, "line6");
+    refresh(&mut b);
+    refresh(&mut a);
+    // A view reused by a different session must forget its original rows
+    // even if both sessions happen to have the same dimensions.
+    let (other, _) = start("stty raw -echo; printf other; exec cat");
+    wait_text(&other, "other");
+    assert!(other.settle(Duration::from_secs(3)));
+    assert!(other.update_window(&mut a));
+    assert_eq!(a.screen.cell(0, 0).c, 'o');
+    refresh(&mut a);
+    assert_eq!(a.screen.cell(0, 0).c, 'r');
+    s.select(
+        SelectionKind::Cells,
+        ViewPoint { row: 0, col: 0 },
+        CellSide::Left,
+    );
+    s.select_to(ViewPoint { row: 3, col: 5 }, CellSide::Right);
+    refresh(&mut a);
+    assert!(a.screen.cell(0, 0).flags.contains(CellFlags::SELECTED));
+    s.clear_selection();
+    refresh(&mut a);
+    let mut colors = Config::default().colors;
+    colors.foreground = Rgb::new(6, 7, 8);
+    s.set_palette(Palette::from_config(&colors));
+    refresh(&mut a);
+    assert_eq!(a.screen.cell(0, 0).fg, colors.foreground);
+    s.clear();
+    refresh(&mut a);
+    assert_eq!(a.screen.cell(0, 0).c, 'l');
+}

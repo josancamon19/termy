@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Flags, Hyperlink};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use bitflags::bitflags;
@@ -175,6 +176,18 @@ impl Snapshot {
 /// Fills `into` with what `engine` shows, reusing what `into` has allocated. Colors
 /// the program has not set come from `palette`.
 pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: &mut Snapshot) {
+    fill_window(engine, palette, into, &[]);
+}
+
+/// Reuse the clean rows of this window's previous frame. Rebuild the screen
+/// if it held any links or clusters, since their indices are frame-local.
+/// A scrolled view, a selection and an unknown damage set also use the full path.
+pub(super) fn fill_window<T: EventListener>(
+    engine: &Term<T>,
+    palette: &Palette,
+    into: &mut Snapshot,
+    damage: &[bool],
+) {
     let content = engine.renderable_content();
     let colors = content.colors;
     let indexed = |index: usize| match colors[index] {
@@ -187,83 +200,105 @@ pub(super) fn fill<T: EventListener>(engine: &Term<T>, palette: &Palette, into: 
         Color::Indexed(index) => indexed(index.into()),
     };
 
+    let partial = damage.len() == engine.screen_lines()
+        && into.cols == engine.columns()
+        && into.rows == engine.screen_lines()
+        && into.clusters.is_empty()
+        && into.links.is_empty()
+        && into.scrolled_back == 0
+        && content.display_offset == 0
+        && content.selection.is_none()
+        && damage.contains(&true);
     into.cols = engine.columns();
     into.rows = engine.screen_lines();
     into.scrolled_back = content.display_offset;
-    into.cells.clear();
-    into.cells.reserve(into.cols * into.rows);
+    let blank = Cell {
+        c: ' ',
+        fg: indexed(NamedColor::Foreground as usize),
+        bg: indexed(NamedColor::Background as usize),
+        flags: CellFlags::empty(),
+        underline: Underline::None,
+        underline_color: None,
+        cluster: 0,
+        link: 0,
+    };
+    into.cells.resize(into.rows * into.cols, blank);
     into.clusters.clear();
     into.links.clear();
-    into.wrapped.clear();
+    into.wrapped.resize(into.rows, false);
     // The links told apart so far, by their address.
     let mut known = HashMap::new();
-    let last_column = into.cols.saturating_sub(1);
-    for cell in content.display_iter {
-        if cell.point.column.0 == last_column {
-            into.wrapped.push(cell.flags.contains(Flags::WRAPLINE));
+    for (row, out) in into.cells.chunks_exact_mut(into.cols).enumerate() {
+        if partial && !damage[row] {
+            continue;
         }
-        let mut flags = CellFlags::empty();
-        for (theirs, ours) in [
-            (Flags::BOLD, CellFlags::BOLD),
-            (Flags::ITALIC, CellFlags::ITALIC),
-            (Flags::DIM, CellFlags::DIM),
-            (Flags::INVERSE, CellFlags::INVERSE),
-            (Flags::HIDDEN, CellFlags::HIDDEN),
-            (Flags::STRIKEOUT, CellFlags::STRIKEOUT),
-            (Flags::WIDE_CHAR, CellFlags::WIDE),
-            (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
-        ] {
-            flags.set(ours, cell.flags.contains(theirs));
+        let line = Line(row as i32 - content.display_offset as i32);
+        let source = &engine.grid()[line][..];
+        into.wrapped[row] = source[into.cols - 1].flags.contains(Flags::WRAPLINE);
+        for (col, (cell, dest)) in source.iter().zip(out).enumerate() {
+            let mut flags = CellFlags::empty();
+            for (theirs, ours) in [
+                (Flags::BOLD, CellFlags::BOLD),
+                (Flags::ITALIC, CellFlags::ITALIC),
+                (Flags::DIM, CellFlags::DIM),
+                (Flags::INVERSE, CellFlags::INVERSE),
+                (Flags::HIDDEN, CellFlags::HIDDEN),
+                (Flags::STRIKEOUT, CellFlags::STRIKEOUT),
+                (Flags::WIDE_CHAR, CellFlags::WIDE),
+                (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
+            ] {
+                flags.set(ours, cell.flags.contains(theirs));
+            }
+            let selected = content
+                .selection
+                .is_some_and(|selection| selection.contains(Point::new(line, Column(col))));
+            flags.set(CellFlags::SELECTED, selected);
+
+            let underline = if cell.flags.contains(Flags::UNDERLINE) {
+                Underline::Single
+            } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+                Underline::Double
+            } else if cell.flags.contains(Flags::UNDERCURL) {
+                Underline::Curly
+            } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+                Underline::Dotted
+            } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
+                Underline::Dashed
+            } else {
+                Underline::None
+            };
+
+            // The engine remembers a tab in the cell where it started; on the screen it
+            // is blank.
+            let c = if cell.c == '\t' { ' ' } else { cell.c };
+            let cluster = match cell.zerowidth() {
+                Some(marks) if !marks.is_empty() => {
+                    let mut text = String::from(c);
+                    text.extend(marks.iter().take(MAX_CLUSTER - 1));
+                    into.clusters.push(text);
+                    u32::try_from(into.clusters.len()).unwrap_or(0)
+                }
+                _ => 0,
+            };
+
+            let link = match cell.hyperlink() {
+                Some(hyperlink) if hyperlink.uri().len() <= MAX_LINK_BYTES => {
+                    link_index(&mut into.links, &mut known, &hyperlink)
+                }
+                _ => 0,
+            };
+
+            *dest = Cell {
+                c,
+                fg: resolve(cell.fg),
+                bg: resolve(cell.bg),
+                flags,
+                underline,
+                underline_color: cell.underline_color().map(resolve),
+                cluster,
+                link,
+            };
         }
-        let selected = content
-            .selection
-            .is_some_and(|selection| selection.contains(cell.point));
-        flags.set(CellFlags::SELECTED, selected);
-
-        let underline = if cell.flags.contains(Flags::UNDERLINE) {
-            Underline::Single
-        } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
-            Underline::Double
-        } else if cell.flags.contains(Flags::UNDERCURL) {
-            Underline::Curly
-        } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
-            Underline::Dotted
-        } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
-            Underline::Dashed
-        } else {
-            Underline::None
-        };
-
-        // The engine remembers a tab in the cell where it started; on the screen it
-        // is blank.
-        let c = if cell.c == '\t' { ' ' } else { cell.c };
-        let cluster = match cell.zerowidth() {
-            Some(marks) if !marks.is_empty() => {
-                let mut text = String::from(c);
-                text.extend(marks.iter().take(MAX_CLUSTER - 1));
-                into.clusters.push(text);
-                u32::try_from(into.clusters.len()).unwrap_or(0)
-            }
-            _ => 0,
-        };
-
-        let link = match cell.hyperlink() {
-            Some(hyperlink) if hyperlink.uri().len() <= MAX_LINK_BYTES => {
-                link_index(&mut into.links, &mut known, &hyperlink)
-            }
-            _ => 0,
-        };
-
-        into.cells.push(Cell {
-            c,
-            fg: resolve(cell.fg),
-            bg: resolve(cell.bg),
-            flags,
-            underline,
-            underline_color: cell.underline_color().map(resolve),
-            cluster,
-            link,
-        });
     }
 
     into.foreground = indexed(NamedColor::Foreground as usize);
@@ -324,6 +359,79 @@ mod tests {
     use crate::config::{Colors, CursorConfig, CursorStyle, Rgb};
     use crate::session::palette::Palette;
     use crate::session::{replay_snapshot, replayed};
+
+    /// Exercise the same partial refresh used by a window against a fresh
+    /// snapshot, including changes outside the engine's damage hints.
+    #[test]
+    fn window_matches_rebuild_across_edits_and_invalidations() {
+        use crate::session::guard::Guard;
+        use alacritty_terminal::vte::ansi::Processor;
+        let mut engine = replayed(b"one\r\ntwo\r\nthree", 20, 5, 100, CursorConfig::default());
+        let mut parser: Processor = Processor::new();
+        let palette = Palette::from_config(&Colors::default());
+        let mut screen = Snapshot::default();
+        for bytes in [
+            "",
+            "\x1b[3;3Hx",
+            "\x1b[1;1H\x1b[1;31mAB\x1b[0m",
+            "\x1b[2;3H界e\u{301}",
+            "\x1b[4;1H\x1b]8;;https://test/\x07web\x1b]8;;\x07",
+            "\x1b[2J",
+            "\x1b[1;1H123456789012345678901",
+            "\x1b[?1049halt",
+            "\x1b[?1049l",
+            "\x1b[H\x1b[4:3;58;2;255;0;0mtest\x1b[0m",
+            "\x1b]10;#0000ff\x07",
+            "\x1b[5;1H\r\nscroll",
+            "\x1b[H\x1b[2Jdone",
+        ] {
+            parser.advance(&mut Guard::new(&mut engine), bytes.as_bytes());
+            let mut full = Snapshot::default();
+            fill(&engine, &palette, &mut full);
+            let mut damage = Vec::new();
+            if let alacritty_terminal::term::TermDamage::Partial(lines) = engine.damage() {
+                damage.resize(5, false);
+                for line in lines {
+                    damage[line.line] = true;
+                }
+            }
+            engine.reset_damage();
+            fill_window(&engine, &palette, &mut screen, &damage);
+            assert_eq!(screen, full, "after {bytes:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "compare partial and full snapshots at 379 × 78"]
+    fn snapshot_latency() {
+        use std::time::Instant;
+        let palette = Palette::from_config(&Colors::default());
+        let mut engine = replayed(&vec![b'x'; 379 * 78], 379, 78, 100, CursorConfig::default());
+        let (mut full, mut partial) = (Snapshot::default(), Snapshot::default());
+        let (mut all, mut one) = (Vec::new(), Vec::new());
+        for i in 0..205 {
+            let mut damage = [false; 78];
+            damage[i % 78] = true;
+            engine.grid_mut()[Line((i % 78) as i32)][Column(i)].c = 'y';
+            for first in [true, false] {
+                let start = Instant::now();
+                let times = if first == (i % 2 == 0) {
+                    fill(&engine, &palette, &mut full);
+                    &mut all
+                } else {
+                    fill_window(&engine, &palette, &mut partial, &damage);
+                    &mut one
+                };
+                if i >= 5 {
+                    times.push(start.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            assert_eq!(partial, full, "frame {i}");
+        }
+        let full = crate::perf::report("Full snapshot", &all);
+        let row = crate::perf::report("Single row snapshot", &one);
+        assert!(row < full * 0.75, "full {full}, one row {row}");
+    }
 
     fn shot(bytes: &[u8]) -> Snapshot {
         let palette = Palette::from_config(&Colors::default());

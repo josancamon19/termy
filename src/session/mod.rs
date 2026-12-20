@@ -26,7 +26,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -244,10 +244,23 @@ impl EventListener for Listener {
     }
 }
 
+/// A single window's retained screen. The session only reuses rows if this
+/// exact window consumed its last damage report. UI overlays must be undone
+/// before the next refresh.
+#[derive(Default)]
+pub struct WindowSnapshot {
+    pub screen: Snapshot,
+    pub damage: Vec<bool>,
+    token: u64,
+}
+
 /// State the session's owner and its reader thread both use.
 struct Shared {
     size: Mutex<PtySize>,
     palette: Mutex<Palette>,
+    /// A clear or palette replacement bypasses engine damage. Zero means
+    /// the next window needs a fresh screen.
+    last_window: AtomicU64,
     capture: Mutex<Capture>,
     /// The program's exit code, once it has exited and has been collected. The program
     /// is only collected with this locked, so whoever holds the lock and finds `None`
@@ -279,6 +292,13 @@ struct Left {
 }
 
 impl Shared {
+    fn apply(&self, engine: &mut Term<Listener>, op: Op) -> Option<String> {
+        if matches!(op, Op::Clear) {
+            self.last_window.store(0, Ordering::Relaxed);
+        }
+        ops::apply(engine, op)
+    }
+
     fn new(
         size: PtySize,
         palette: Palette,
@@ -288,6 +308,7 @@ impl Shared {
         Ok(Shared {
             size: Mutex::new(size),
             palette: Mutex::new(palette),
+            last_window: AtomicU64::new(0),
             capture: Mutex::new(Capture::new(capture_raw)),
             exit: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -395,6 +416,7 @@ impl Session {
             .spawn(move || {
                 let _mark = mark;
                 if let Ok(reader) = handed.recv() {
+                    pty::interactive_io();
                     reader.live();
                 }
             })?;
@@ -578,14 +600,14 @@ impl Session {
         if queue.unattended {
             drop(queue);
             // The reader has ended: nobody holds the engine for long any more.
-            let copied = ops::apply(&mut self.term.lock(), op);
+            let copied = self.shared.apply(&mut self.term.lock(), op);
             self.report(copied);
             return;
         }
         if queue.is_empty() && !matches!(op, Op::Find(..)) {
             if let Some(mut engine) = self.term.try_lock_unfair() {
                 drop(queue);
-                let copied = ops::apply(&mut engine, op);
+                let copied = self.shared.apply(&mut engine, op);
                 drop(engine);
                 self.report(copied);
                 return;
@@ -638,19 +660,35 @@ impl Session {
     /// the piece of output it is parsing, and the next call after its
     /// [`SessionEvent::Wake`] gets that one, even from a busy engine.
     pub fn try_snapshot(&self, into: &mut Snapshot) -> bool {
-        self.snapshot_now(into, None)
+        self.snapshot_now(into, None, None)
     }
 
     /// Also collect engine damage for the window. Empty means a full rebuild,
     /// including when the reader supplied the snapshot while busy.
     pub fn try_snapshot_window(&self, into: &mut Snapshot, damage: &mut Vec<bool>) -> bool {
         damage.clear();
-        self.snapshot_now(into, Some(damage))
+        self.snapshot_now(into, Some(damage), None)
     }
 
-    fn snapshot_now(&self, into: &mut Snapshot, damage: Option<&mut Vec<bool>>) -> bool {
+    /// Take the next picture for a window, retaining undamaged rows.
+    pub fn update_window(&self, window: &mut WindowSnapshot) -> bool {
+        window.damage.clear();
+        self.snapshot_now(
+            &mut window.screen,
+            Some(&mut window.damage),
+            Some(&mut window.token),
+        )
+    }
+
+    fn snapshot_now(
+        &self,
+        into: &mut Snapshot,
+        damage: Option<&mut Vec<bool>>,
+        token: Option<&mut u64>,
+    ) -> bool {
         if let Some(mut engine) = self.term.try_lock_unfair() {
-            if let Some(damage) = damage {
+            let mut damage = damage;
+            if let Some(damage) = &mut damage {
                 let rows = engine.screen_lines();
                 if let alacritty_terminal::term::TermDamage::Partial(lines) = engine.damage() {
                     damage.resize(rows, false);
@@ -661,7 +699,26 @@ impl Session {
                 engine.reset_damage();
             }
             let palette = lock(&self.shared.palette);
-            snapshot::fill(&engine, &palette, into);
+            // Selection changes need not produce engine damage. Refresh all
+            // rows both while selected and once more when the selection ends.
+            // A token identifies the exact snapshot, even if its window
+            // has visited another session since the last draw.
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let (previous, next) = match token {
+                Some(token) if engine.selection.is_none() => {
+                    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+                    (std::mem::replace(token, next), next)
+                }
+                Some(token) => (std::mem::take(token), 0),
+                None => (0, 0),
+            };
+            let last = self.shared.last_window.swap(next, Ordering::Relaxed);
+            let reuse = if previous != 0 && last == previous {
+                damage.map_or(&[][..], |v| v.as_slice())
+            } else {
+                &[]
+            };
+            snapshot::fill_window(&engine, &palette, into, reuse);
             // This one is newer than what the reader left, or is about to be asked for.
             self.shared.asked.store(false, Ordering::Release);
             lock(&self.shared.left).fresh = false;
@@ -670,6 +727,10 @@ impl Session {
         let mut left = lock(&self.shared.left);
         if left.fresh {
             left.fresh = false;
+            self.shared.last_window.store(0, Ordering::Relaxed);
+            if let Some(token) = token {
+                *token = 0;
+            }
             std::mem::swap(&mut left.snapshot, into);
             return true;
         }
@@ -682,7 +743,9 @@ impl Session {
     /// Replaces the colors reported to programs that ask. Colors a program has set
     /// for itself stay as it set them.
     pub fn set_palette(&self, palette: Palette) {
-        *lock(&self.shared.palette) = palette;
+        let mut current = lock(&self.shared.palette);
+        *current = palette;
+        self.shared.last_window.store(0, Ordering::Relaxed);
     }
 
     /// Takes the captured output: the most recent bytes since the last call, as many
@@ -865,7 +928,7 @@ impl Reader {
             engine.set_options(engine_config(scrollback, cursor));
         }
         for op in waiting.ops {
-            if let Some(text) = ops::apply(engine, op) {
+            if let Some(text) = self.shared.apply(engine, op) {
                 self.sink.send(SessionEvent::Copied(text));
             }
         }
@@ -989,7 +1052,7 @@ impl Reader {
         {
             let term = Arc::clone(&self.term);
             let mut engine = term.lock();
-            self.parser.stop_sync(&mut Guard(&mut engine));
+            self.parser.stop_sync(&mut Guard::new(&mut engine));
             self.answer(&engine);
             self.attend(&mut engine);
         }
@@ -1440,14 +1503,14 @@ fn give<T: EventListener>(
 ) {
     let mut given = 0;
     for (at, event) in found {
-        parser.advance(&mut Guard(engine), &bytes[given..*at]);
+        guard::advance(parser, engine, &bytes[given..*at]);
         given = *at;
         match event {
             TapEvent::Withhold(until) => given = *until,
             event => reached(event),
         }
     }
-    parser.advance(&mut Guard(engine), &bytes[given..]);
+    guard::advance(parser, engine, &bytes[given..]);
 }
 
 /// An engine that has been given `bytes` as a session's reader gives a program's
@@ -1472,7 +1535,7 @@ fn replayed(
     OscTap::default().feed(bytes, &mut found);
     give(&mut parser, &mut engine, bytes, &found, |_| {});
     // What a synchronized update still holds would be shown when its time ran out.
-    parser.stop_sync(&mut Guard(&mut engine));
+    parser.stop_sync(&mut Guard::new(&mut engine));
     engine
 }
 

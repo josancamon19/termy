@@ -18,6 +18,7 @@ pub enum Action {
     NewTab,
     CloseTab,
     NextTab,
+    NextAttention,
     PreviousTab,
     /// The tab at this place, counted from 1 to 9.
     GoToTab(u8),
@@ -49,6 +50,7 @@ impl Action {
             "new_tab" => Action::NewTab,
             "close_tab" => Action::CloseTab,
             "next_tab" => Action::NextTab,
+            "next_attention" => Action::NextAttention,
             "previous_tab" => Action::PreviousTab,
             "copy" => Action::Copy,
             "paste" => Action::Paste,
@@ -77,6 +79,7 @@ impl Action {
             Action::NewTab => "new_tab",
             Action::CloseTab => "close_tab",
             Action::NextTab => "next_tab",
+            Action::NextAttention => "next_attention",
             Action::PreviousTab => "previous_tab",
             Action::GoToTab(tab) => return format!("go_to_tab_{tab}"),
             Action::Copy => "copy",
@@ -171,6 +174,7 @@ fn defaults() -> HashMap<(Mods, Key), Action> {
         ((CMD, Key::Char('w')), CloseTab),
         ((cmd_shift, Key::Char(']')), NextTab),
         ((CTRL, Key::Tab), NextTab),
+        ((cmd_shift, Key::Char('a')), NextAttention),
         ((cmd_shift, Key::Char('[')), PreviousTab),
         ((CTRL | SHIFT, Key::Tab), PreviousTab),
         ((CMD, Key::Char('c')), Copy),
@@ -249,6 +253,7 @@ mod tests {
             NewTab,
             CloseTab,
             NextTab,
+            NextAttention,
             PreviousTab,
             Copy,
             Paste,
@@ -278,6 +283,7 @@ mod tests {
             ("cmd+w", CloseTab),
             ("cmd+shift+]", NextTab),
             ("ctrl+tab", NextTab),
+            ("cmd+shift+a", NextAttention),
             ("cmd+shift+[", PreviousTab),
             ("ctrl+shift+tab", PreviousTab),
             ("cmd+c", Copy),
@@ -315,7 +321,7 @@ mod tests {
         }
         // And nothing else: these are the program's, or the system's.
         assert_eq!(bindings.len(), table.len() + 9);
-        assert_eq!(bindings.len(), 38);
+        assert_eq!(bindings.len(), 39);
         for shortcut in [
             "shift+enter",
             "enter",
@@ -335,7 +341,7 @@ mod tests {
     #[test]
     fn the_default_config_file_binds_nothing_more() {
         let config = config::parse(config::DEFAULT_CONFIG_TOML).unwrap();
-        assert_eq!(Bindings::new(&config.keys).unwrap().len(), 38);
+        assert_eq!(Bindings::new(&config.keys).unwrap().len(), defaults().len());
     }
 
     #[test]
@@ -355,11 +361,11 @@ mod tests {
         assert_eq!(get(&bindings, "cmd+shift+k"), Some(&Action::Clear));
         // A shortcut that sends nothing swallows the key.
         assert_eq!(get(&bindings, "alt+left"), Some(&send(b"")));
-        assert_eq!(bindings.len(), 38 + 2 - 1);
+        assert_eq!(bindings.len(), defaults().len() + 2 - 1);
 
         // Removing what is not there is not a mistake.
         let bindings = with(&[("cmd+shift+y", named("none"))]).unwrap();
-        assert_eq!(bindings.len(), 38);
+        assert_eq!(bindings.len(), defaults().len());
         assert!(!bindings.is_empty());
     }
 

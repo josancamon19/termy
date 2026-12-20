@@ -560,6 +560,18 @@ fn system_locale_identifier() -> Option<String> {
 /// keeps asking and never reads would otherwise fill memory with its answers.
 pub const MAX_PENDING_ANSWERS: usize = 1024 * 1024;
 
+/// Keep the PTY threads that deliver interactive input and output in the
+/// same user-initiated class even when the UI is coalescing redraws.
+pub(crate) fn interactive_io() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
+    }
+    // SAFETY: Darwin sys/qos.h defines USER_INITIATED as 0x19. This only
+    // requests the default priority in that class for the calling thread.
+    // A denied request leaves the thread on the inherited schedule.
+    unsafe { pthread_set_qos_class_self_np(0x19, 0) };
+}
+
 /// Queues bytes for the program's input. Cheap to clone; every clone feeds the same queue.
 ///
 /// Writing happens on a dedicated thread, so a program that has stopped reading can
@@ -597,6 +609,7 @@ impl PtyWriter {
         let spawned = thread::Builder::new()
             .name("termy-writer".into())
             .spawn(move || {
+                interactive_io();
                 for Queued { bytes, answer } in pending {
                     let result = write_all(master.as_fd(), &bytes);
                     if answer {

@@ -74,9 +74,22 @@ struct Inner {
     mail: Mail,
     /// The owner was woken for this mail and has not taken it yet.
     woken: bool,
+    deferred: bool,
 }
 
 impl Mailbox {
+    /// A frame already scheduled by the UI will read the latest screen.
+    /// No need to wake the event loop on every read until then. The UI
+    /// re-arms this *before* trying the engine so no update can be lost.
+    pub fn defer_redraw(&self, pending: bool) {
+        lock(&self.inner).deferred = pending;
+    }
+
+    /// Deliver a completed lookup even if the tab is covered.
+    pub fn lookup_ready(&self) {
+        self.post(SessionEvent::Wake, false);
+    }
+
     /// `wake` tells the owner to come and take its mail. It is called from the
     /// session's threads, once for all that comes in until the mail is taken; it
     /// must return at once.
@@ -93,17 +106,24 @@ impl Mailbox {
         inner.woken = false;
         mem::take(&mut inner.mail)
     }
-}
 
-impl EventSink for Mailbox {
-    fn send(&self, event: SessionEvent) {
+    fn post(&self, event: SessionEvent, defer_redraw: bool) {
         let mut inner = lock(&self.inner);
+        if defer_redraw && inner.deferred && matches!(event, SessionEvent::Wake) {
+            return;
+        }
         if !inner.mail.fold(event) || mem::replace(&mut inner.woken, true) {
             return;
         }
         // Not under the lock: the owner may take its mail from inside the wake.
         drop(inner);
         (self.wake)();
+    }
+}
+
+impl EventSink for Mailbox {
+    fn send(&self, event: SessionEvent) {
+        self.post(event, true);
     }
 }
 
@@ -123,6 +143,41 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         (Arc::new(mailbox), wakes)
+    }
+
+    #[test]
+    fn lookup_repaints_links_even_when_pty_redraws_are_deferred() {
+        let (mailbox, wakes) = counted();
+        mailbox.defer_redraw(true);
+        mailbox.lookup_ready();
+        mailbox.lookup_ready();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(mailbox.take().redraw);
+        mailbox.send(SessionEvent::Wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_scheduled_frame_covers_floods_but_not_attention_or_exit() {
+        let (mailbox, wakes) = counted();
+        mailbox.send(SessionEvent::Wake);
+        assert!(mailbox.take().redraw);
+        mailbox.defer_redraw(true);
+        for _ in 0..10_000 {
+            mailbox.send(SessionEvent::Wake);
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        mailbox.send(SessionEvent::Bell);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert!(mailbox.take().bell);
+        mailbox.send(SessionEvent::Wake);
+        mailbox.send(SessionEvent::Exited(42));
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(mailbox.take().exited, Some(42));
+        mailbox.defer_redraw(false);
+        mailbox.send(SessionEvent::Wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+        assert!(mailbox.take().redraw);
     }
 
     #[test]

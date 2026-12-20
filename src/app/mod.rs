@@ -907,6 +907,20 @@ impl App {
                 self.open_tab(event_loop, place)?;
             }
             Action::NextTab => self.step(id, 1),
+            Action::NextAttention => {
+                // Include other windows, in stable creation order. The regular
+                // focus event clears the marker once the tab actually gets focus.
+                let tabs = self.tabs.keys();
+                if let Some(i) = tabs.iter().position(|&key| key == id) {
+                    if let Some(&next) = tabs[i + 1..]
+                        .iter()
+                        .chain(&tabs[..i])
+                        .find(|key| self.tabs.get(key).is_some_and(|open| open.tab.marked()))
+                    {
+                        self.select(next);
+                    }
+                }
+            }
             Action::PreviousTab => self.step(id, -1),
             Action::GoToTab(nth) => self.go_to(id, nth),
             action => return Err(format!("\"{}\" is not done here", action.name())),

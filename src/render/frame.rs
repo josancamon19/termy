@@ -121,7 +121,14 @@ pub(super) fn build_rows(
     mut cached: Option<(&mut Rows, &[bool])>,
 ) {
     if let Some((rows, _)) = &mut cached {
-        let key = Some((*look, snapshot.background, snapshot.cols));
+        // Blink and focus change the separately drawn cursor. A focused
+        // block cursor already bypasses the cache for the row it covers.
+        let text_look = Look {
+            cursor_shown: false,
+            focused: false,
+            ..*look
+        };
+        let key = Some((text_look, snapshot.background, snapshot.cols));
         if rows.key != key {
             rows.lines.clear();
             rows.key = key;
@@ -677,6 +684,38 @@ mod tests {
             row < full * 0.9 && full < 4.,
             "full {full} ms, one row {row} ms"
         );
+    }
+
+    #[test]
+    fn blink_and_focus_reuse_text_outside_the_cursor_row() {
+        let mut snap = screen(30, 15);
+        for cell in &mut snap.cells {
+            cell.c = 'a';
+        }
+        snap.cursor = cursor(2, 8, CursorStyle::Block);
+        let (mut rows, mut frame) = (Rows::default(), Frame::default());
+        let mut look = look();
+        let mut damage = [false; 15];
+        damage[2] = true;
+        for (step, (visible, focused)) in [(true, true), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            look.cursor_shown = visible;
+            look.focused = focused;
+            let mut glyphs = Fake::default();
+            build_rows(
+                &snap,
+                &look,
+                &mut glyphs,
+                &mut frame,
+                Some((&mut rows, &damage)),
+            );
+            assert_eq!(frame, built(&snap, &look).0);
+            if step != 0 {
+                assert_eq!(glyphs.asked.len(), snap.cols, "step {step}");
+            }
+        }
     }
 
     #[test]

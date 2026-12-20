@@ -11,6 +11,7 @@ use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::vte::ansi::Processor;
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
@@ -23,7 +24,134 @@ use super::snapshot::MAX_CLUSTER;
 
 /// The engine, as the parser is to see it: give the parser this in the engine's
 /// place, every time.
-pub(super) struct Guard<'a, T: EventListener>(pub &'a mut Term<T>);
+pub(super) struct Guard<'a, T: EventListener> {
+    term: &'a mut Term<T>,
+    run: [u8; 128],
+    len: usize,
+}
+
+impl<'a, T: EventListener> Guard<'a, T> {
+    pub(super) fn new(term: &'a mut Term<T>) -> Self {
+        Self {
+            term,
+            run: [0; 128],
+            len: 0,
+        }
+    }
+
+    // VTE owns UTF-8, REP and synchronization.
+    // Batch only consecutive printable callbacks with the same attributes.
+    // Flush before every other operation and before returning the engine.
+    #[inline]
+    fn flush(&mut self) {
+        if self.len != 0 {
+            let n = std::mem::take(&mut self.len);
+            overwrite(self.term, &self.run[..n]);
+        }
+    }
+}
+
+impl<T: EventListener> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Fast path for a large plain-text read. The tap has already seen the
+/// whole block. Ask VTE to process the first printable byte: it may still
+/// be inside a sequence split across reads. In pinned VTE 0.15 the only
+/// callbacks that can deliver an ASCII character are print and completed
+/// REP, both of which leave the parser in Ground. Give it the final character
+/// as well so a subsequent REP sees the right predecessor.
+pub(super) fn advance<T: EventListener>(parser: &mut Processor, term: &mut Term<T>, bytes: &[u8]) {
+    if bytes.len() < 512
+        || !(b' '..=b'~').contains(&bytes[0])
+        || parser.sync_timeout().sync_timeout().is_some()
+        || memchr::memchr(0x1b, bytes).is_some()
+        || !plain(bytes)
+    {
+        parser.advance(&mut Guard::new(term), bytes);
+        return;
+    }
+    let printed = {
+        let mut handler = Guard::new(term);
+        parser.advance(&mut handler, &bytes[..1]);
+        handler.len > 0
+    };
+    if !printed {
+        parser.advance(&mut Guard::new(term), &bytes[1..]);
+        return;
+    }
+    let last = bytes.iter().rposition(|&b| b >= b' ').unwrap().max(1);
+    let body = &bytes[1..last];
+    let mut start = 0;
+    for i in memchr::memchr2_iter(b'\r', b'\n', body) {
+        overwrite(term, &body[start..i]);
+        if body[i] == b'\r' {
+            term.carriage_return();
+        } else {
+            term.linefeed();
+        }
+        start = i + 1;
+    }
+    overwrite(term, &body[start..]);
+    parser.advance(&mut Guard::new(term), &bytes[last..]);
+}
+
+/// Reduction lets LLVM vectorize the byte classification on Apple silicon.
+#[inline]
+fn plain(bytes: &[u8]) -> bool {
+    bytes.iter().fold(true, |ok, &b| {
+        ok & ((b' '..=b'~').contains(&b) | (b == b'\r') | (b == b'\n'))
+    })
+}
+
+fn overwrite<T: EventListener>(term: &mut Term<T>, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let grid = term.grid();
+        let cursor = &grid.cursor;
+        let point = cursor.point;
+        // Leave wrap, insert, active character sets, extra attributes and
+        // cleanup of wide characters to the engine.
+        if !cursor.input_needs_wrap
+            && cursor.charsets == Default::default()
+            && cursor.template.extra.is_none()
+            && !term.mode().contains(TermMode::INSERT)
+        {
+            let n = bytes
+                .len()
+                .min(grid.columns().saturating_sub(point.column.0 + 1));
+            let (fg, bg, flags) = (
+                cursor.template.fg,
+                cursor.template.bg,
+                cursor.template.flags,
+            );
+            let grid = term.grid_mut();
+            let row = &mut grid[point.line][point.column..point.column + n];
+            let mut written = 0;
+            for (cell, &byte) in row.iter_mut().zip(bytes) {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
+                {
+                    break;
+                }
+                cell.c = byte as char;
+                cell.fg = fg;
+                cell.bg = bg;
+                cell.flags = flags;
+                cell.extra = None;
+                written += 1;
+            }
+            grid.cursor.point.column += written;
+            bytes = &bytes[written..];
+        }
+        if let Some((&c, rest)) = bytes.split_first() {
+            term.input(c as char);
+            bytes = rest;
+        }
+    }
+}
 
 impl<T: EventListener> Guard<'_, T> {
     /// Whether the cell that a character without a width would be added to has all
@@ -31,7 +159,7 @@ impl<T: EventListener> Guard<'_, T> {
     /// before the cursor, or the one under it when the line is full, and the first
     /// half of a wide character rather than its second.
     fn full(&self) -> bool {
-        let grid = self.0.grid();
+        let grid = self.term.grid();
         let cursor = &grid.cursor;
         let line = cursor.point.line;
         let mut column = cursor.point.column;
@@ -60,7 +188,8 @@ macro_rules! hand_on {
         $(
             #[inline]
             fn $name(&mut self, $($arg: $kind),*) {
-                Handler::$name(&mut *self.0, $($arg),*)
+                self.flush();
+                Handler::$name(&mut *self.term, $($arg),*)
             }
         )*
     };
@@ -72,39 +201,19 @@ macro_rules! hand_on {
 impl<T: EventListener> Handler for Guard<'_, T> {
     #[inline]
     fn input(&mut self, c: char) {
-        // The parser still consumes every byte, including REP and partial
-        // sequences. Only specialize a one-cell overwrite in the middle of
-        // a row. Let Term handle charset mapping, wrap, insert, wide-cell
-        // cleanup and decoration metadata.
-        if (' '..='~').contains(&c) && !self.0.mode().contains(TermMode::INSERT) {
-            let grid = self.0.grid_mut();
-            let cursor = &grid.cursor;
-            if !cursor.input_needs_wrap
-                && cursor.point.column.0 + 1 < grid.columns()
-                && cursor.charsets == Default::default()
-                && cursor.template.extra.is_none()
-            {
-                let template = &cursor.template;
-                let (fg, bg, flags) = (template.fg, template.bg, template.flags);
-                let cell = grid.cursor_cell();
-                if !cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
-                {
-                    cell.c = c;
-                    cell.fg = fg;
-                    cell.bg = bg;
-                    cell.flags = flags;
-                    cell.extra = None;
-                    grid.cursor.point.column += 1;
-                    return;
-                }
+        if (' '..='~').contains(&c) {
+            if self.len == self.run.len() {
+                self.flush();
             }
+            self.run[self.len] = c as u8;
+            self.len += 1;
+            return;
         }
+        self.flush();
         if without_width(c) && self.full() {
             return;
         }
-        self.0.input(c);
+        self.term.input(c);
     }
 
     hand_on! {
@@ -188,7 +297,6 @@ mod tests {
     use alacritty_terminal::event::{Event, VoidListener};
     use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::index::{Column, Line};
-    use alacritty_terminal::vte::ansi::Processor;
 
     use alacritty_terminal::term::Osc52;
 
@@ -215,7 +323,7 @@ mod tests {
     fn guarded(text: &str) -> Term<VoidListener> {
         let mut engine = engine(10, 4, VoidListener);
         let mut parser: Processor = Processor::new();
-        parser.advance(&mut Guard(&mut engine), text.as_bytes());
+        parser.advance(&mut Guard::new(&mut engine), text.as_bytes());
         engine
     }
 
@@ -417,7 +525,7 @@ mod tests {
             parsers.0.advance(&mut bare, output.as_bytes());
             parsers
                 .1
-                .advance(&mut Guard(&mut guarded), output.as_bytes());
+                .advance(&mut Guard::new(&mut guarded), output.as_bytes());
             let (bare, guarded) = (state(&bare, &heard), state(&guarded, &heard_guarded));
             assert!(
                 bare == guarded,
@@ -471,7 +579,7 @@ mod tests {
                 (Processor::new(), Processor::new());
             for (index, byte) in output.as_bytes().chunks(1).enumerate() {
                 parser.advance(&mut reference, byte);
-                other.advance(&mut Guard(&mut guarded), byte);
+                other.advance(&mut Guard::new(&mut guarded), byte);
                 assert_eq!(
                     reference.grid().cursor,
                     guarded.grid().cursor,
@@ -480,6 +588,123 @@ mod tests {
                 assert_eq!(state(&reference, &a), state(&guarded, &b), "byte {index}");
             }
         }
+    }
+
+    #[test]
+    fn ascii_runs_keep_attributes_wrap_and_control_order_across_reads() {
+        let repeated = "abcdef0123456789".repeat(35);
+        let output = format!(
+            "\x1b[31m{repeated}\x1b[0m\r\n界界\x1b[1Goverwrite\x1b[4b\x1b[6n\
+            \r\n\x1b[4hinsert\x1b[4l\x1b[?7l{repeated}\x1b[?7h\
+            \x1b[H\x1b]8;id=X;https://a.test\x07link\x1b]8;;\x07\x1b[1Gplain\
+            \x1b(0qqqq\x1b(B\x1b[?2026h{repeated}\x1b[?2026le\u{301}end"
+        );
+        for chunk in [1, 31, 127, 128, 129, 4096] {
+            let (a, b) = (Heard::default(), Heard::default());
+            let mut reference = engine(170, 6, a.clone());
+            let mut guarded = engine(170, 6, b.clone());
+            let (mut parser, mut other): (Processor, Processor) =
+                (Processor::new(), Processor::new());
+            for bytes in output.as_bytes().chunks(chunk) {
+                parser.advance(&mut reference, bytes);
+                other.advance(&mut Guard::new(&mut guarded), bytes);
+                assert_eq!(reference.grid().cursor, guarded.grid().cursor);
+                assert_eq!(reference.history_size(), guarded.history_size());
+                for index in -(reference.history_size() as i32)..6 {
+                    assert_eq!(
+                        reference.grid()[Line(index)],
+                        guarded.grid()[Line(index)],
+                        "chunk {chunk}"
+                    );
+                }
+                assert_eq!(*a.0.lock().unwrap(), *b.0.lock().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn plain_blocks_preserve_split_parser_state_and_the_last_printed_character() {
+        let mixed = "abcXYZ 0123456789".repeat(80);
+        for (before, after) in [
+            ("", "\x1b[3b"),
+            ("\x1b]0;middle", "\x07done"),
+            ("\x1bPq", "\x1b\\done"),
+            ("\x1b[12", "\x1b[6n"),
+            ("q\x1b[3", "\x1b[2b"),
+            ("\x1b[?2026h", "\x1b[?2026l"),
+            ("\x1b[4h", "\x1b[4l"),
+            ("\x1b(0", "\x1b(B"),
+            ("界e\u{301}\x1b[H", "\x1b[6n"),
+            ("\x1b[?7l", "\x1b[?7h"),
+            ("\x1b]8;id=f;https://a.test\x07", "\x1b]8;;\x07"),
+        ] {
+            let (a, b) = (Heard::default(), Heard::default());
+            let mut reference = engine(80, 24, a.clone());
+            let mut actual = engine(80, 24, b.clone());
+            let (mut parser, mut other): (Processor, Processor) =
+                (Processor::new(), Processor::new());
+            let body = format!("b{mixed}\r\nline\r{mixed}\n\nq\r\n");
+            let ctrl = format!("{mixed}\t{mixed}\x07");
+            for bytes in [
+                before.as_bytes(),
+                body.as_bytes(),
+                after.as_bytes(),
+                ctrl.as_bytes(),
+                b"\xf0\x9f",
+                mixed.as_bytes(),
+                b"\x1b[2b",
+            ] {
+                parser.advance(&mut reference, bytes);
+                advance(&mut other, &mut actual, bytes);
+                assert_eq!(reference.grid().cursor, actual.grid().cursor, "{before:?}");
+                assert_eq!(reference.history_size(), actual.history_size());
+                for index in -(reference.history_size() as i32)..24 {
+                    assert_eq!(
+                        reference.grid()[Line(index)],
+                        actual.grid()[Line(index)],
+                        "{before:?}"
+                    );
+                }
+                assert_eq!(*a.0.lock().unwrap(), *b.0.lock().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release parser throughput independent of PTY backpressure"]
+    fn parser_latency() {
+        use std::time::Instant;
+        let bytes = ("0123456789".repeat(6) + "\r\n").repeat(16384);
+        let (mut regular, mut bulk) = (Vec::new(), Vec::new());
+        for i in 0..14 {
+            for first in [true, false] {
+                let fast = first == (i % 2 == 0);
+                let mut term = engine(80, 24, VoidListener);
+                let mut parser: Processor = Processor::new();
+                let start = Instant::now();
+                for block in bytes.as_bytes().chunks(16384) {
+                    if fast {
+                        advance(&mut parser, &mut term, block);
+                    } else {
+                        parser.advance(&mut Guard::new(&mut term), block);
+                    }
+                }
+                let elapsed = start.elapsed();
+                assert_eq!(term.grid().cursor.point.column, Column(0));
+                assert_eq!(term.grid().cursor.point.line, Line(23));
+                assert_eq!(cell(&term, 22, 59), "9");
+                if i > 0 {
+                    let samples = if fast { &mut bulk } else { &mut regular };
+                    samples.push(elapsed.as_secs_f64() * 1000.);
+                }
+            }
+        }
+        let normal = crate::perf::report("VTE 16384 lines", &regular);
+        let median = crate::perf::report("Parser 16384 lines", &bulk);
+        assert!(
+            median < normal * 0.9 && median < 30.,
+            "parser {median} vs {normal} ms"
+        );
     }
 
     #[test]

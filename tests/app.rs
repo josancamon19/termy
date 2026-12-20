@@ -1447,6 +1447,30 @@ fn status_reports_mark_when_blocked_done_or_failed() {
 }
 
 #[test]
+fn next_attention_cycles_marked_tabs_and_skips_quiet_ones() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.act("new_tab");
+    app.act("new_tab");
+    for tab in [1, 3] {
+        app.ok(&Request::Select { tab });
+        app.wait(PROMPT);
+        app.ok(&Request::Send {
+            text: "printf '\\a'\n".into(),
+        });
+        wait_for_tabs(&app, |a| tab_of(a, tab).1);
+    }
+    app.ok(&Request::Select { tab: 1 });
+    app.act("next_attention");
+    assert_eq!(app.current(), 3);
+    app.ok(&Request::Focus { focused: true });
+    app.act("next_attention");
+    assert_eq!(app.current(), 1);
+    app.ok(&Request::Focus { focused: true });
+    app.act("next_attention");
+    assert_eq!(app.current(), 1);
+}
+
+#[test]
 fn noise_marks_once_and_the_badge_counts_tabs() {
     let ring = r#"i=0; while [ $i -lt 10000 ]; do printf '\a'; i=$((i+1)); done; echo rung"#;
     let app = App::start(Some(SHELL), &["/bin/sh"]);
@@ -1893,7 +1917,11 @@ fn streaming_output_preserves_each_key_and_its_echo() {
 fn streaming_key_latency() {
     let times = streaming_keys(100);
     let median = perf::report("Streaming echo incl socket", &times);
-    assert!(median < 40., "slow input under load: {median} ms");
+    assert!(median < 25., "slow input under load: {median} ms");
+    assert!(
+        times.iter().filter(|&&t| t > 60.).count() <= 5,
+        "streaming p95 exceeded 60 ms"
+    );
     assert!(
         times.iter().filter(|&&t| t > 100.).count() <= 1,
         "repeated stalls over 100 ms"

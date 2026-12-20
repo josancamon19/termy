@@ -22,8 +22,8 @@ use termy::render::{Geometry, Image, Renderer, View};
 use termy::session::palette::Palette;
 use termy::session::snapshot::{Cell, CellFlags, Underline};
 use termy::session::{
-    EventSink, Find, Mailbox, ProgramState, ProgramStatus, Scroll, SelectionKind, Session,
-    SessionEvent, Side, Snapshot, ViewPoint,
+    Find, Mailbox, ProgramState, ProgramStatus, Scroll, SelectionKind, Session, Side, Snapshot,
+    ViewPoint,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -138,8 +138,7 @@ pub struct Tab {
     config: Rc<Config>,
     layer: Layer,
     /// The screen as it was last drawn.
-    snapshot: Snapshot,
-    damage: Vec<bool>,
+    retained: termy::session::WindowSnapshot,
     /// The drawing area in pixels, and the pixels a point of its display.
     size: (u32, u32),
     scale: f64,
@@ -149,6 +148,8 @@ pub struct Tab {
     /// There is something to draw that is not drawn yet.
     wanted: bool,
     refresh: Duration,
+    /// Permit one low-latency redraw after typing, even during a flood.
+    input_pending: bool,
     /// When the last frame was drawn.
     last: Option<Instant>,
     frames: u64,
@@ -242,8 +243,7 @@ impl Tab {
             bindings,
             config,
             layer,
-            snapshot: Snapshot::default(),
-            damage: Vec::new(),
+            retained: termy::session::WindowSnapshot::default(),
             size,
             scale,
             font_size,
@@ -251,6 +251,7 @@ impl Tab {
             shown: true,
             wanted: true,
             refresh: REFRESH,
+            input_pending: false,
             last: None,
             frames: 0,
             #[cfg(feature = "automation")]
@@ -355,33 +356,43 @@ impl Tab {
         }
     }
 
-    /// Draws a frame if there is something new and it is time: at most one each
-    /// refresh interval. Never waits for the session.
+    /// Draw at the display rate while streaming. A key gets one earlier
+    /// opportunity, bounded to avoid a busy loop under key repeat.
     pub fn frame(&mut self, now: Instant) -> Frame {
-        if !self.wanted || !self.shown || self.size.0 == 0 || self.size.1 == 0 {
+        if !self.wanted {
             return Frame::Nothing;
         }
-        if let Some(next) = self.last.map(|last| last + self.refresh) {
+        if !self.shown || self.size.0 == 0 || self.size.1 == 0 {
+            self.mailbox.defer_redraw(true);
+            return Frame::Nothing;
+        }
+        let spacing = if self.input_pending {
+            self.refresh.min(Duration::from_millis(4))
+        } else {
+            self.refresh
+        };
+        if let Some(next) = self.last.map(|last| last + spacing) {
             if now < next {
+                self.mailbox.defer_redraw(true);
                 return Frame::NotBefore(next);
             }
         }
-        if !self
-            .session
-            .try_snapshot_window(&mut self.snapshot, &mut self.damage)
-        {
-            // The session hands its screen over after the output it is parsing, and
-            // says so: the frame is drawn then.
-            self.wanted = false;
-            return Frame::Nothing;
-        }
-        self.rehover();
+        // Acquire first. If Metal blocks, take the newest screen after the
+        // wait so output that arrived meanwhile can make this presentation.
         // None to be had: the system is behind. The frame comes a little later.
         let asked = Instant::now();
         let Some(drawable) = self.layer.next() else {
             return Frame::NotBefore(now + self.refresh);
         };
         let waited = asked.elapsed();
+        self.mailbox.defer_redraw(false);
+        if !self.session.update_window(&mut self.retained) {
+            // The session hands its screen over after the output it is parsing, and
+            // says so: the frame is drawn then.
+            self.wanted = false;
+            return Frame::Nothing;
+        }
+        self.rehover();
         let view = self.view();
         let shared = Rc::clone(&self.renderer);
         let mut renderer = shared.borrow_mut();
@@ -401,10 +412,11 @@ impl Tab {
         if trace::keys() && !renderer.unfinished() {
             self.submitted_row.clear();
             self.submitted_row.extend(
-                self.snapshot
+                self.retained
+                    .screen
                     .cells
                     .iter()
-                    .take(self.snapshot.cols)
+                    .take(self.retained.screen.cols)
                     .map(|cell| cell.c),
             );
         }
@@ -415,12 +427,17 @@ impl Tab {
             .filter(|_| !renderer.unfinished())
         {
             text.clear();
-            for line in self.snapshot.cells.chunks(self.snapshot.cols.max(1)) {
+            for line in self
+                .retained
+                .screen
+                .cells
+                .chunks(self.retained.screen.cols.max(1))
+            {
                 for cell in line {
                     if cell.flags.contains(CellFlags::WIDE_SPACER) {
                         continue;
                     }
-                    if let Some(cluster) = self.snapshot.cluster(cell) {
+                    if let Some(cluster) = self.retained.screen.cluster(cell) {
                         text.push_str(cluster);
                     } else {
                         text.push(cell.c);
@@ -439,7 +456,16 @@ impl Tab {
         let unfinished = renderer.unfinished();
         drop(renderer);
         self.wanted = unfinished;
-        self.last = Some(now);
+        self.input_pending = false;
+        // A late drawable means the compositor is still consuming the
+        // previous frame. Do not immediately block the event loop again.
+        self.last = Some(
+            if self.last.is_some() && waited > Duration::from_millis(1) {
+                now + waited
+            } else {
+                now
+            },
+        );
         self.frames += 1;
         Frame::Drawn
     }
@@ -533,7 +559,13 @@ impl Tab {
     /// the keyboard; a frame for each change and none between. When to call again:
     /// `None` while the cursor does not blink.
     pub fn blink(&mut self, now: Instant) -> Option<Instant> {
-        let blinks = self.focused && self.snapshot.cursor.is_some_and(|cursor| cursor.blinking);
+        let blinks = self.shown
+            && self.focused
+            && self
+                .retained
+                .screen
+                .cursor
+                .is_some_and(|cursor| cursor.blinking);
         if !blinks {
             if !self.cursor_on {
                 self.cursor_on = true;
@@ -658,9 +690,10 @@ impl Tab {
     /// Writes what was typed, and goes back to the bottom to show what it does. A
     /// blinking cursor shows, and starts over.
     fn type_in(&mut self, bytes: Vec<u8>) {
+        self.input_pending = true;
         self.session.write(bytes);
         self.session.scroll(Scroll::Bottom);
-        if self.snapshot.scrolled_back > 0 || !self.cursor_on {
+        if self.retained.screen.scrolled_back > 0 || !self.cursor_on {
             self.wanted = true;
         }
         self.cursor_on = true;
@@ -946,14 +979,14 @@ impl Tab {
     /// The screen as the window shows it: the snapshot, with what is being composed
     /// over it.
     fn shown(&mut self) -> Shown<'_> {
-        let screen = &mut self.snapshot;
+        let screen = &mut self.retained.screen;
         let mut shown = Shown {
             original_cursor: screen.cursor,
             original_rows: screen.rows,
             original_cells: screen.cells.len(),
             original_wrapped: screen.wrapped.len(),
             screen,
-            damage: &self.damage,
+            damage: &self.retained.damage,
             undo: Vec::new(),
         };
         if let Some(hovered) = &self.hovered {
@@ -1022,7 +1055,7 @@ impl Tab {
 impl Tab {
     /// A picture of what the window shows now, all of it drawn.
     pub fn picture(&mut self) -> Result<Image, String> {
-        if self.session.try_snapshot(&mut self.snapshot) {
+        if self.session.try_snapshot(&mut self.retained.screen) {
             // Newer than what the window shows, which then shows it too.
             self.wanted = true;
             self.rehover();
@@ -1119,7 +1152,7 @@ impl Tab {
     }
 
     fn candidate(&self, at: ViewPoint) -> Option<Hovered> {
-        let screen = &self.snapshot;
+        let screen = &self.retained.screen;
         if at.row >= screen.rows || at.col >= screen.cols {
             return None;
         }
@@ -1177,7 +1210,7 @@ impl Tab {
         let (tx, mailbox, reply) = (self.answers.0.clone(), self.mailbox.clone(), key.clone());
         if self.checker.inspect(path, directory, move |exists| {
             if tx.send((reply, exists)).is_ok() {
-                mailbox.send(SessionEvent::Wake);
+                mailbox.lookup_ready();
             }
         }) {
             known.insert(key, None);
@@ -1290,7 +1323,7 @@ impl Tab {
 
     /// How many lines the view is scrolled back, as last drawn.
     pub fn scrolled_back(&self) -> usize {
-        self.snapshot.scrolled_back
+        self.retained.screen.scrolled_back
     }
 }
 
@@ -1581,6 +1614,26 @@ mod tests {
         assert_eq!(rig.tab.frame(now), Frame::Drawn);
         assert_eq!(rig.tab.frame(now + Duration::from_secs(1)), Frame::Nothing);
         assert_eq!(rig.tab.frames(), 1);
+    }
+
+    #[test]
+    fn typed_echo_can_use_an_earlier_frame_during_a_stream() {
+        let mut rig = rig("exec cat", SIZE);
+        rig.tab.set_refresh(ms(20));
+        rig.type_in("stream");
+        rig.shows("stream");
+        let now = Instant::now();
+        assert_eq!(rig.tab.frame(now), Frame::Drawn);
+        rig.type_in("ing");
+        rig.shows("streaming");
+        assert_eq!(rig.tab.frame(now + ms(1)), Frame::NotBefore(now + ms(20)));
+        rig.tab.type_in(b"!".to_vec());
+        rig.shows("streaming!");
+        assert_eq!(rig.tab.frame(now + ms(6)), Frame::Drawn);
+        rig.type_in("more");
+        rig.shows("!more");
+        let last = rig.tab.last.unwrap();
+        assert_eq!(rig.tab.frame(now + ms(7)), Frame::NotBefore(last + ms(20)));
     }
 
     #[test]
@@ -1975,16 +2028,16 @@ mod tests {
         rig.tab.picture().unwrap();
         hover_over(&mut rig, 3, true);
         rig.tab.composing("日本");
-        let original = rig.tab.snapshot.clone();
-        rig.tab.snapshot.cells.reserve(original.cols);
-        let storage = rig.tab.snapshot.cells.as_ptr();
+        let original = rig.tab.retained.screen.clone();
+        rig.tab.retained.screen.cells.reserve(original.cols);
+        let storage = rig.tab.retained.screen.cells.as_ptr();
         let shown = rig.tab.shown();
         assert_eq!(shown.cell(0, 0).c, '日');
         assert_eq!(shown.rows, original.rows + 1);
         assert_eq!(shown.cell(0, 9).underline, Underline::Single);
         assert_eq!(shown.cells.as_ptr(), storage);
         drop(shown);
-        assert_eq!(original, rig.tab.snapshot);
+        assert_eq!(original, rig.tab.retained.screen);
     }
 
     #[test]
