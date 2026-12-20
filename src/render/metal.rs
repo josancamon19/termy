@@ -53,6 +53,38 @@ unsafe impl Instance for Rect {}
 unsafe impl Instance for Quad {}
 const _: () = assert!(size_of::<Rect>() == 12 && size_of::<Quad>() == 20);
 
+#[cfg(termy_metallib)]
+fn compiled_library(device: &Device) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::NSError;
+    unsafe extern "C" {
+        fn dispatch_data_create(
+            bytes: *const u8,
+            len: usize,
+            queue: *mut c_void,
+            destructor: *mut c_void,
+        ) -> *mut AnyObject;
+        fn dispatch_release(data: *mut AnyObject);
+    }
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/termy.metallib"));
+    // SAFETY: the default destructor copies the provided bytes. Metal expects
+    // a dispatch_data_t, an Objective-C object on macOS. Release our reference
+    // after this synchronous call, including on library loading errors.
+    unsafe {
+        let data = dispatch_data_create(
+            bytes.as_ptr(),
+            bytes.len(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let data = NonNull::new(data).ok_or("cannot allocate shader data")?;
+        let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
+            objc2::msg_send_id![device, newLibraryWithData: data.as_ref(), error: _];
+        dispatch_release(data.as_ptr());
+        library.map_err(|e| e.localizedDescription().to_string())
+    }
+}
+
 /// A picture read back from the GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
@@ -118,6 +150,12 @@ impl Atlas {
     }
 }
 
+#[derive(Default)]
+struct InFlight {
+    lists: [Option<Retained<Buffer>>; 3],
+    commands: Option<Retained<CommandBuffer>>,
+}
+
 /// What draws frames with this Mac's GPU. It is used from one thread at a time.
 pub struct Gpu {
     device: Retained<Device>,
@@ -131,13 +169,20 @@ pub struct Gpu {
     lists: [Option<Retained<Buffer>>; 3],
     /// The commands that read the lists and the atlases as they are now.
     last: Option<Retained<CommandBuffer>>,
+    /// Two older submissions can still be reading their own lists.
+    pending: [InFlight; 2],
+    next: usize,
 }
 
 impl Gpu {
     /// `Err` says in a sentence why nothing can be drawn: the Mac has no GPU for
     /// Metal, or the shaders are not right.
     pub fn new() -> Result<Gpu, String> {
-        Gpu::with_shaders(include_str!("shaders.metal"))
+        #[cfg(termy_metallib)]
+        if let Ok(gpu) = Self::with_shaders("") {
+            return Ok(gpu);
+        }
+        Self::with_shaders(include_str!("shaders.metal"))
     }
 
     fn with_shaders(source: &str) -> Result<Gpu, String> {
@@ -149,12 +194,18 @@ impl Gpu {
             let queue = device
                 .newCommandQueue()
                 .ok_or("the GPU takes no commands")?;
-            let library = device
-                .newLibraryWithSource_options_error(&NSString::from_str(source), None)
-                .map_err(|error| {
-                    let why = error.localizedDescription();
-                    format!("the shaders do not compile: {why}")
-                })?;
+            let library = match source {
+                #[cfg(termy_metallib)]
+                "" => compiled_library(&device)?,
+                _ => device
+                    .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+                    .map_err(|error| {
+                        format!(
+                            "the shaders do not compile: {}",
+                            error.localizedDescription()
+                        )
+                    })?,
+            };
             let pipeline = |vertex: &str, fragment: &str| -> Result<Retained<Pipeline>, String> {
                 let function = |name: &str| {
                     library
@@ -196,6 +247,8 @@ impl Gpu {
                 atlases,
                 lists: [None, None, None],
                 last: None,
+                pending: Default::default(),
+                next: 0,
             })
         })
     }
@@ -258,8 +311,15 @@ impl Gpu {
             return None;
         }
         autoreleasepool(|_| {
-            // The frame before this one is drawn from the lists as they were.
-            self.settle();
+            // Rotate only the instance buffers. A shared atlas write still
+            // waits for all outstanding reads, including older submissions.
+            if self.last.is_some() {
+                let slot = &mut self.pending[self.next];
+                std::mem::swap(&mut slot.lists, &mut self.lists);
+                std::mem::swap(&mut slot.commands, &mut self.last);
+                self.next = (self.next + 1) % self.pending.len();
+                Self::wait(self.last.take());
+            }
             let under = self.fill(0, bytes(&frame.under));
             let glyphs = self.fill(1, bytes(&frame.glyphs));
             let over = self.fill(2, bytes(&frame.over));
@@ -342,6 +402,7 @@ impl Gpu {
             // SAFETY: a method without arguments of an object that is alive. The
             // commands were committed, so the wait ends.
             unsafe { commands.waitUntilCompleted() };
+            self.last = None;
             if commands.status() != MTLCommandBufferStatus::Completed {
                 return Err("the GPU did not draw the picture".to_string());
             }
@@ -361,7 +422,14 @@ impl Gpu {
     /// sent: until then they read the lists and the atlases, which are about to
     /// change.
     fn settle(&mut self) {
-        let Some(last) = self.last.take() else { return };
+        Self::wait(self.last.take());
+        for slot in &mut self.pending {
+            Self::wait(slot.commands.take());
+        }
+    }
+
+    fn wait(commands: Option<Retained<CommandBuffer>>) {
+        let Some(last) = commands else { return };
         let status = last.status();
         if status == MTLCommandBufferStatus::Committed
             || status == MTLCommandBufferStatus::Scheduled
@@ -985,6 +1053,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_frame_gets_its_own_buffer_while_the_gpu_reads_the_first() {
+        let mut gpu = Gpu::new().unwrap();
+        let first = gpu.target(1024, 1024).unwrap();
+        let next = gpu.target(1024, 1024).unwrap();
+        let mut slow = frame(1024, 1024);
+        slow.under
+            .resize(192, rect(0, 0, 1024, 1024, [240, 0, 0, 128]));
+        let mut quick = frame(1024, 1024);
+        quick.under.push(rect(0, 0, 1, 1, [0, 255, 0, 255]));
+        let pending = gpu.encode(&slow, &first).unwrap();
+        let first_list = gpu.lists[0].clone().unwrap();
+        pending.commit();
+        let second = gpu.encode(&quick, &next).unwrap();
+        let second_list = gpu.lists[0].clone().unwrap();
+        run(&second);
+        assert!(
+            !std::ptr::eq(&*first_list, &*second_list),
+            "reused the first frame's buffer"
+        );
+        assert_eq!(read(&next).pixel(0, 0), Rgb::new(0, 255, 0));
+        assert!(read(&first).pixel(0, 0).r > 230);
+    }
+
+    #[test]
     fn a_frame_the_gpu_is_busy_drawing_is_not_changed_either() {
         let mut gpu = Gpu::new().unwrap();
         // A frame that takes its time: glyphs as large as the target, one on the
@@ -1211,6 +1303,25 @@ mod tests {
         assert!(
             said.contains("Metal GPU Validation Enabled"),
             "no shader was checked: {said}"
+        );
+    }
+
+    #[test]
+    #[cfg(termy_metallib)]
+    fn precompiled_and_source_shaders_render_the_same_frame() {
+        let mut compiled = Gpu::with_shaders("").unwrap();
+        let mut source = Gpu::with_shaders(include_str!("shaders.metal")).unwrap();
+        let mut scene = frame(28, 22);
+        scene.under.push(rect(3, 4, 10, 9, [0, 255, 0, 255]));
+        scene
+            .glyphs
+            .push(quad(3, 4, 1, 1, 0, 0, [255, 0, 0, 255], MASK));
+        for gpu in [&mut compiled, &mut source] {
+            gpu.upload((4, 4), &[mask(0, 0, 1, 1, vec![148])]);
+        }
+        assert_eq!(
+            compiled.render(&scene).unwrap(),
+            source.render(&scene).unwrap()
         );
     }
 

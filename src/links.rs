@@ -286,24 +286,58 @@ impl Checker {
     where
         F: FnOnce() -> bool + Send + 'static,
     {
-        if self.hanging.fetch_add(1, Ordering::AcqRel) >= self.most {
-            self.hanging.fetch_sub(1, Ordering::AcqRel);
+        let (tell, told) = mpsc::channel();
+        if !self.submit(check, move |answer| {
+            let _ = tell.send(answer);
+        }) {
             return None;
         }
+        told.recv_timeout(limit).ok()
+    }
+
+    /// Schedule a file or directory check and return immediately. False means
+    /// the worker limit was reached or the worker could not be started.
+    pub fn inspect(
+        &self,
+        path: &Path,
+        directory: bool,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
+        let (path, look) = (path.to_owned(), self.look);
+        self.submit(
+            move || {
+                !on_network_map(&path)
+                    && if directory {
+                        path.is_dir()
+                    } else {
+                        look(&path)
+                    }
+            },
+            done,
+        )
+    }
+
+    fn submit(
+        &self,
+        check: impl FnOnce() -> bool + Send + 'static,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
+        if self.hanging.fetch_add(1, Ordering::AcqRel) >= self.most {
+            self.hanging.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
         let hanging = Arc::clone(&self.hanging);
-        let (tell, told) = mpsc::channel();
         let asked = std::thread::Builder::new()
             .name("termy-check".into())
             .spawn(move || {
                 let answer = check();
                 hanging.fetch_sub(1, Ordering::AcqRel);
-                let _ = tell.send(answer);
+                done(answer);
             });
         if asked.is_err() {
             self.hanging.fetch_sub(1, Ordering::AcqRel);
-            return None;
         }
-        told.recv_timeout(limit).ok()
+        asked.is_ok()
     }
 
     /// Whether `path` is a folder, if that is known within `limit`; never under the

@@ -56,6 +56,7 @@ pub struct Renderer {
     gpu: Gpu,
     /// The lists of the frame drawn last, kept for their memory.
     frame: Frame,
+    rows: frame::Rows,
     /// Empty pixels left and right of the cells, and above and below them.
     padding: (u32, u32),
     cursor: Rgb,
@@ -68,8 +69,8 @@ pub struct Renderer {
 // time: Metal's device, command queue, pipeline states, textures and buffers, and
 // CoreText's fonts, are made for that (Apple documents them as thread-safe), and the
 // rest is plain Rust data that is `Send`. What may not be (a command buffer being
-// encoded, an encoder) lives only inside a call. The one command buffer kept between
-// calls is committed and only waited for, which any thread may do. `Sync` is not
+// encoded, an encoder) lives only inside a call. The command buffers retained across calls
+// are only checked and waited for, which any thread may do. `Sync` is not
 // claimed: no two threads use one renderer at once.
 unsafe impl Send for Renderer {}
 
@@ -79,11 +80,17 @@ impl Renderer {
     /// asked for; `Err` says in a sentence why nothing can be drawn.
     pub fn new(config: &Config, scale: f32) -> Result<(Renderer, Option<String>), String> {
         let (fonts, warning) = Fonts::load(&config.font, scale);
+        Ok((Self::from_fonts(config, scale, fonts)?, warning))
+    }
+
+    /// Reuse the very same faces used to size a new terminal.
+    pub fn from_fonts(config: &Config, scale: f32, fonts: Fonts) -> Result<Renderer, String> {
         let pixels = |points: f32| (points * scale).round() as u32;
         let renderer = Renderer {
             cache: GlyphCache::new(fonts),
             gpu: Gpu::new()?,
             frame: Frame::default(),
+            rows: frame::Rows::default(),
             padding: (
                 pixels(config.window.padding[0]),
                 pixels(config.window.padding[1]),
@@ -93,7 +100,7 @@ impl Renderer {
             selection: config.colors.selection,
             selection_text: selection_text(&config.colors),
         };
-        Ok((renderer, warning))
+        Ok(renderer)
     }
 
     /// Takes the colors a renderer has of its own (the cursor's and the selection's)
@@ -132,7 +139,7 @@ impl Renderer {
     /// The picture of a screen. `Err` says in a sentence why there is none: the
     /// screen is larger than a picture can be, or the GPU did not draw.
     pub fn image(&mut self, snapshot: &Snapshot, view: View) -> Result<Image, String> {
-        self.prepare(snapshot, view, None);
+        self.prepare(snapshot, view, None, &[]);
         self.gpu.render(&self.frame)
     }
 
@@ -156,7 +163,19 @@ impl Renderer {
         view: View,
         target: &Texture,
     ) -> Option<Retained<CommandBuffer>> {
-        self.prepare(snapshot, view, Some(NEW_PICTURES));
+        self.draw_window(snapshot, view, target, &[])
+    }
+
+    /// As [Self::draw], with a damage hint per visible row. Unknown or full
+    /// damage takes the uncached path. No drawable contents are assumed.
+    pub fn draw_window(
+        &mut self,
+        snapshot: &Snapshot,
+        view: View,
+        target: &Texture,
+        damage: &[bool],
+    ) -> Option<Retained<CommandBuffer>> {
+        self.prepare(snapshot, view, Some(NEW_PICTURES), damage);
         self.gpu.encode(&self.frame, target)
     }
 
@@ -169,7 +188,13 @@ impl Renderer {
 
     /// Builds the frame of a screen and gives the GPU the glyphs it needs. `time`
     /// is that of [`GlyphCache::give`].
-    fn prepare(&mut self, snapshot: &Snapshot, view: View, time: Option<Duration>) {
+    fn prepare(
+        &mut self,
+        snapshot: &Snapshot,
+        view: View,
+        time: Option<Duration>,
+        damage: &[bool],
+    ) {
         let look = Look {
             metrics: self.metrics(),
             padding: self.padding,
@@ -181,7 +206,14 @@ impl Renderer {
             focused: view.focused,
         };
         self.cache.give(time);
-        settle(&mut self.cache, snapshot, &look, &mut self.frame);
+        settle(
+            &mut self.cache,
+            snapshot,
+            &look,
+            &mut self.frame,
+            &mut self.rows,
+            damage,
+        );
         let uploads = self.cache.take_uploads();
         self.gpu.upload(self.cache.atlas_sizes(), &uploads);
     }
@@ -196,12 +228,31 @@ impl Renderer {
 /// grew, the frame is built one last time without a fresh start, which leaves out
 /// the glyphs that find no room: a screen with more glyphs than the atlases hold
 /// is drawn without some of them, and never with one in the place of another.
-fn settle(cache: &mut GlyphCache, snapshot: &Snapshot, look: &Look, frame: &mut Frame) -> usize {
+fn settle(
+    cache: &mut GlyphCache,
+    snapshot: &Snapshot,
+    look: &Look,
+    frame: &mut Frame,
+    rows: &mut frame::Rows,
+    damage: &[bool],
+) -> usize {
+    let partial = damage.len() == snapshot.rows
+        && snapshot.cols.saturating_mul(snapshot.rows) <= 100_000
+        && damage.contains(&false);
     let mut built = 0;
     loop {
         let sizes = cache.atlas_sizes();
         cache.begin_frame();
-        frame::build(snapshot, look, cache, frame);
+        frame::build_rows(
+            snapshot,
+            look,
+            cache,
+            frame,
+            partial.then_some((&mut *rows, damage)),
+        );
+        if cache.started_over() || cache.left_out() {
+            *rows = frame::Rows::default();
+        }
         built += 1;
         if !cache.started_over() {
             return built;
@@ -283,7 +334,17 @@ mod tests {
         let mut cache = GlyphCache::with_atlas_sizes(menlo(), 16, 64);
         let (snapshot, look) = (letters(), look(&cache));
         let mut frame = Frame::default();
-        assert_eq!(settle(&mut cache, &snapshot, &look, &mut frame), 3);
+        assert_eq!(
+            settle(
+                &mut cache,
+                &snapshot,
+                &look,
+                &mut frame,
+                &mut frame::Rows::default(),
+                &[]
+            ),
+            3
+        );
         assert!(!cache.started_over());
         assert_eq!(cache.atlas_sizes().0, 64);
         // Every letter has a place of its own in the atlas.
@@ -300,7 +361,17 @@ mod tests {
         assert_eq!(cache.take_uploads().len(), 26);
         // Once more, and nothing changes.
         let before = frame.clone();
-        assert_eq!(settle(&mut cache, &snapshot, &look, &mut frame), 1);
+        assert_eq!(
+            settle(
+                &mut cache,
+                &snapshot,
+                &look,
+                &mut frame,
+                &mut frame::Rows::default(),
+                &[]
+            ),
+            1
+        );
         assert_eq!(frame, before);
         assert!(cache.take_uploads().is_empty());
     }
@@ -336,7 +407,17 @@ mod tests {
         let mut cache = GlyphCache::with_atlas_sizes(menlo(), 32, 32);
         let look = look(&cache);
         let mut frame = Frame::default();
-        assert_eq!(settle(&mut cache, &snapshot, &look, &mut frame), 2);
+        assert_eq!(
+            settle(
+                &mut cache,
+                &snapshot,
+                &look,
+                &mut frame,
+                &mut frame::Rows::default(),
+                &[]
+            ),
+            2
+        );
         assert!(cache.started_over());
         assert_eq!(cache.atlas_sizes(), (32, 32));
         // Every glyph of the frame is where the cache has that character now.

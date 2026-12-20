@@ -42,8 +42,8 @@ use alacritty_terminal::vte::ansi::{self, Processor};
 
 use self::guard::Guard;
 pub use self::mailbox::{Mail, Mailbox};
+pub use self::ops::{Find, Scroll, SelectionKind, Side, ViewPoint};
 use self::ops::{Op, Queue};
-pub use self::ops::{Scroll, SelectionKind, Side, ViewPoint};
 use self::osc_tap::{OscTap, TapEvent};
 use self::palette::Palette;
 pub use self::snapshot::{Cell, CellFlags, MAX_CLUSTER, ScreenCursor, Snapshot, Underline};
@@ -441,6 +441,16 @@ impl Session {
     /// with the engine busy it changes right after the piece of output being parsed,
     /// to the size asked for last, and [`Session::size`] says so once it has.
     pub fn resize(&self, size: PtySize) {
+        self.request_size(size, false);
+    }
+
+    /// A window may be dragged through many widths before a single reflow
+    /// finishes. Leave history to the reader, which keeps only the latest size.
+    pub fn resize_window(&self, size: PtySize) {
+        self.request_size(size, true);
+    }
+
+    fn request_size(&self, size: PtySize, window: bool) {
         let size = clamped(size);
         let mut queue = lock(&self.shared.queue);
         if queue.unattended {
@@ -451,9 +461,14 @@ impl Session {
         }
         if queue.is_empty() {
             if let Some(mut engine) = self.term.try_lock_unfair() {
-                drop(queue);
-                resize_engine(&mut engine, &self.shared, self.master.as_fd(), size);
-                return;
+                // The primary grid is reflowed even behind an alternate screen.
+                let reflows = engine.columns() != usize::from(size.cols)
+                    && (engine.history_size() != 0 || engine.mode().contains(TermMode::ALT_SCREEN));
+                if !window || !reflows {
+                    drop(queue);
+                    resize_engine(&mut engine, &self.shared, self.master.as_fd(), size);
+                    return;
+                }
             }
         }
         queue.resize(size);
@@ -551,6 +566,11 @@ impl Session {
         }
     }
 
+    /// Search on the reader, coalescing consecutive edits to the same query.
+    pub fn find(&self, query: &str, direction: Find) {
+        self.change(Op::Find(query.chars().take(256).collect(), direction));
+    }
+
     /// Makes a change to the screen: here if the engine is free and nothing is
     /// waiting, else through the queue.
     fn change(&self, op: Op) {
@@ -562,7 +582,7 @@ impl Session {
             self.report(copied);
             return;
         }
-        if queue.is_empty() {
+        if queue.is_empty() && !matches!(op, Op::Find(..)) {
             if let Some(mut engine) = self.term.try_lock_unfair() {
                 drop(queue);
                 let copied = ops::apply(&mut engine, op);
@@ -618,7 +638,28 @@ impl Session {
     /// the piece of output it is parsing, and the next call after its
     /// [`SessionEvent::Wake`] gets that one, even from a busy engine.
     pub fn try_snapshot(&self, into: &mut Snapshot) -> bool {
-        if let Some(engine) = self.term.try_lock_unfair() {
+        self.snapshot_now(into, None)
+    }
+
+    /// Also collect engine damage for the window. Empty means a full rebuild,
+    /// including when the reader supplied the snapshot while busy.
+    pub fn try_snapshot_window(&self, into: &mut Snapshot, damage: &mut Vec<bool>) -> bool {
+        damage.clear();
+        self.snapshot_now(into, Some(damage))
+    }
+
+    fn snapshot_now(&self, into: &mut Snapshot, damage: Option<&mut Vec<bool>>) -> bool {
+        if let Some(mut engine) = self.term.try_lock_unfair() {
+            if let Some(damage) = damage {
+                let rows = engine.screen_lines();
+                if let alacritty_terminal::term::TermDamage::Partial(lines) = engine.damage() {
+                    damage.resize(rows, false);
+                    for line in lines {
+                        damage[line.line] = true;
+                    }
+                }
+                engine.reset_damage();
+            }
             let palette = lock(&self.shared.palette);
             snapshot::fill(&engine, &palette, into);
             // This one is newer than what the reader left, or is about to be asked for.

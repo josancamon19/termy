@@ -10,7 +10,9 @@ style = "Light"
 size = 14.0
 line_height = 1.0
 fallback = ["FiraCode Nerd Font"]
-thicken = false
+# Light faces get a little more weight on 1× displays. Set true or false
+# to override this on every display.
+# thicken = false
 
 # Size of a new window in cells, and the space around the text.
 [window]
@@ -25,7 +27,7 @@ foreground = "#d6d9de"
 cursor = "#d6d9de"
 cursor_text = "#0f1112"
 selection = "#293647"
-black = "#26282b"
+black = "#5d6166"
 red = "#ef8987"
 green = "#82cc8d"
 yellow = "#e0c071"
@@ -56,7 +58,7 @@ lines = 10000
 program = ""              # empty: the login shell
 args = ["-l"]
 new_tab_directory = "home"  # home | current
-prewarm = true
+prewarm = true            # one spare interactive home shell, runs its startup files
 
 # Selecting text with the mouse copies it.
 [mouse]

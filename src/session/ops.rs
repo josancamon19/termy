@@ -50,12 +50,21 @@ pub struct ViewPoint {
     pub col: usize,
 }
 
-/// One change to the screen.
+/// Which occurrence of a literal query to select. Navigation wraps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Find {
+    Latest,
+    Older,
+    Newer,
+}
+
+/// One change to the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Op {
     Scroll(Scroll),
     Select(SelectionKind, ViewPoint, Side),
     SelectTo(ViewPoint, Side),
+    Find(String, Find),
     ClearSelection,
     CopySelection,
     Clear,
@@ -94,13 +103,17 @@ impl Queue {
     /// one; with [`MAX_QUEUED`] waiting, it is dropped.
     pub fn push(&mut self, op: Op) {
         if let Some(last) = self.ops.back_mut() {
-            match (last, op) {
+            match (last, &op) {
+                (Op::Find(previous, Find::Latest), Op::Find(query, Find::Latest)) => {
+                    previous.clone_from(query);
+                    return;
+                }
                 (Op::SelectTo(at, side), Op::SelectTo(new_at, new_side)) => {
-                    (*at, *side) = (new_at, new_side);
+                    (*at, *side) = (*new_at, *new_side);
                     return;
                 }
                 (Op::Scroll(Scroll::Lines(lines)), Op::Scroll(Scroll::Lines(more))) => {
-                    *lines = lines.saturating_add(more);
+                    *lines = lines.saturating_add(*more);
                     return;
                 }
                 _ => {}
@@ -158,6 +171,7 @@ pub(super) fn apply<T: EventListener>(engine: &mut Term<T>, op: Op) -> Option<St
                 selection.update(point, side.into());
             }
         }
+        Op::Find(query, direction) => find(engine, &query, direction),
         Op::ClearSelection => engine.selection = None,
         Op::CopySelection => return selected_text(engine),
         Op::Clear => clear(engine),
@@ -212,6 +226,36 @@ fn scroll_view<T: EventListener>(engine: &mut Term<T>, scroll: Scroll) {
         Err(_) if to > now => engine.scroll_display(EngineScroll::Top),
         Err(_) => engine.scroll_display(EngineScroll::Bottom),
     }
+}
+
+/// Use the engine's search so a wrapped line and wide characters use the
+/// same coordinates as the selection. The user's text is always literal.
+fn find<T: EventListener>(engine: &mut Term<T>, query: &str, direction: Find) {
+    use alacritty_terminal::index::{Boundary, Direction};
+    use alacritty_terminal::term::search::RegexSearch;
+    let current = engine.selection.take().and_then(|s| s.to_range(engine));
+    if query.is_empty() {
+        return;
+    }
+    let Ok(mut regex) = RegexSearch::new(&regex_syntax::escape(query)) else {
+        return;
+    };
+    let (origin, way) = match (current, direction) {
+        (Some(range), Find::Older) => (range.start.sub(engine, Boundary::None, 1), Direction::Left),
+        (Some(range), Find::Newer) => (range.end.add(engine, Boundary::None, 1), Direction::Right),
+        _ => (
+            Point::new(engine.bottommost_line(), engine.last_column()),
+            Direction::Left,
+        ),
+    };
+    let Some(found) = engine.search_next(&mut regex, origin, way, way, None) else {
+        return;
+    };
+    let mut selected = Selection::new(SelectionType::Simple, *found.start(), EngineSide::Left);
+    selected.update(*found.end(), EngineSide::Right);
+    engine.scroll_to_point(*found.end());
+    engine.scroll_to_point(*found.start());
+    engine.selection = Some(selected);
 }
 
 fn selected_text<T>(engine: &Term<T>) -> Option<String> {
@@ -297,7 +341,7 @@ mod tests {
 
         // A drag: the place it has reached is all that matters.
         let start = Op::Select(SelectionKind::Cells, at(0, 0), Side::Left);
-        queue.push(start);
+        queue.push(start.clone());
         for col in 0..1000 {
             queue.push(Op::SelectTo(at(1, col), Side::Right));
         }
@@ -326,12 +370,28 @@ mod tests {
         // Only what follows its own kind joins it.
         let page = Op::Scroll(Scroll::PageUp);
         let to = Op::SelectTo(at(2, 2), Side::Left);
-        for op in [lines(1), page, page, lines(1), to, lines(1), to] {
+        for op in [
+            lines(1),
+            page.clone(),
+            page.clone(),
+            lines(1),
+            to.clone(),
+            lines(1),
+            to.clone(),
+        ] {
             queue.push(op);
         }
         assert_eq!(
             taken(&mut queue),
-            [lines(1), page, page, lines(1), to, lines(1), to]
+            [
+                lines(1),
+                page.clone(),
+                page,
+                lines(1),
+                to.clone(),
+                lines(1),
+                to
+            ]
         );
     }
 

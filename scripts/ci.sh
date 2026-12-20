@@ -1,0 +1,41 @@
+#!/bin/bash
+# Run the same release tests locally and on GitHub. Always report GPU coverage.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset TERMY_AGENT_TESTS TERMY_CLIPBOARD_TESTS TERMY_TRACE_KEYS TERMY_TRACE_STARTUP
+mkdir -p target/ci
+cargo fmt --all --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --locked --bin termy --no-default-features -- -D warnings
+metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "no" : "yes")')
+echo "$metal" > target/ci/metal
+args=(--release --locked --all-features --no-fail-fast)
+tests=(--workspace)
+skip=(--test-threads=4)
+timed=(--lib --test session)
+if [[ $metal == yes ]]; then
+  timed+=(--test app --test render)
+elif [[ $metal == no ]]; then
+  echo 'No Metal device. Running CPU, CoreText, PTY, memory and probe checks.'
+  tests=(--lib --bins --test session --test memory --test watch --test probe --test agents)
+  skip+=(--skip render::metal:: --skip platform::layer:: --skip app::tab:: --skip app::renderers::
+        --skip the_command_line_saves_a_picture_of_the_screen
+        --skip a_config_file_and_a_scale_change_the_picture_and_the_cell_size_programs_see
+        --skip a_font_that_is_not_installed_is_said_and_the_probe_goes_on_with_another)
+else
+  echo "Metal detection failed" >&2
+  exit 1
+fi
+# Build even the targets that cannot execute in a VM without a GPU.
+cargo test "${args[@]}" --no-run
+cargo test "${args[@]}" "${tests[@]}" -- "${skip[@]}" 2>&1 | tee target/ci/tests.log
+cargo test "${args[@]}" "${timed[@]}" -- --ignored --test-threads=1 --nocapture \
+  latency in_time streaming_frame 2>&1 | tee target/ci/measurements.log
+scripts/bundle.sh
+unpacked=$(mktemp -d target/ci/unpacked.XXXXXX)
+trap 'rm -rf "$unpacked"' EXIT
+zip="Termy-$(uname -m).zip"
+ditto -x -k "target/release/$zip" "$unpacked"
+codesign --verify --strict "$unpacked/Termy.app"
+(cd target/release && shasum -a 256 -c "$zip.sha256")
+python3 scripts/report.py target/ci

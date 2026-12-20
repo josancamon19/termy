@@ -1,12 +1,12 @@
 //! One window's terminal: its session, what it is drawn with, and when it is drawn.
 //! No winit type is named here, so all of it can be tested without a window.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use termy::config::{Colors, Config};
@@ -22,7 +22,8 @@ use termy::render::{Geometry, Image, Renderer, View};
 use termy::session::palette::Palette;
 use termy::session::snapshot::{Cell, CellFlags, Underline};
 use termy::session::{
-    Mailbox, ProgramState, ProgramStatus, Scroll, SelectionKind, Session, Side, Snapshot, ViewPoint,
+    EventSink, Find, Mailbox, ProgramState, ProgramStatus, Scroll, SelectionKind, Session,
+    SessionEvent, Side, Snapshot, ViewPoint,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -48,9 +49,7 @@ const BLINK: Duration = Duration::from_millis(600);
 /// The smallest and the largest font a tab is zoomed to.
 const FONT_SIZES: (f32, f32) = (6.0, 72.0);
 
-/// How long the main thread waits to learn whether a file a program named is there,
-/// and how long an answer is kept.
-const LOOK_WAIT: Duration = Duration::from_millis(15);
+/// Maximum age of a file answer or outstanding click.
 const KNOWN_FOR: Duration = Duration::from_secs(2);
 
 /// How many answers about files are kept at most.
@@ -126,6 +125,9 @@ pub struct Changes {
     pub attention: bool,
 }
 
+type Lookup = (PathBuf, bool); // path and whether it has to be a directory
+type Answer = (Lookup, bool);
+
 /// One window's terminal.
 pub struct Tab {
     session: Arc<Session>,
@@ -137,6 +139,7 @@ pub struct Tab {
     layer: Layer,
     /// The screen as it was last drawn.
     snapshot: Snapshot,
+    damage: Vec<bool>,
     /// The drawing area in pixels, and the pixels a point of its display.
     size: (u32, u32),
     scale: f64,
@@ -149,6 +152,8 @@ pub struct Tab {
     /// When the last frame was drawn.
     last: Option<Instant>,
     frames: u64,
+    #[cfg(feature = "automation")]
+    pub(super) submitted_row: String,
     /// The titles the program set: the window's, and the tab's.
     title: Option<String>,
     tab_title: Option<String>,
@@ -156,6 +161,7 @@ pub struct Tab {
     directory: Option<String>,
     /// The message on the bottom row, which the grid gives up while it is there.
     message: Option<String>,
+    search: Option<String>,
     /// The program asked for the user while the tab did not have the keyboard.
     marked: bool,
     /// The link under the pointer while Cmd is held, and where the pointer was and
@@ -166,10 +172,11 @@ pub struct Tab {
     opening: Option<Opening>,
     /// The left button went down on a link: its letting go is the link's too.
     swallowed: bool,
-    /// Asks whether files a program named are there, never waiting long.
     checker: links::Checker,
-    /// What was learnt of files lately: whether each is there, and when.
-    known: RefCell<HashMap<PathBuf, (bool, Instant)>>,
+    // None means a worker is already looking. Only the UI touches the map.
+    known: RefCell<HashMap<Lookup, Option<(bool, Instant)>>>,
+    answers: (mpsc::Sender<Answer>, mpsc::Receiver<Answer>),
+    pending_click: Option<(ViewPoint, Hovered, Instant)>,
     /// What an input method is putting together.
     composing: Option<String>,
     /// Keys held down that a shortcut took: their letting go is the shortcut's too.
@@ -234,6 +241,7 @@ impl Tab {
             config,
             layer,
             snapshot: Snapshot::default(),
+            damage: Vec::new(),
             size,
             scale,
             font_size,
@@ -243,10 +251,13 @@ impl Tab {
             refresh: REFRESH,
             last: None,
             frames: 0,
+            #[cfg(feature = "automation")]
+            submitted_row: String::new(),
             title: None,
             tab_title: None,
             directory: None,
             message: None,
+            search: None,
             marked: false,
             hovered: None,
             hovered_at: None,
@@ -254,6 +265,8 @@ impl Tab {
             swallowed: false,
             checker: links::Checker::new(4),
             known: RefCell::new(HashMap::new()),
+            answers: mpsc::channel(),
+            pending_click: None,
             composing: None,
             taken: HashSet::new(),
             pointing: Pointing {
@@ -294,6 +307,27 @@ impl Tab {
         }
         if let Some(directory) = mail.working_directory {
             self.directory = Some(directory);
+            // Begin checking OSC 7 before a tab needs the directory.
+            self.working_directory();
+        }
+        let mut changed = false;
+        while let Ok((key, exists)) = self.answers.1.try_recv() {
+            self.known
+                .get_mut()
+                .insert(key, Some((exists, Instant::now())));
+            changed = true;
+        }
+        if changed {
+            self.rehover();
+            if let Some((cell, expected, when)) = self.pending_click.take() {
+                if when.elapsed() < KNOWN_FOR && self.candidate(cell).as_ref() == Some(&expected) {
+                    match self.available(&expected) {
+                        Some(true) => self.opening = Some(expected.opening),
+                        None => self.pending_click = Some((cell, expected, when)),
+                        _ => (),
+                    }
+                }
+            }
         }
         let wants_the_user = |status: &Option<ProgramStatus>| {
             status.as_ref().is_some_and(|status| {
@@ -326,7 +360,10 @@ impl Tab {
                 return Frame::NotBefore(next);
             }
         }
-        if !self.session.try_snapshot(&mut self.snapshot) {
+        if !self
+            .session
+            .try_snapshot_window(&mut self.snapshot, &mut self.damage)
+        {
             // The session hands its screen over after the output it is parsing, and
             // says so: the frame is drawn then.
             self.wanted = false;
@@ -340,13 +377,31 @@ impl Tab {
         };
         let waited = asked.elapsed();
         let view = self.view();
-        let mut renderer = self.renderer.borrow_mut();
-        let Some(commands) = renderer.draw(&self.shown(), view, &drawable.texture()) else {
+        let shared = Rc::clone(&self.renderer);
+        let mut renderer = shared.borrow_mut();
+        let commands = {
+            let shown = self.shown();
+            renderer.draw_window(&shown, view, &drawable.texture(), shown.damage)
+        };
+        let Some(commands) = commands else {
             drop(renderer);
             self.wanted = false;
             return Frame::Nothing;
         };
         drawable.present(&commands);
+        // Test instrumentation only. A newer snapshot can exist without
+        // having made it to a drawable yet.
+        #[cfg(feature = "automation")]
+        if trace::keys() && !renderer.unfinished() {
+            self.submitted_row.clear();
+            self.submitted_row.extend(
+                self.snapshot
+                    .cells
+                    .iter()
+                    .take(self.snapshot.cols)
+                    .map(|cell| cell.c),
+            );
+        }
         if let Some((pressed, true)) = self.traced_key {
             trace::key_shown(pressed.elapsed(), waited);
             self.traced_key = None;
@@ -400,6 +455,11 @@ impl Tab {
             Action::ScrollPageDown => self.scroll(Scroll::PageDown),
             Action::ScrollToTop => self.scroll(Scroll::Top),
             Action::ScrollToBottom => self.scroll(Scroll::Bottom),
+            Action::Find => {
+                self.search = Some(String::new());
+                self.session.clear_selection();
+                self.fit();
+            }
             Action::Clear => {
                 self.session.clear();
                 self.wanted = true;
@@ -474,10 +534,63 @@ impl Tab {
         self.refresh = interval;
     }
 
+    fn edit_search(&mut self, text: &str) {
+        let Some(query) = &mut self.search else {
+            return;
+        };
+        let room = 256usize.saturating_sub(query.chars().count());
+        query.extend(text.chars().filter(|c| !c.is_control()).take(room));
+        self.session.find(query, Find::Latest);
+        self.wanted = true;
+    }
+
+    fn search_key(&mut self, input: KeyInput) -> Option<Action> {
+        if input.action == KeyAction::Release {
+            self.taken.remove(&input.key);
+            return None;
+        }
+        self.taken.insert(input.key);
+        match input.key {
+            Key::Escape => {
+                self.search = None;
+                self.composing = None;
+                self.session.clear_selection();
+                self.fit();
+            }
+            Key::Backspace => {
+                self.search.as_mut()?.pop();
+                self.edit_search("");
+            }
+            Key::Enter | Key::Char('g')
+                if input.key == Key::Enter || input.mods.contains(Mods::SUPER) =>
+            {
+                let direction = if input.mods.contains(Mods::SHIFT) {
+                    Find::Newer
+                } else {
+                    Find::Older
+                };
+                self.session.find(self.search.as_deref()?, direction);
+            }
+            _ => {
+                if let Some(action) = self.shortcut(&input) {
+                    if !matches!(action, Action::Send(_)) {
+                        return Some(action);
+                    }
+                } else if let Some(text) = input.text {
+                    self.edit_search(&text);
+                }
+            }
+        }
+        None
+    }
+
     /// A key: a shortcut wins, and what it sends is written here; a shortcut's
     /// action that is not the tab's to do is given back. Any other key goes to the
     /// program as the program asked for keys, and the view goes back to the bottom.
     pub fn key(&mut self, input: KeyInput) -> Option<Action> {
+        if self.search.is_some() {
+            return self.search_key(input);
+        }
         if trace::keys() && input.action != KeyAction::Release && self.traced_key.is_none() {
             self.traced_key = Some((Instant::now(), false));
         }
@@ -535,6 +648,9 @@ impl Tab {
     /// Pastes `text`: bracketed when the program asked for that, so that it cannot
     /// be taken for typing; otherwise with its line breaks as Enter sends them.
     pub fn paste(&mut self, text: &str) {
+        if self.search.is_some() {
+            return self.edit_search(text);
+        }
         let bracketed = self.session.modes().bracketed_paste;
         self.type_in(encode_paste(text, bracketed));
     }
@@ -552,6 +668,9 @@ impl Tab {
     /// Pastes nothing, which an agent takes for "read the picture on the clipboard":
     /// an empty bracketed paste. Without bracketed paste, nothing at all.
     pub fn paste_empty(&mut self) {
+        if self.search.is_some() {
+            return;
+        }
         if self.session.modes().bracketed_paste {
             self.type_in(encode_paste("", true));
         }
@@ -559,6 +678,9 @@ impl Tab {
 
     /// Text an input method put together: it goes to the program as it is.
     pub fn text_typed(&mut self, text: &str) {
+        if self.search.is_some() {
+            return self.edit_search(text);
+        }
         self.type_in(text.as_bytes().to_vec());
     }
 
@@ -597,10 +719,18 @@ impl Tab {
         // link's alone.
         if button == MouseButton::Left {
             if pressed && mods.contains(Mods::SUPER) {
-                if let Some(opening) = self.link_at_pointer() {
-                    self.opening = Some(opening);
-                    self.swallowed = true;
-                    return;
+                self.pending_click = None;
+                let cell = self.cell_at_pointer().0;
+                if let Some(candidate) = self.candidate(cell) {
+                    match self.available(&candidate) {
+                        Some(true) => self.opening = Some(candidate.opening),
+                        None => self.pending_click = Some((cell, candidate, now)),
+                        Some(false) => (),
+                    }
+                    if self.opening.is_some() || self.pending_click.is_some() {
+                        self.swallowed = true;
+                        return;
+                    }
                 }
             } else if !pressed && std::mem::take(&mut self.swallowed) {
                 return;
@@ -774,7 +904,7 @@ impl Tab {
 
     /// Where the input method's window goes: the cursor's cell, in pixels from the
     /// top left of the drawing area (left, top, width, height).
-    pub fn cursor_rect(&self) -> (u32, u32, u32, u32) {
+    pub fn cursor_rect(&mut self) -> (u32, u32, u32, u32) {
         let at = self
             .shown()
             .cursor
@@ -787,21 +917,46 @@ impl Tab {
 
     /// The screen as the window shows it: the snapshot, with what is being composed
     /// over it.
-    fn shown(&self) -> Cow<'_, Snapshot> {
-        if self.composing.is_none() && self.message.is_none() && self.hovered.is_none() {
-            return Cow::Borrowed(&self.snapshot);
-        }
-        let mut shown = self.snapshot.clone();
+    fn shown(&mut self) -> Shown<'_> {
+        let screen = &mut self.snapshot;
+        let mut shown = Shown {
+            original_cursor: screen.cursor,
+            original_rows: screen.rows,
+            original_cells: screen.cells.len(),
+            original_wrapped: screen.wrapped.len(),
+            screen,
+            damage: &self.damage,
+            undo: Vec::new(),
+        };
         if let Some(hovered) = &self.hovered {
-            underline(&mut shown, hovered.cells);
+            underline(shown.screen, hovered.cells, &mut shown.undo);
         }
-        if let Some(text) = &self.composing {
-            compose(&mut shown, text);
+        if let Some(query) = &self.search {
+            shown.screen.cursor = None;
+            let preedit = self.composing.as_deref().unwrap_or("");
+            let status = if query.is_empty() {
+                "Return older · Shift Return newer · Esc close"
+            } else if shown
+                .screen
+                .cells
+                .iter()
+                .any(|c| c.flags.contains(CellFlags::SELECTED))
+            {
+                ""
+            } else {
+                "No match"
+            };
+            let line = format!("Find  {query}{preedit}▏  {status}");
+            add_message(shown.screen, &line, &self.config.colors);
+        } else {
+            if let Some(text) = &self.composing {
+                compose(shown.screen, text, &mut shown.undo);
+            }
+            if let Some(message) = &self.message {
+                add_message(shown.screen, message, &self.config.colors);
+            }
         }
-        if let Some(message) = &self.message {
-            add_message(&mut shown, message, &self.config.colors);
-        }
-        Cow::Owned(shown)
+        shown
     }
 
     /// How the screen is drawn: the cursor full while the window has the keyboard.
@@ -818,12 +973,13 @@ impl Tab {
         let geometry = self.geometry();
         let (cols, rows) = geometry.grid_for(self.size.0, self.size.1);
         // A message takes the bottom row.
-        let rows = match self.message {
-            Some(_) => rows.saturating_sub(1).max(1),
-            None => rows,
+        let rows = if self.message.is_some() || self.search.is_some() {
+            rows.saturating_sub(1).max(1)
+        } else {
+            rows
         };
         let pixels = |size: u32| u16::try_from(size).unwrap_or(u16::MAX);
-        self.session.resize(PtySize {
+        self.session.resize_window(PtySize {
             cols,
             rows,
             cell_width: pixels(geometry.cell.0),
@@ -844,7 +1000,9 @@ impl Tab {
             self.rehover();
         }
         let view = self.view();
-        self.renderer.borrow_mut().image(&self.shown(), view)
+        Rc::clone(&self.renderer)
+            .borrow_mut()
+            .image(&self.shown(), view)
     }
 
     /// The program's grid: columns and rows.
@@ -916,6 +1074,18 @@ impl Tab {
     /// The link at a cell: the OSC 8 link the cell is part of, else an address or a
     /// file that exists found in its line.
     fn link_at(&self, at: ViewPoint) -> Option<Hovered> {
+        self.candidate(at)
+            .filter(|link| self.available(link) == Some(true))
+    }
+
+    fn available(&self, link: &Hovered) -> Option<bool> {
+        match &link.opening {
+            Opening::Url(_) => Some(true),
+            Opening::File { path, .. } => self.lookup(path, false),
+        }
+    }
+
+    fn candidate(&self, at: ViewPoint) -> Option<Hovered> {
         let screen = &self.snapshot;
         if at.row >= screen.rows || at.col >= screen.cols {
             return None;
@@ -957,28 +1127,31 @@ impl Tab {
             None if path.starts_with('/') => PathBuf::from(path),
             None => self.working_directory()?.join(path),
         };
-        self.present(&path)
-            .then_some(Opening::File { path, line, column })
+        Some(Opening::File { path, line, column })
     }
 
-    /// Whether a file is there, as far as can be learnt at once: a file system that
-    /// takes long to answer (a server gone away) is taken to have nothing.
-    fn present(&self, path: &Path) -> bool {
-        let now = Instant::now();
-        if let Some((there, when)) = self.known.borrow().get(path) {
-            if now.duration_since(*when) < KNOWN_FOR {
-                return *there;
-            }
-        }
-        let Some(there) = self.checker.exists(path, LOOK_WAIT) else {
-            return false;
-        };
+    fn lookup(&self, path: &Path, directory: bool) -> Option<bool> {
+        let key = (path.to_owned(), directory);
         let mut known = self.known.borrow_mut();
-        if known.len() >= MOST_KNOWN {
-            known.clear();
+        match known.get(&key) {
+            Some(Some((answer, when))) if when.elapsed() < KNOWN_FOR => return Some(*answer),
+            Some(None) => return None,
+            _ => (),
         }
-        known.insert(path.to_owned(), (there, now));
-        there
+        if known.len() >= MOST_KNOWN {
+            known.retain(|_, value| value.is_none());
+        }
+        let (tx, mailbox, reply) = (self.answers.0.clone(), self.mailbox.clone(), key.clone());
+        if self.checker.inspect(path, directory, move |exists| {
+            if tx.send((reply, exists)).is_ok() {
+                mailbox.send(SessionEvent::Wake);
+            }
+        }) {
+            known.insert(key, None);
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// The window's title: the program's, with `●` before it while the tab is marked
@@ -1055,7 +1228,7 @@ impl Tab {
             links::file_url_path(said).or_else(|| said.starts_with('/').then(|| said.to_owned()))
         });
         said.map(PathBuf::from)
-            .filter(|folder| self.checker.folder(folder, LOOK_WAIT) == Some(true))
+            .filter(|folder| self.lookup(folder, true) == Some(true))
             .or_else(|| platform::process_directory(self.session.pid()))
     }
 
@@ -1107,10 +1280,41 @@ pub fn clean_title(tab_title: Option<&str>, title: Option<&str>) -> String {
         .unwrap_or_else(|| "termy".into())
 }
 
+/// A temporary view. Remember only overwritten cells and undo overlapping
+/// changes in reverse order, even if the drawable or encoder fails.
+struct Shown<'a> {
+    screen: &'a mut Snapshot,
+    damage: &'a [bool],
+    original_cursor: Option<termy::session::ScreenCursor>,
+    original_rows: usize,
+    original_cells: usize,
+    original_wrapped: usize,
+    undo: Vec<(usize, Cell)>,
+}
+
+impl Deref for Shown<'_> {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot {
+        self.screen
+    }
+}
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        self.screen.cursor = self.original_cursor;
+        self.screen.rows = self.original_rows;
+        self.screen.cells.truncate(self.original_cells);
+        self.screen.wrapped.truncate(self.original_wrapped);
+        for &(at, cell) in self.undo.iter().rev() {
+            self.screen.cells[at] = cell;
+        }
+    }
+}
+
 /// Writes `text` into the cells from the cursor, underlined, in the colors of the
 /// screen, and puts the cursor after it. What does not fit the line is left out; with
 /// no cursor shown there is nowhere to put it.
-fn compose(screen: &mut Snapshot, text: &str) {
+fn compose(screen: &mut Snapshot, text: &str, undo: &mut Vec<(usize, Cell)>) {
     let Some(mut cursor) = screen.cursor else {
         return;
     };
@@ -1135,6 +1339,9 @@ fn compose(screen: &mut Snapshot, text: &str) {
             cluster: 0,
             link: 0,
         };
+        for index in at..at + width {
+            undo.push((index, screen.cells[index]));
+        }
         screen.cells[at] = cell;
         if width == 2 {
             screen.cells[at + 1] = Cell {
@@ -1150,22 +1357,22 @@ fn compose(screen: &mut Snapshot, text: &str) {
 }
 
 /// Underlines the cells of a hovered link.
-fn underline(screen: &mut Snapshot, cells: Underlined) {
+fn underline(screen: &mut Snapshot, cells: Underlined, undo: &mut Vec<(usize, Cell)>) {
+    let mut mark = |index: usize, cell: &mut Cell| {
+        undo.push((index, *cell));
+        cell.underline = Underline::Single;
+    };
     match cells {
-        Underlined::Link(index) => {
-            for cell in screen.cells.iter_mut().filter(|cell| cell.link == index) {
-                cell.underline = Underline::Single;
+        Underlined::Link(link) => {
+            for (index, cell) in screen.cells.iter_mut().enumerate() {
+                if cell.link == link {
+                    mark(index, cell);
+                }
             }
         }
         Underlined::Cells(start, end) => {
-            let end = end.min(screen.cells.len());
-            for cell in screen
-                .cells
-                .get_mut(start.min(end)..end)
-                .into_iter()
-                .flatten()
-            {
-                cell.underline = Underline::Single;
+            for index in start..end.min(screen.cells.len()) {
+                mark(index, &mut screen.cells[index]);
             }
         }
     }
@@ -1189,7 +1396,9 @@ fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
         cluster: 0,
         link: 0,
     };
-    let mut row = vec![blank; cols];
+    let start = screen.cells.len();
+    screen.cells.resize(start + cols, blank);
+    let row = &mut screen.cells[start..];
     let mut col = 0;
     let mut cut = false;
     for c in std::iter::once(' ').chain(message.chars().filter(|c| !c.is_control())) {
@@ -1225,7 +1434,6 @@ fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
         }
         row[last] = Cell { c: '…', ..blank };
     }
-    screen.cells.extend(row);
     screen.rows += 1;
     screen.wrapped.push(false);
 }
@@ -1412,6 +1620,31 @@ mod tests {
         assert_eq!(rig.tab.frame(now), Frame::Drawn);
         assert_eq!(rig.tab.size(), SIZE);
         assert_eq!(rig.tab.grid(), rig.tab.geometry().grid_for(SIZE.0, SIZE.1));
+    }
+
+    #[test]
+    fn window_width_changes_leave_reflow_to_the_reader() {
+        for alt in ["", r"printf '\033[?1049h';"] {
+            let script = format!("yes row | head -n 200; {alt} printf ready; exec sleep 30");
+            let mut rig = rig(&script, SIZE);
+            rig.shows("ready");
+            let session = Arc::clone(rig.tab.session());
+            let before = session.size();
+            // Reserve the reader's turn while leaving the engine itself free.
+            let lease = session.term().lease();
+            for width in [510, 570, 430] {
+                rig.tab.resized((width, SIZE.1), 1.0);
+                assert_eq!(
+                    session.size(),
+                    before,
+                    "window reflowed history on the UI thread"
+                );
+            }
+            drop(lease);
+            assert!(session.settle(Duration::from_secs(3)));
+            assert_eq!(rig.tab.grid(), rig.tab.geometry().grid_for(430, SIZE.1));
+            assert!(session.screen_text().contains("ready"));
+        }
     }
 
     #[test]
@@ -1676,6 +1909,52 @@ mod tests {
     }
 
     #[test]
+    fn find_keeps_paste_composition_and_key_releases_out_of_the_pty() {
+        let mut rig = rig("printf 'needle'; stty raw -echo; exec cat", SIZE);
+        rig.shows("needle");
+        let original = rig.tab.grid();
+        assert!(rig.tab.perform(&Action::Find));
+        rig.tab.paste("ne");
+        rig.tab.text_typed("ed");
+        for c in ['l', 'e'] {
+            let key = KeyInput::press(Key::Char(c), none());
+            rig.tab.key(key.clone());
+            rig.tab.key(KeyInput {
+                action: KeyAction::Release,
+                ..key
+            });
+        }
+        assert!(rig.tab.session.settle(Duration::from_secs(3)));
+        assert_eq!(selected(&rig.tab), "needle\n");
+        rig.tab.key(KeyInput::press(Key::Escape, none()));
+        assert!(rig.tab.session.settle(Duration::from_secs(3)));
+        assert_eq!(rig.tab.grid(), original);
+        rig.tab.text_typed("sentinel");
+        rig.shows("sentinel");
+        assert_eq!(rig.tab.session.screen_text().trim(), "needlesentinel");
+    }
+
+    #[test]
+    fn overlays_reuse_the_grid_and_restore_every_cell() {
+        let mut rig = rig("printf 'https://x.test/foo\\r'; exec sleep 30", SIZE);
+        rig.shows("x.test");
+        rig.tab.set_message(Some("message"));
+        rig.tab.picture().unwrap();
+        hover_over(&mut rig, 3, true);
+        rig.tab.composing("日本");
+        let original = rig.tab.snapshot.clone();
+        rig.tab.snapshot.cells.reserve(original.cols);
+        let storage = rig.tab.snapshot.cells.as_ptr();
+        let shown = rig.tab.shown();
+        assert_eq!(shown.cell(0, 0).c, '日');
+        assert_eq!(shown.rows, original.rows + 1);
+        assert_eq!(shown.cell(0, 9).underline, Underline::Single);
+        assert_eq!(shown.cells.as_ptr(), storage);
+        drop(shown);
+        assert_eq!(original, rig.tab.snapshot);
+    }
+
+    #[test]
     fn the_message_takes_the_bottom_row() {
         let mut rig = rig("printf ready; exec sleep 30", SIZE);
         rig.shows("ready");
@@ -1691,10 +1970,12 @@ mod tests {
         let colors = termy::config::Colors::default();
         let cell = shown.cell(last, 1);
         assert_eq!((cell.fg, cell.bg), (colors.background, colors.yellow));
+        drop(shown);
         // Wider than the window: cut, and it says so.
         rig.tab.set_message(Some(&"x".repeat(500)));
         let shown = rig.tab.shown();
         assert_eq!(shown.cell(shown.rows - 1, shown.cols - 1).c, '…');
+        drop(shown);
         assert_eq!(rig.tab.message(), Some("x".repeat(500).as_str()));
         rig.tab.set_message(None);
         assert_eq!(rig.tab.grid(), (cols, rows));
@@ -1769,7 +2050,7 @@ mod tests {
         to(rig, 0, col, Left, mods, Instant::now());
     }
 
-    fn underlined(tab: &Tab) -> Vec<usize> {
+    fn underlined(tab: &mut Tab) -> Vec<usize> {
         let shown = tab.shown();
         (0..shown.cols)
             .filter(|&col| shown.cell(0, col).underline != Underline::None)
@@ -1781,19 +2062,19 @@ mod tests {
         let mut rig = rig("printf 'see https://example.com/a.'; exec sleep 30", SIZE);
         rig.shows("example");
         hover_over(&mut rig, 13, true);
-        assert_eq!(underlined(&rig.tab), (4..25).collect::<Vec<_>>());
+        assert_eq!(underlined(&mut rig.tab), (4..25).collect::<Vec<_>>());
         assert_eq!(rig.tab.pointer(), Pointer::Hand);
         assert_eq!(
             rig.tab.link_at_pointer(),
             Some(Opening::Url("https://example.com/a".into()))
         );
         hover_over(&mut rig, 13, false);
-        assert!(underlined(&rig.tab).is_empty());
+        assert!(underlined(&mut rig.tab).is_empty());
         assert_eq!(rig.tab.pointer(), Pointer::Text);
         assert_eq!(rig.tab.link_at_pointer(), None);
         // Cmd pressed with the pointer still.
         rig.tab.hover(true);
-        assert_eq!(underlined(&rig.tab), (4..25).collect::<Vec<_>>());
+        assert_eq!(underlined(&mut rig.tab), (4..25).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1808,7 +2089,7 @@ mod tests {
             rig.tab.link_at_pointer(),
             Some(Opening::Url("https://x.test/".into()))
         );
-        assert_eq!(underlined(&rig.tab), (0..14).collect::<Vec<_>>());
+        assert_eq!(underlined(&mut rig.tab), (0..14).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1824,6 +2105,12 @@ mod tests {
         let mut rig = rig(&script, SIZE);
         rig.shows("missing");
         hover_over(&mut rig, 2, true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rig.tab.link_at_pointer().is_none() {
+            assert!(Instant::now() < deadline, "file never became a link");
+            let _ = rig.woken.recv_timeout(ms(20));
+            rig.tab.mail();
+        }
         let found = rig.tab.link_at_pointer();
         let canonical = folder.canonicalize().unwrap();
         let _ = std::fs::remove_dir_all(&folder);
@@ -1849,7 +2136,7 @@ mod tests {
         for col in [3, 12] {
             hover_over(&mut rig, col, true);
             assert_eq!(rig.tab.link_at_pointer(), None, "at {col}");
-            assert!(underlined(&rig.tab).is_empty(), "at {col}");
+            assert!(underlined(&mut rig.tab).is_empty(), "at {col}");
         }
     }
 
@@ -1864,7 +2151,10 @@ mod tests {
         rig.tab.checker = links::Checker::looking(4, slow);
         let asked = Instant::now();
         hover_over(&mut rig, 2, true);
-        assert!(asked.elapsed() < ms(200), "{:?}", asked.elapsed());
+        let elapsed = asked.elapsed();
+        eprintln!("slow filesystem hover returned in {elapsed:?}");
+        assert!(elapsed < ms(100), "{elapsed:?}");
+        assert!(rig.tab.known.borrow().values().any(Option::is_none));
         assert_eq!(rig.tab.link_at_pointer(), None);
         assert_ne!(rig.tab.pointer(), Pointer::Hand);
     }

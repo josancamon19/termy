@@ -94,6 +94,40 @@ pub fn frame_size(cols: usize, rows: usize, metrics: &Metrics, padding: (u32, u3
 
 /// Clears `frame` and fills it with what `snapshot` shows.
 pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, frame: &mut Frame) {
+    build_rows(snapshot, look, glyphs, frame, None);
+}
+
+/// Cached geometry refers to positions in this renderer's glyph atlases.
+/// A drawable is still drawn in full, even when only one line changes.
+#[derive(Default)]
+pub(super) struct Rows {
+    key: Option<(Look, Rgb, usize)>,
+    lines: Vec<Row>,
+}
+
+#[derive(Default)]
+struct Row {
+    cells: Vec<Cell>,
+    under: Vec<Rect>,
+    glyphs: Vec<Quad>,
+    over: Vec<Rect>,
+}
+
+pub(super) fn build_rows(
+    snapshot: &Snapshot,
+    look: &Look,
+    glyphs: &mut dyn GlyphSource,
+    frame: &mut Frame,
+    mut cached: Option<(&mut Rows, &[bool])>,
+) {
+    if let Some((rows, _)) = &mut cached {
+        let key = Some((*look, snapshot.background, snapshot.cols));
+        if rows.key != key {
+            rows.lines.clear();
+            rows.key = key;
+        }
+        rows.lines.resize_with(snapshot.rows, Row::default);
+    }
     let metrics = &look.metrics;
     (frame.width, frame.height) = frame_size(snapshot.cols, snapshot.rows, metrics, look.padding);
     frame.background = snapshot.background;
@@ -136,6 +170,23 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
 
     let lines = snapshot.cells.chunks(snapshot.cols).take(snapshot.rows);
     for (row, line) in lines.enumerate() {
+        // The renderer can serve several tabs. Damage avoids comparing changed
+        // rows, but equality is essential for tab switches and UI overlays.
+        let save = if let Some((rows, damage)) = &mut cached {
+            let old = &mut rows.lines[row];
+            if covered.is_some_and(|(r, _)| r == row) {
+                None
+            } else if !damage[row] && old.cells == line {
+                frame.under.extend_from_slice(&old.under);
+                frame.glyphs.extend_from_slice(&old.glyphs);
+                frame.over.extend_from_slice(&old.over);
+                continue;
+            } else {
+                Some((old, frame.under.len(), frame.glyphs.len(), frame.over.len()))
+            }
+        } else {
+            None
+        };
         let y = top(row);
         // The cells in one background color so far: where they start, and the color.
         let mut run: Option<(usize, Rgb)> = None;
@@ -221,6 +272,19 @@ pub fn build(snapshot: &Snapshot, look: &Look, glyphs: &mut dyn GlyphSource, fra
             }
         }
         close(&mut run, line.len());
+        // A cluster index is local to this snapshot. Never reuse it as a key.
+        if let Some((old, under, glyphs, over)) = save {
+            if line.iter().all(|cell| cell.cluster == 0) {
+                old.cells.clear();
+                old.cells.extend_from_slice(line);
+                old.under.clear();
+                old.under.extend_from_slice(&frame.under[under..]);
+                old.glyphs.clear();
+                old.glyphs.extend_from_slice(&frame.glyphs[glyphs..]);
+                old.over.clear();
+                old.over.extend_from_slice(&frame.over[over..]);
+            }
+        }
     }
 
     let Some(cursor) = cursor else { return };
@@ -317,15 +381,7 @@ fn colors(cell: &Cell, look: &Look) -> (Rgb, Rgb) {
         }
     }
     if cell.flags.contains(CellFlags::DIM) {
-        // A third of the way to the background.
-        let mix = |text: u8, background: u8| {
-            ((2 * u16::from(text) + u16::from(background) + 1) / 3) as u8
-        };
-        text = Rgb::new(
-            mix(text.r, background.r),
-            mix(text.g, background.g),
-            mix(text.b, background.b),
-        );
+        text = crate::session::palette::dimmed(text, background);
     }
     (text, background)
 }
@@ -568,6 +624,109 @@ mod tests {
         }
     }
 
+    /// Real CoreText glyph lookup and list building, even on a Mac without
+    /// Metal. Each timing is paired with a full rebuild of the same cells.
+    #[test]
+    #[ignore = "measure CPU rendering in release mode"]
+    fn cpu_frame_latency() {
+        use crate::render::{font::Fonts, glyphs::GlyphCache};
+        use std::time::Instant;
+        let mut cache = GlyphCache::new(Fonts::load(&crate::config::FontConfig::default(), 1.).0);
+        let mut snapshot = screen(379, 78);
+        for (n, cell) in snapshot.cells.iter_mut().enumerate() {
+            cell.c = (33 + n % 94) as u8 as char;
+            cell.flags.set(CellFlags::BOLD, n % 5 == 0);
+            if n % 11 == 0 {
+                cell.bg = RED;
+            }
+        }
+        let look = Look {
+            metrics: cache.metrics(),
+            ..look()
+        };
+        let (mut rows, mut full, mut partial) =
+            (Rows::default(), Frame::default(), Frame::default());
+        let (mut all, mut one) = (Vec::new(), Vec::new());
+        for step in 0..205 {
+            let mut damage = [false; 78];
+            damage[step % 78] = true;
+            put(&mut snapshot, step % 78, step % 379, 'a');
+            cache.begin_frame();
+            let start = Instant::now();
+            build(&snapshot, &look, &mut cache, &mut full);
+            let elapsed = start.elapsed();
+            let start = Instant::now();
+            build_rows(
+                &snapshot,
+                &look,
+                &mut cache,
+                &mut partial,
+                Some((&mut rows, &damage)),
+            );
+            let single = start.elapsed();
+            assert!(partial == full, "frame {step} differs");
+            assert!(!cache.left_out() && !cache.started_over());
+            if step >= 5 {
+                all.push(elapsed.as_secs_f64() * 1000.);
+                one.push(single.as_secs_f64() * 1000.);
+            }
+        }
+        let full = crate::perf::report("CPU full frame", &all);
+        let row = crate::perf::report("CPU single row", &one);
+        assert!(
+            row < full * 0.9 && full < 4.,
+            "full {full} ms, one row {row} ms"
+        );
+    }
+
+    #[test]
+    fn only_changed_rows_are_rebuilt_and_the_lists_match_a_full_redraw() {
+        let mut snapshot = screen(12, 6);
+        for row in 0..6 {
+            put(&mut snapshot, row, 3, 'z').underline = Underline::Double;
+            put(&mut snapshot, row, 5, 'q').bg = RED;
+        }
+        let mut rows = Rows::default();
+        let mut frame = Frame::default();
+        let mut look = look();
+        for step in 0..9 {
+            let mut fake = Fake::default();
+            let mut damage = [false; 6];
+            match step {
+                1 => {
+                    put(&mut snapshot, 1, 3, 'y');
+                    damage[1] = true;
+                }
+                2 => snapshot.cursor = cursor(3, 3, CursorStyle::Block),
+                3 => snapshot.cursor = cursor(4, 5, CursorStyle::Block),
+                // There is no engine damage for overlays or a switch between tabs.
+                4 => snapshot.cells[3].flags |= CellFlags::SELECTED,
+                5 => look.selection = RED,
+                6 => {
+                    snapshot.clusters.push("ź".into());
+                    snapshot.cells[3].cluster = 1;
+                }
+                7 => snapshot.clusters[0] = "z̀".into(),
+                8 => look.padding.0 += 2,
+                _ => (),
+            }
+            build_rows(
+                &snapshot,
+                &look,
+                &mut fake,
+                &mut frame,
+                Some((&mut rows, &damage)),
+            );
+            assert_eq!(frame, built(&snapshot, &look).0, "step {step}");
+            if step == 1 {
+                assert_eq!(fake.asked.len(), 2);
+            }
+            if step == 7 {
+                assert_eq!(fake.asked[0].1.as_deref(), Some("z̀"));
+            }
+        }
+    }
+
     #[test]
     fn rectangles_and_quads_have_the_layout_the_gpu_reads() {
         assert_eq!(
@@ -683,7 +842,15 @@ mod tests {
     }
 
     #[test]
-    fn dim_text_moves_a_third_of_the_way_to_its_background() {
+    fn ansi_black_is_visible_but_distinct_from_bright_black() {
+        let theme = crate::config::Colors::default();
+        assert!(contrast(theme.black, theme.background) >= 3.0);
+        assert!(contrast(theme.black, theme.bright_black) >= 1.4);
+        assert!(contrast(theme.black, theme.selection) < SELECTED_CONTRAST);
+    }
+
+    #[test]
+    fn dim_text_moves_a_quarter_of_the_way_to_its_background() {
         let mut s = screen(80, 24);
         put(&mut s, 0, 0, 'a').flags = CellFlags::DIM;
         let cell = put(&mut s, 0, 1, 'b');
@@ -694,17 +861,17 @@ mod tests {
         // is dimmed towards the selection's.
         put(&mut s, 0, 2, 'c').flags = CellFlags::DIM | CellFlags::INVERSE | CellFlags::SELECTED;
         let (frame, _) = built(&s, &look());
-        assert_eq!(frame.glyphs[0].color, [143, 143, 143, 255]);
-        assert_eq!(frame.glyphs[1].color, [177, 143, 143, 255]);
-        assert_eq!(frame.glyphs[2].color, [167, 167, 200, 255]);
+        assert_eq!(frame.glyphs[0].color, [160, 160, 160, 255]);
+        assert_eq!(frame.glyphs[1].color, [185, 160, 160, 255]);
+        assert_eq!(frame.glyphs[2].color, [188, 188, 212, 255]);
         // Its lines are dim with it.
         let mut s = screen(80, 24);
         let cell = put(&mut s, 0, 0, 'a');
         cell.flags = CellFlags::DIM | CellFlags::STRIKEOUT;
         cell.underline = Underline::Single;
         let (frame, _) = built(&s, &look());
-        assert_eq!(frame.over[0].color, [143, 143, 143, 255]);
-        assert_eq!(frame.over[1].color, [143, 143, 143, 255]);
+        assert_eq!(frame.over[0].color, [160, 160, 160, 255]);
+        assert_eq!(frame.over[1].color, [160, 160, 160, 255]);
     }
 
     #[test]
@@ -919,9 +1086,9 @@ mod tests {
             colors(&cell(theme.black, CellFlags::empty()), &look),
             (theme.black, theme.background)
         );
-        // Dimmed after: a third of the way to the selection's color.
+        // Dimmed after: a quarter of the way to the selection's color.
         let (dim, _) = colors(&cell(theme.black, selected | CellFlags::DIM), &look);
-        let mix = |text: u8, back: u8| ((2 * u16::from(text) + u16::from(back) + 1) / 3) as u8;
+        let mix = |text: u8, back: u8| ((3 * u16::from(text) + u16::from(back) + 2) / 4) as u8;
         let (f, s) = (theme.foreground, theme.selection);
         assert_eq!(dim, Rgb::new(mix(f.r, s.r), mix(f.g, s.g), mix(f.b, s.b)));
     }

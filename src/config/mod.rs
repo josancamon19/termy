@@ -96,7 +96,7 @@ pub struct FontConfig {
     /// Families tried, in order, for characters the main font lacks.
     pub fallback: Vec<String>,
     /// Draw glyphs slightly bolder (macOS "font smoothing").
-    pub thicken: bool,
+    pub thicken: Option<bool>,
 }
 
 impl Default for FontConfig {
@@ -107,7 +107,7 @@ impl Default for FontConfig {
             size: 14.0,
             line_height: 1.0,
             fallback: vec!["FiraCode Nerd Font".into()],
-            thicken: false,
+            thicken: None,
         }
     }
 }
@@ -169,7 +169,7 @@ impl Default for Colors {
             cursor: Rgb::new(0xd6, 0xd9, 0xde),
             cursor_text: Rgb::new(0x0f, 0x11, 0x12),
             selection: Rgb::new(0x29, 0x36, 0x47),
-            black: Rgb::new(0x26, 0x28, 0x2b),
+            black: Rgb::new(0x5d, 0x61, 0x66),
             red: Rgb::new(0xef, 0x89, 0x87),
             green: Rgb::new(0x82, 0xcc, 0x8d),
             yellow: Rgb::new(0xe0, 0xc0, 0x71),
@@ -541,7 +541,7 @@ mod tests {
             ("Fira Code", "Light", 14.0)
         );
         assert_eq!(c.font.fallback, vec!["FiraCode Nerd Font".to_string()]);
-        assert_eq!((c.font.line_height, c.font.thicken), (1.0, false));
+        assert_eq!((c.font.line_height, c.font.thicken), (1.0, None));
         assert_eq!(
             (c.window.padding, c.window.columns, c.window.rows),
             ([12.0, 10.0], 120, 36)

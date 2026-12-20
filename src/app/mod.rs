@@ -5,6 +5,7 @@
 mod automation;
 mod keymap;
 mod renderers;
+mod spare;
 mod start;
 mod tab;
 mod tabs;
@@ -198,6 +199,8 @@ pub fn run() -> ExitCode {
             log,
         }),
         tabs: Tabs::default(),
+        spare: None,
+        shell_requested: args.program.is_none(),
         renderers: None,
         proxy,
         message,
@@ -234,6 +237,8 @@ struct App {
     /// What the first tab is made of, until its window is open.
     first: Option<First>,
     tabs: Tabs<WindowId, Open>,
+    spare: Option<Receiver<spare::Shell>>,
+    shell_requested: bool,
     /// What draws, made with the first window and shared by every tab.
     renderers: Option<Rc<Renderers>>,
     /// What wakes the event loop for a tab's news.
@@ -374,6 +379,9 @@ impl App {
             self.attend(id);
         }
         self.watch();
+        if !changes.close && (self.shell_requested || !self.config.shell.program.is_empty()) {
+            self.replenish();
+        }
         if changes.close {
             self.close(event_loop, id);
         }
@@ -448,6 +456,14 @@ impl App {
         };
         self.renderers = Some(Rc::clone(&renderers));
         self.bindings = Rc::new(bindings);
+        let restart = self.config.shell != config.shell
+            || font_changed
+            || self.config.colors != config.colors
+            || self.config.cursor != config.cursor
+            || self.config.scrollback != config.scrollback;
+        if restart {
+            self.discard_spare();
+        }
         self.config = Rc::clone(&config);
         for id in self.tabs.keys() {
             let Some(open) = self.tabs.get_mut(&id) else {
@@ -479,6 +495,9 @@ impl App {
             open.window.set_title(&open.tab.title());
         }
         self.count_marked();
+        if restart && (self.shell_requested || !self.config.shell.program.is_empty()) {
+            self.replenish();
+        }
         warning
     }
 
@@ -577,22 +596,6 @@ impl App {
         drop(renderer);
 
         // The program, told the grid of the window.
-        let number = self.tabs.next_number();
-        let mailbox = Arc::new(Mailbox::new(wake(&self.proxy, number)));
-        #[cfg(feature = "automation")]
-        let log = Arc::new(termy::control::EventLog::default());
-        let mut sink: Arc<dyn EventSink> = Arc::clone(&mailbox) as Arc<dyn EventSink>;
-        let mut capture = 0;
-        #[cfg(feature = "automation")]
-        if self.socket.is_some() {
-            sink = Arc::new(automation::Both {
-                mailbox: Arc::clone(&mailbox),
-                log: Arc::clone(&log),
-            });
-            capture = automation::CAPTURE;
-        }
-        #[cfg(not(feature = "automation"))]
-        let _ = (&mut sink, &mut capture);
         let inner = window.inner_size();
         let geometry = renderers
             .get(config.font.size, window.scale_factor())?
@@ -606,12 +609,13 @@ impl App {
             cell_width: pixels(geometry.cell.0),
             cell_height: pixels(geometry.cell.1),
         };
-        let mut options = SessionOptions::for_window(&config, grid, folder, None);
-        options.capture_raw = capture;
-        let name = options.spawn.program.clone();
-        let session = Session::spawn(options, sink)
-            .map(Arc::new)
-            .map_err(|error| format!("cannot start {name}: {error}"))?;
+        let spare::Shell {
+            session,
+            mailbox,
+            #[cfg(feature = "automation")]
+            log,
+            ..
+        } = self.next_shell(grid, folder)?;
 
         let mut tab = Tab::new(
             session,
@@ -664,6 +668,8 @@ impl App {
         if changes.close {
             self.close(event_loop, id);
         }
+        self.shell_requested = true;
+        self.replenish();
         Ok(id)
     }
 
@@ -733,6 +739,10 @@ impl App {
             open.window.set_title(title);
         }
         let focused = open.tab.focused();
+        show_pointer(open);
+        if let Some(opening) = open.tab.take_opening() {
+            self.open_link(opening);
+        }
         self.clipboard(&changes, focused);
         self.wrote |= changes.redraw;
         if changes.attention {
@@ -1147,7 +1157,12 @@ impl App {
 
     /// After the event loop: every program left is hung up, and nothing is waited
     /// for, neither programs nor windows.
-    fn end(self) -> ExitCode {
+    fn end(mut self) -> ExitCode {
+        if let Some(rx) = self.spare.take() {
+            if let Ok(shell) = rx.try_recv() {
+                shell.session.hang_up();
+            }
+        }
         for open in self.tabs.values() {
             open.tab.session().hang_up();
         }
@@ -1296,11 +1311,7 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut drawn = false;
-        for id in self.tabs.keys() {
-            let number = self.tabs.number(&id);
-            let Some(open) = self.tabs.get_mut(&id) else {
-                continue;
-            };
+        for (number, open) in self.tabs.numbered_mut() {
             if !open.dropped.is_empty() {
                 let dropped = std::mem::take(&mut open.dropped);
                 open.tab.paste_paths(&dropped);
@@ -1316,7 +1327,7 @@ impl ApplicationHandler<UserEvent> for App {
             let mut frame = open.tab.frame(now);
             if frame == Frame::Drawn {
                 drawn = true;
-                if let (Some(made), Some(number)) = (open.made.take(), number) {
+                if let Some(made) = open.made.take() {
                     trace::tab_drawn(number, made.elapsed());
                 }
                 // And when the next is due, if this one left something out.

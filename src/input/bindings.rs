@@ -23,6 +23,7 @@ pub enum Action {
     GoToTab(u8),
     Copy,
     Paste,
+    Find,
     /// Clears the screen and the scrollback.
     Clear,
     FontBigger,
@@ -51,6 +52,7 @@ impl Action {
             "previous_tab" => Action::PreviousTab,
             "copy" => Action::Copy,
             "paste" => Action::Paste,
+            "find" => Action::Find,
             "clear" => Action::Clear,
             "font_bigger" => Action::FontBigger,
             "font_smaller" => Action::FontSmaller,
@@ -79,6 +81,7 @@ impl Action {
             Action::GoToTab(tab) => return format!("go_to_tab_{tab}"),
             Action::Copy => "copy",
             Action::Paste => "paste",
+            Action::Find => "find",
             Action::Clear => "clear",
             Action::FontBigger => "font_bigger",
             Action::FontSmaller => "font_smaller",
@@ -172,6 +175,7 @@ fn defaults() -> HashMap<(Mods, Key), Action> {
         ((CTRL | SHIFT, Key::Tab), PreviousTab),
         ((CMD, Key::Char('c')), Copy),
         ((CMD, Key::Char('v')), Paste),
+        ((CMD, Key::Char('f')), Find),
         ((CMD, Key::Char('k')), Clear),
         // Cmd with the key that has both = and +, with and without Shift, and with a
         // + key that needs no Shift, as other keyboards have.
@@ -248,6 +252,7 @@ mod tests {
             PreviousTab,
             Copy,
             Paste,
+            Find,
             Clear,
             FontBigger,
             FontSmaller,
@@ -277,6 +282,7 @@ mod tests {
             ("ctrl+shift+tab", PreviousTab),
             ("cmd+c", Copy),
             ("cmd+v", Paste),
+            ("cmd+f", Find),
             ("cmd+k", Clear),
             ("cmd+=", FontBigger),
             ("cmd+shift+=", FontBigger),
@@ -309,7 +315,7 @@ mod tests {
         }
         // And nothing else: these are the program's, or the system's.
         assert_eq!(bindings.len(), table.len() + 9);
-        assert_eq!(bindings.len(), 37);
+        assert_eq!(bindings.len(), 38);
         for shortcut in [
             "shift+enter",
             "enter",
@@ -329,7 +335,7 @@ mod tests {
     #[test]
     fn the_default_config_file_binds_nothing_more() {
         let config = config::parse(config::DEFAULT_CONFIG_TOML).unwrap();
-        assert_eq!(Bindings::new(&config.keys).unwrap().len(), 37);
+        assert_eq!(Bindings::new(&config.keys).unwrap().len(), 38);
     }
 
     #[test]
@@ -349,11 +355,11 @@ mod tests {
         assert_eq!(get(&bindings, "cmd+shift+k"), Some(&Action::Clear));
         // A shortcut that sends nothing swallows the key.
         assert_eq!(get(&bindings, "alt+left"), Some(&send(b"")));
-        assert_eq!(bindings.len(), 37 + 2 - 1);
+        assert_eq!(bindings.len(), 38 + 2 - 1);
 
         // Removing what is not there is not a mistake.
         let bindings = with(&[("cmd+shift+y", named("none"))]).unwrap();
-        assert_eq!(bindings.len(), 37);
+        assert_eq!(bindings.len(), 38);
         assert!(!bindings.is_empty());
     }
 

@@ -238,7 +238,8 @@ fn startup_steps_are_said() {
         "window",
         "first frame",
     ];
-    let starter = ["fonts", "program started", "renderer"];
+    // The PTY needs accurate metrics, but the shell can start while the other faces load.
+    let starter = ["metrics", "program started", "fonts", "renderer"];
     for steps in [&main[..], &starter[..]] {
         for pair in steps.windows(2) {
             assert!(at(pair[0]) < at(pair[1]), "{pair:?}: {said}");
@@ -914,6 +915,7 @@ fn the_first_frame_comes_in_time() {
             .unwrap();
         times.push(ms);
     }
+    perf::report("Startup from main", &times);
     let (median, worst) = median_and_worst(times);
     eprintln!("first frame after main: median {median:.1} ms, worst {worst:.1} ms, over 10 starts");
     assert!(median <= 150.0, "the first frame came after {median:.1} ms");
@@ -928,10 +930,21 @@ fn a_key_is_on_screen_in_time() {
         &["/bin/sh", "-c", "printf ready; exec cat"],
     );
     app.wait("ready");
-    for _ in 0..200 {
+    for key in 1..=200 {
         tap(&app, code::A, "a", "a", "");
-        // Time for the frame that shows it, so that each key has its own.
-        thread::sleep(Duration::from_millis(15));
+        // Synchronize with the actual submission even on a busy runner.
+        let start = Instant::now();
+        while app
+            .stderr()
+            .lines()
+            .filter(|line| line.starts_with("[key] "))
+            .count()
+            < key
+        {
+            assert!(start.elapsed() < PATIENCE, "no frame for key {key}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(15).saturating_sub(start.elapsed()));
     }
     let deadline = Instant::now() + PATIENCE;
     let lines = loop {
@@ -957,6 +970,7 @@ fn a_key_is_on_screen_in_time() {
         totals.push(number(total));
         waits.push(number(wait));
     }
+    perf::report("Key to submission", &totals);
     let (median, worst) = median_and_worst(totals);
     let (wait_median, wait_worst) = median_and_worst(waits);
     eprintln!(
@@ -1143,24 +1157,25 @@ fn a_new_tab_starts_where_the_config_says() {
 
 #[test]
 fn a_new_tabs_program_gets_nothing_of_the_app() {
-    // What `ls` lists for a program that has only its standard descriptors (ls opens
-    // two of its own).
-    let list = "ls /dev/fd | tr '\\n' ' '";
-    let baseline = Command::new("/bin/sh")
-        .args(["-c", list])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let baseline = String::from_utf8_lossy(&baseline.stdout).trim().to_string();
+    // Check the actual descriptors after listdir closes its directory.
+    // A second child of this parallel test harness may inherit unrelated
+    // temporary pipes, so it cannot serve as the expected descriptor set.
+    let list = r#"/usr/bin/python3 -I -c 'import os; print(*sorted(int(x) for x in os.listdir("/dev/fd") if os.path.exists("/dev/fd/"+x)))'"#;
     let app = App::start(Some(SHELL), &["/bin/sh"]);
     app.act("new_tab");
     app.wait(PROMPT);
     app.ok(&Request::Send {
         text: format!("{list}; echo E''ND\n"),
     });
-    let screen = app.wait("(?m)^([0-9]+ )+END$");
-    let listing = screen.lines().find(|line| line.ends_with(" END")).unwrap();
-    assert_eq!(listing.trim_end_matches("END").trim(), baseline);
+    let screen = app.wait("(?m)^([0-9]+ )*[0-9]+\nEND$");
+    assert_eq!(
+        screen
+            .lines()
+            .rev()
+            .skip_while(|line| *line != "END")
+            .nth(1),
+        Some("0 1 2")
+    );
 }
 
 #[test]
@@ -1237,6 +1252,7 @@ fn a_new_tab_is_drawn_in_time() {
         .collect();
     times.sort_by(f64::total_cmp);
     assert_eq!(times.len(), 10, "{said}");
+    perf::report("New tab first frame", &times);
     let median = (times[4] + times[5]) / 2.0;
     eprintln!(
         "new tab to its first frame: median {median:.1} ms, worst {:.1} ms",
@@ -1690,4 +1706,194 @@ fn dropped_files_are_pasted_once_together() {
     });
     let seen = r"ready^[[200~/tmp/a.png /tmp/b\ c.txt /tmp/d ^[[201~";
     app.wait(&format!("^{}$", literally(seen)));
+}
+
+#[test]
+fn prewarm_hands_over_one_ready_shell_and_replaces_it() {
+    let app = App::start(
+        Some("[shell]\nprewarm=false\n"),
+        &["/bin/sh", "-c", "printf first; exec sleep 60"],
+    );
+    app.wait("first");
+    let record = app.folder.join("shells");
+    std::fs::write(
+        app.folder.join(".zshrc"),
+        "echo $$ >> $HOME/shells\nPROMPT=warm-$$\n",
+    )
+    .unwrap();
+    let pids = || {
+        std::fs::read_to_string(&record)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let warm = "[shell]\nprogram='/bin/zsh'\nargs=[]\nprewarm=true\n";
+    save(&app, warm);
+    for n in 1..=2 {
+        let until = Instant::now() + Duration::from_secs(3);
+        while pids().len() < n && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pids().len(), n, "one spare at a time");
+        let pid = pids()[n - 1].clone();
+        app.act("new_tab");
+        app.wait(&format!("warm-{pid}"));
+        app.ok(&Request::Send {
+            text: "echo ready-now\r".into(),
+        });
+        app.wait("^ready-now$");
+    }
+    let until = Instant::now() + Duration::from_secs(3);
+    while pids().len() < 3 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pids().len(), 3, "the second adoption replenishes its spare");
+    save(
+        &app,
+        "[colors]\nbackground='#112233'\n[shell]\nprogram='/bin/zsh'\nargs=[]\nprewarm=false\n",
+    );
+    app.wait_for_window(|w| w["background"] == "#112233");
+    let before = pids().len();
+    app.act("new_tab");
+    app.wait("warm-");
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(pids().len(), before + 1, "disabled prewarm spawned a shell");
+}
+
+#[test]
+fn a_configured_command_is_never_run_speculatively() {
+    let app = App::start(
+        Some(
+            "[shell]\nprogram='/bin/sh'\nargs=['-c','touch \"$HOME/ran\"; echo custom; exec sleep 30']\n",
+        ),
+        &["/bin/sh", "-c", "printf first; exec sleep 30"],
+    );
+    app.wait("first");
+    thread::sleep(Duration::from_millis(150));
+    assert!(!app.folder.join("ran").exists());
+    app.act("new_tab");
+    app.wait("custom");
+    assert!(app.folder.join("ran").exists());
+}
+
+mod perf;
+
+#[test]
+#[ignore = "measures when a prompt is actually present in a new tab"]
+fn prompt_latency() {
+    let mut medians = Vec::new();
+    for warm in [false, true] {
+        let app = App::start_with(
+            Some("[shell]\nprewarm=false\n"),
+            &[("TERMY_TRACE_STARTUP", "1")],
+            &["/bin/sh", "-c", "echo first; exec sleep 60"],
+        );
+        app.wait("first");
+        std::fs::write(
+            app.folder.join(".zshrc"),
+            "/bin/sleep 0.270\nPROMPT='PROMPT_READY> '\n",
+        )
+        .unwrap();
+        save(
+            &app,
+            &format!(
+                "[colors]\nbackground='#102030'\n[shell]\nprogram='/bin/zsh'\nargs=[]\nprewarm={warm}\n"
+            ),
+        );
+        app.wait_for_window(|w| w["background"] == "#102030");
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            if warm {
+                thread::sleep(Duration::from_millis(470));
+            }
+            let start = Instant::now();
+            app.act("new_tab");
+            while !app
+                .ok(&Request::Text { history: false })
+                .contains("PROMPT_READY")
+            {
+                assert!(start.elapsed() < PATIENCE);
+                thread::sleep(Duration::from_millis(1));
+            }
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        let label = if warm {
+            "Prewarmed prompt"
+        } else {
+            "Cold prompt"
+        };
+        medians.push(perf::report(label, &times));
+    }
+    assert!(
+        medians[1] < medians[0] * 0.6,
+        "warm and cold prompt timing {medians:?}"
+    );
+}
+
+/// The first line identifies the specific key the child has processed. An
+/// unrelated redraw from the stream must never acknowledge an input event.
+fn streaming_keys(count: usize) -> Vec<f64> {
+    let child = r#"
+import os, select, tty, time
+tty.setraw(0)
+ack = tick = 0
+end = time.monotonic() + 45
+while time.monotonic() < end:
+    tick += 1
+    body = (b'\x1b[36m' + bytes([65 + tick % 26]) * 90 + b'\x1b[0m\r\n') * 18
+    os.write(1, b'\x1b[?2026h\x1b[HACK %05d TICK %08d\r\n' % (ack, tick) + body + b'\x1b[?2026l')
+    if select.select([0], [], [], 0.002)[0]:
+        if os.read(0, 1) != b'a':
+            raise ValueError('unexpected key')
+        ack += 1
+"#;
+    let app = App::start_with(
+        None,
+        &[("TERMY_TRACE_KEYS", "1")],
+        &["/usr/bin/python3", "-I", "-c", child],
+    );
+    app.wait("ACK 00000");
+    let mut timings = Vec::with_capacity(count);
+    let mut tick = 0;
+    for key in 1..=count {
+        let wanted = format!("ACK {key:05} TICK ");
+        let start = Instant::now();
+        tap(&app, code::A, "a", "a", "");
+        loop {
+            let window = app.window();
+            let submitted = window["submitted_row"].as_str().unwrap_or_default();
+            if let Some(rest) = submitted.strip_prefix(&wanted) {
+                let next = rest.trim().parse::<usize>().unwrap();
+                assert!(next > tick);
+                tick = next;
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "no submitted frame for {wanted}, got {submitted:?}"
+            );
+            thread::sleep(Duration::from_micros(200));
+        }
+        timings.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    assert!(tick > count, "the stream made no progress between keys");
+    timings
+}
+
+#[test]
+fn streaming_output_preserves_each_key_and_its_echo() {
+    streaming_keys(10);
+}
+
+#[test]
+#[ignore = "100 distinct echoes while redrawing eighteen lines at a time"]
+fn streaming_key_latency() {
+    let times = streaming_keys(100);
+    let median = perf::report("Streaming echo incl socket", &times);
+    assert!(median < 40., "slow input under load: {median} ms");
+    assert!(
+        times.iter().filter(|&&t| t > 100.).count() <= 1,
+        "repeated stalls over 100 ms"
+    );
 }

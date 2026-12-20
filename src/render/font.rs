@@ -127,6 +127,16 @@ impl Fonts {
     /// Loads the configured font at `scale` pixels a point. The second value is a
     /// sentence for the user when the font is not what they asked for.
     pub fn load(config: &FontConfig, scale: f32) -> (Fonts, Option<String>) {
+        Self::load_with_metrics(config, scale, |_| {})
+    }
+
+    /// Report the cell metrics as soon as the regular face is ready. The shell
+    /// can initialize while CoreText loads other styles and fallback families.
+    pub fn load_with_metrics(
+        config: &FontConfig,
+        scale: f32,
+        ready: impl FnOnce(Metrics),
+    ) -> (Fonts, Option<String>) {
         let size = f64::from(config.size) * f64::from(scale);
         let size = if size.is_finite() {
             size.max(1.0)
@@ -153,6 +163,8 @@ impl Fonts {
             }
         };
 
+        let metrics = measure(&regular, size, config.line_height);
+        ready(metrics);
         let or_slanted = |found: Option<CTFont>, upright: &CTFont| match found {
             Some(font) => Face {
                 font,
@@ -174,10 +186,12 @@ impl Fonts {
         let fallbacks = config.fallback.iter();
         let fallbacks = fallbacks.filter_map(|family| face(family, &config.style, size));
         let fonts = Fonts {
-            metrics: measure(&regular, size, config.line_height),
+            metrics,
             faces: [upright(regular), upright(bold), italic, bold_italic],
             fallbacks: fallbacks.map(|(font, _)| font).collect(),
-            thicken: config.thicken,
+            thicken: config
+                .thicken
+                .unwrap_or_else(|| scale == 1.0 && config.style.eq_ignore_ascii_case("Light")),
             remembered: HashMap::new(),
         };
         (fonts, warning)
@@ -939,10 +953,24 @@ mod tests {
     }
 
     #[test]
+    fn light_faces_get_extra_weight_only_at_one_pixel_per_point() {
+        let mut config = FontConfig::default();
+        assert!(Fonts::load(&config, 1.).0.thicken);
+        assert!(!Fonts::load(&config, 2.).0.thicken);
+        config.thicken = Some(false);
+        assert!(!Fonts::load(&config, 1.).0.thicken);
+        config.thicken = Some(true);
+        assert!(Fonts::load(&config, 2.).0.thicken);
+        config.thicken = None;
+        config.style = "Regular".into();
+        assert!(!Fonts::load(&config, 1.).0.thicken);
+    }
+
+    #[test]
     fn thicken_makes_strokes_heavier() {
         let thin = menlo().rasterize("e", false, false, 1, 1).unwrap();
         let config = FontConfig {
-            thicken: true,
+            thicken: Some(true),
             ..menlo_with(&[])
         };
         let thick = Fonts::load(&config, 1.0)

@@ -1224,6 +1224,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "regex-lite",
+ "regex-syntax",
  "serde",
  "serde_json",
  "toml",

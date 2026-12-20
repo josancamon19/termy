@@ -164,31 +164,37 @@ pub fn start(
         .name("termy-starter".into())
         .spawn(move || {
             let scale = platform::main_display_scale();
-            let (fonts, _) = Fonts::load(&config.font, scale as f32);
-            let metrics = fonts.metrics();
-            trace::step("fonts");
-            let pixels = |size: u32| u16::try_from(size).unwrap_or(u16::MAX);
-            let size = PtySize {
-                cols: config.window.columns,
-                rows: config.window.rows,
-                cell_width: pixels(metrics.cell_width),
-                cell_height: pixels(metrics.cell_height),
-            };
-            let mut options = SessionOptions::for_window(&config, size, cwd, program);
-            options.capture_raw = capture_raw;
-            let name = options.spawn.program.clone();
-            match Session::spawn(options, sink) {
-                Ok(session) => {
-                    trace::step("program started");
-                    let _ = hand.send(Started::Session(Arc::new(session)));
-                }
-                Err(error) => {
-                    let _ = hand.send(Started::Failed(format!("cannot start {name}: {error}")));
-                    return;
-                }
+            let mut started = false;
+            let (fonts, warning) =
+                Fonts::load_with_metrics(&config.font, scale as f32, |metrics| {
+                    trace::step("metrics");
+                    let pixels = |size: u32| u16::try_from(size).unwrap_or(u16::MAX);
+                    let size = PtySize {
+                        cols: config.window.columns,
+                        rows: config.window.rows,
+                        cell_width: pixels(metrics.cell_width),
+                        cell_height: pixels(metrics.cell_height),
+                    };
+                    let mut options = SessionOptions::for_window(&config, size, cwd, program);
+                    options.capture_raw = capture_raw;
+                    let name = options.spawn.program.clone();
+                    match Session::spawn(options, sink) {
+                        Ok(session) => {
+                            trace::step("program started");
+                            started = hand.send(Started::Session(Arc::new(session))).is_ok();
+                        }
+                        Err(error) => {
+                            let _ =
+                                hand.send(Started::Failed(format!("cannot start {name}: {error}")));
+                        }
+                    }
+                });
+            if !started {
+                return;
             }
-            match Renderer::new(&config, scale as f32) {
-                Ok((renderer, warning)) => {
+            trace::step("fonts");
+            match Renderer::from_fonts(&config, scale as f32, fonts) {
+                Ok(renderer) => {
                     trace::step("renderer");
                     let _ = hand.send(Started::Renderer(Box::new(renderer), scale, warning));
                 }

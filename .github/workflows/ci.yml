@@ -1,0 +1,81 @@
+name: Termy CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: termy-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.86.0
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      TERMY_METAL: required
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Rust and the Metal compiler
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [[ -d /Applications/Xcode_16.4.app ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --sdk macosx metal --version
+      - name: Check, test, benchmark and verify the app
+        run: |
+          scripts/ci.sh
+          cat target/ci/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain test and timing logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: target/ci/*.log
+          if-no-files-found: ignore
+      - name: Save the verified app and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: Termy-arm64
+          if-no-files-found: error
+          path: |
+            target/release/Termy-arm64.zip
+            target/release/Termy-arm64.zip.sha256
+            target/ci/report.md
+            target/ci/metrics.json
+
+  prerelease:
+    needs: check
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Termy-arm64
+      - name: Publish a prerelease for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum -c Termy-arm64.zip.sha256)
+          gh release create "ci-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Termy CI $GITHUB_RUN_NUMBER · ${GITHUB_SHA:0:7}" \
+            --notes-file ci/report.md release/Termy-arm64.zip \
+            release/Termy-arm64.zip.sha256 ci/metrics.json ci/report.md

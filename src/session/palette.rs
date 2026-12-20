@@ -77,11 +77,10 @@ impl Palette {
     }
 }
 
-/// `color` as faint text shows it: two thirds of the way from the background.
-fn dimmed(color: Rgb, background: Rgb) -> Rgb {
-    let mix = |color: u8, background: u8| {
-        (f32::from(color) * 0.66 + f32::from(background) * 0.34).round() as u8
-    };
+/// `color` as faint text shows it: three quarters of the way from the background.
+pub(crate) fn dimmed(color: Rgb, background: Rgb) -> Rgb {
+    let mix =
+        |color: u8, background: u8| ((3 * u16::from(color) + u16::from(background) + 2) / 4) as u8;
     Rgb::new(
         mix(color.r, background.r),
         mix(color.g, background.g),
@@ -119,10 +118,10 @@ mod tests {
     }
 
     #[test]
-    fn dim_colors_blend_two_thirds_toward_the_color() {
+    fn dim_colors_blend_three_quarters_toward_the_color() {
         let c = crate::config::Config::default().colors;
         let p = Palette::from_config(&c);
-        let mix = |a: u8, b: u8| ((a as f32) * 0.66 + (b as f32) * 0.34).round() as u8;
+        let mix = |a: u8, b: u8| ((a as f32) * 0.75 + (b as f32) * 0.25).round() as u8;
         assert_eq!(
             p.get(DIM_BLACK + 1),
             Rgb::new(
@@ -165,7 +164,7 @@ mod tests {
     fn every_dim_color_is_its_normal_color_dimmed() {
         let c = crate::config::Config::default().colors;
         let p = Palette::from_config(&c);
-        let mix = |a: u8, b: u8| ((a as f32) * 0.66 + (b as f32) * 0.34).round() as u8;
+        let mix = |a: u8, b: u8| ((a as f32) * 0.75 + (b as f32) * 0.25).round() as u8;
         for index in 0..8 {
             let normal = p.get(index);
             assert_eq!(

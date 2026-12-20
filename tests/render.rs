@@ -758,6 +758,14 @@ fn a_full_ultrawide_frame_is_built_and_drawn_in_time() {
     made.sort();
     drawn.sort();
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    perf::report(
+        "Ultrawide encode",
+        &made.iter().copied().map(ms).collect::<Vec<_>>(),
+    );
+    perf::report(
+        "Ultrawide incl GPU",
+        &drawn.iter().copied().map(ms).collect::<Vec<_>>(),
+    );
     let (median, worst) = (drawn[drawn.len() / 2], drawn[drawn.len() - 1]);
     let said = format!(
         "a frame of {cols} by {rows} cells, {} by {} pixels: built and encoded in {:.2} ms \
@@ -856,4 +864,59 @@ fn selected_dark_text_can_be_read() {
         band(&selected) > 10,
         "the selected text is not in a color that shows"
     );
+}
+
+mod perf;
+
+/// A synchronized update at a time, replacing one row over a full screen.
+/// Check the last frame byte for byte against a fresh, unshared renderer.
+#[test]
+#[ignore = "time full and single-row updates on the same GPU"]
+fn streaming_frame() {
+    let config = Config::default();
+    let (mut renderer, _) = Renderer::new(&config, 1.).unwrap();
+    let mut screen = replay_snapshot(
+        &vec![b'a'; 379 * 78],
+        379,
+        78,
+        0,
+        &Palette::from_config(&config.colors),
+        config.cursor,
+    );
+    let target = texture(
+        &renderer,
+        renderer.size_for(379, 78),
+        MTLPixelFormat::BGRA8Unorm,
+    );
+    let mut full = 0.;
+    for (label, rows) in [("Full redraw", 78), ("Streaming row", 1)] {
+        let mut timings = Vec::new();
+        let mut damage = [false; 78];
+        damage[..rows].fill(true);
+        for i in 0..205 {
+            for cell in &mut screen.cells[..379 * rows] {
+                cell.c = if i % 2 == 0 { 'a' } else { 'b' };
+            }
+            let start = Instant::now();
+            let buffer = renderer
+                .draw_window(&screen, View::default(), &target, &damage)
+                .unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            run(&buffer);
+            if i >= 5 {
+                timings.push(ms);
+            }
+        }
+        let median = perf::report(label, &timings);
+        if rows == 78 {
+            full = median;
+        } else {
+            assert!(
+                median < full * 0.9,
+                "a row took {median} ms vs {full} ms for the full grid"
+            );
+        }
+        let (mut reference, _) = Renderer::new(&config, 1.).unwrap();
+        assert!(bytes_of(&target) == reference.image(&screen, View::default()).unwrap().bgra);
+    }
 }

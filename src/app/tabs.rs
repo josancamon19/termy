@@ -57,6 +57,7 @@ impl<K: Copy + Eq + Hash, T> Tabs<K, T> {
     }
 
     /// The number of an open tab.
+    #[cfg(any(test, feature = "automation"))]
     pub fn number(&self, key: &K) -> Option<u64> {
         self.by_key.get(key).map(|(number, _)| *number)
     }
@@ -89,6 +90,11 @@ impl<K: Copy + Eq + Hash, T> Tabs<K, T> {
 
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.by_key.values().map(|(_, tab)| tab)
+    }
+
+    /// Frame scheduling needs no tab order or temporary key list.
+    pub fn numbered_mut(&mut self) -> impl Iterator<Item = (u64, &mut T)> {
+        self.by_key.values_mut().map(|(number, tab)| (*number, tab))
     }
 
     /// The keys of the open tabs, from the first made to the last.

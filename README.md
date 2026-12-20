@@ -8,26 +8,39 @@ window.
 
 ## Status
 
-An early version. There's no app to download yet: build it from source. It runs on Apple
-silicon Macs with macOS 15 or later.
+Termy runs on Apple silicon Macs with macOS 15 or later.
+[CI prereleases](https://github.com/josancamon19/termy/releases) include a ZIP,
+SHA-256 checksum and test report. These early builds use an ad hoc signature
+and have no Apple notarization. macOS may block a downloaded build.
 
 ## Build and run
 
 ```sh
 git clone https://github.com/josancamon19/termy
 cd termy
-cargo build --release
-target/release/termy
+scripts/bundle.sh
+open target/release/Termy.app
 ```
 
+Use Rust 1.86 or later and the Xcode command line tools. The build embeds
+compiled Metal shaders when the compiler is installed. Otherwise the app
+compiles them at launch. `scripts/bundle.sh --install` also copies the app
+into `~/Applications` if it is absent. For a standalone binary, run
+`cargo build --locked --release --bin termy`.
+
 Termy starts your login shell with your own setup, plugins and all.
+By default it keeps one spare interactive shell ready for new tabs starting
+at home. This runs shell startup files ahead of time. Set `prewarm = false`
+under `[shell]` to disable it. Tabs starting in the current directory and
+custom command lines run on demand.
 
 ## Settings
 
 Settings live in `~/.config/termy/config.toml`, which ⌘, opens. Changes apply as soon as
 you save. The default font is Fira Code Light at 14 points; without Fira Code, Termy uses
 Menlo. [`src/config/default.toml`](src/config/default.toml) lists every setting with its
-default.
+default. At 1×, the Light style gets a little more weight. An explicit
+`font.thicken` setting overrides this at all display scales.
 
 ```toml
 [font]
@@ -45,6 +58,7 @@ background = "#101214"
 | ⌘N, ⌘T, ⌘W | New window, new tab, close tab |
 | ⌘⇧], ⌘⇧[, ⌃Tab, ⌃⇧Tab, ⌘1–9 | Switch tabs |
 | ⌘C, ⌘V | Copy, paste (copied files paste as their paths) |
+| ⌘F | Find literal text in scrollback. Return goes older, Shift+Return goes newer and Escape closes search |
 | ⌘K | Clear |
 | ⌘=, ⌘−, ⌘0 | Bigger, smaller, default font size |
 | ⌘↩ | Full screen |
@@ -54,6 +68,8 @@ background = "#101214"
 | ⌘-click | Open a file path (also `file:line`) in Zed or its app; open a link |
 
 Any shortcut can be changed under `[keys.bindings]` in the settings file.
+The `find` action ignores case until you type an uppercase character.
+While searching, ⌘G and ⇧⌘G also move between matches.
 
 ## With Claude Code and Codex
 
@@ -65,6 +81,12 @@ Any shortcut can be changed under `[keys.bindings]` in the settings file.
 [docs/compat.md](docs/compat.md) records what was checked against the real agents.
 
 ## Development
+
+[GitHub Actions](https://github.com/josancamon19/termy/actions/workflows/ci.yml)
+runs checks on pushes and pull requests. A passing push to `ci` or `main`
+publishes a prerelease. Run `scripts/ci.sh` for the local release checks,
+timings and package. [Performance notes](docs/performance.md) describe the
+measurements and the terminal comparison.
 
 ```sh
 cargo test --all-features

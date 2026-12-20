@@ -346,13 +346,12 @@ alone keeps every one, and a program can ask for one 65,535 times in nine bytes.
 - An emoji made of several (a family joined by zero-width joiners), a skin tone, and a flag
   are drawn as their parts, one cell pair each. A keycap and an emoji chosen with a
   variation selector are drawn whole.
-- Text in color 0 ("black", `#26282b`) is barely visible on the background, as in most dark
-  palettes; programs dim text with bright black (`#787d84`), which reads well.
+- Termy Dark uses `#5d6166` for ANSI black against `#0f1112`. Faint text mixes
+  one part background into three parts text.
 - `⏺` (Claude Code's mark before an answer) is not in Fira Code. It comes from a system
   font and is a little larger than `●`.
-- Fira Code Light is thin at one pixel a point. `font.thicken = true` draws all text a
-  little heavier (about 8% more ink on the look page); `font.style = "Regular"` is the
-  larger step.
+- Light text gets extra weight at one pixel per point. `font.thicken = false`
+  or `true` overrides the automatic choice on every display.
 - A cursor whose color is the one its cell is drawn in (the default cursor on inverse
   video) takes the color of the cell's text instead, so that it shows.
 

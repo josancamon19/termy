@@ -1772,3 +1772,155 @@ fn a_reader_that_fails_ends_its_session() {
     });
     assert_eq!(s.size(), size(30, 8));
 }
+
+#[test]
+fn a_window_reflows_on_the_reader_and_delivers_only_the_latest_size() {
+    let (s, rx) = start(&format!(
+        "{SIXTY_LINES}; printf ready; while read line; do stty size; done"
+    ));
+    wait_text(&s, "ready");
+    let lease = s.term().lease();
+    forget(&rx);
+    s.resize_window(size(25, 12));
+    s.resize_window(size(57, 21));
+    assert_eq!(s.size(), size(80, 24));
+    drop(lease);
+    wait_event(&rx, |event| matches!(event, SessionEvent::Wake));
+    assert!(s.settle(Duration::from_secs(5)));
+    assert_eq!(s.size(), size(57, 21));
+    s.write(&b"\n"[..]);
+    wait_text(&s, "21 57");
+    assert!(s.history_text().contains("line-0\nline-1"));
+}
+
+mod perf;
+
+/// Each line is exactly 64 bytes on the wire, including the CR and LF.
+/// Include spawn, parsing, scrollback and observing the final marker.
+#[test]
+#[ignore = "measure real PTY output in a release build"]
+fn bulk_pty_latency() {
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let script = r#"yes "$(printf %062d 0)" | head -n 131072; printf PTY_DONE; exec sleep 60"#;
+        let mut opts = options("/bin/sh", &["-c", script]);
+        opts.capture_raw = 0;
+        opts.scrollback = 10_000;
+        let (tx, _rx) = mpsc::channel();
+        let start = Instant::now();
+        let s = Session::spawn(opts, Arc::new(tx)).unwrap();
+        wait_text(&s, "PTY_DONE");
+        times.push(start.elapsed().as_secs_f64() * 1000.);
+        let line = "0".repeat(62);
+        assert!(s.history_text().lines().filter(|&row| row == line).count() >= 10_000);
+    }
+    let median = perf::report("8 MiB through PTY", &times);
+    assert!(median < 1000., "less than 8 MiB/s");
+}
+
+#[test]
+#[ignore = "release timing for responsive window resizes with a long transcript"]
+fn resize_latency() {
+    for lines in [10_000, 100_000] {
+        let (mut calling, mut settling) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let script = format!(
+                "yes \"$(printf %0150d 0)\" | head -n {lines}; printf ready; exec sleep 60"
+            );
+            let mut opts = options("/bin/sh", &["-c", &script]);
+            opts.spawn.size = size(160, 40);
+            opts.scrollback = lines;
+            opts.capture_raw = 0;
+            let (tx, _rx) = mpsc::channel();
+            let s = Session::spawn(opts, Arc::new(tx)).unwrap();
+            wait_text(&s, "ready");
+            let start = Instant::now();
+            s.resize_window(size(80, 40));
+            let elapsed = start.elapsed();
+            assert!(s.settle(Duration::from_secs(10)));
+            let total = start.elapsed();
+            assert_eq!(s.size(), size(80, 40));
+            assert!(s.screen_text().contains("ready"));
+            calling.push(elapsed.as_secs_f64() * 1000.);
+            settling.push(total.as_secs_f64() * 1000.);
+        }
+        let latency = perf::report(&format!("Resize {lines} caller"), &calling);
+        let total = perf::report(&format!("Resize {lines} settled"), &settling);
+        assert!(
+            latency < 4. && calling.iter().all(|&ms| ms < 16.),
+            "slow UI resize"
+        );
+        assert!(total < 1500., "reflow took {total} ms");
+    }
+}
+
+#[test]
+fn find_wraps_through_scrollback_and_handles_literals_and_wide_cells() {
+    use termy::session::Find;
+    let (s, _) = start(
+        "echo 'older A.[界'; echo 'aX[界'; echo 'newer a.[界'; yes plain | head -60; echo done; exec sleep 30",
+    );
+    wait_text(&s, "done");
+    let lease = s.term().lease();
+    s.find("noise", Find::Latest);
+    s.find("a.[界", Find::Latest);
+    drop(lease);
+    let selection = || {
+        assert!(s.settle(Duration::from_secs(3)));
+        s.term().lock().selection_to_string()
+    };
+    assert_eq!(selection().as_deref(), Some("a.[界"));
+    let mut view = Snapshot::default();
+    s.snapshot(&mut view);
+    assert!(view.scrolled_back > 0);
+    assert!(view.cells.chunks(view.cols).any(|row| {
+        row.iter()
+            .map(|c| c.c)
+            .collect::<String>()
+            .contains("newer")
+    }));
+    for (direction, expected) in [
+        (Find::Older, "A.[界"),
+        (Find::Older, "a.[界"),
+        (Find::Newer, "A.[界"),
+    ] {
+        s.find("a.[界", direction);
+        assert_eq!(selection().as_deref(), Some(expected));
+    }
+    s.find("no match", Find::Latest);
+    assert!(selection().is_none());
+}
+
+#[test]
+fn damage_hints_cover_changes_and_full_frames_survive_resize_and_scrolling() {
+    let (s, _) = start("echo ready; stty raw -echo; exec cat");
+    wait_text(&s, "ready");
+    let (mut screen, mut rows) = (Snapshot::default(), Vec::new());
+    let refresh = |screen: &mut Snapshot, rows: &mut Vec<bool>| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !s.try_snapshot_window(screen, rows) {
+            assert!(Instant::now() < deadline);
+        }
+        let mut full = Snapshot::default();
+        s.snapshot(&mut full);
+        assert_eq!(*screen, full);
+    };
+    refresh(&mut screen, &mut rows);
+    assert!(rows.is_empty());
+    s.write(&b"\x1b[10;4Hupdate"[..]);
+    wait_text(&s, "update");
+    refresh(&mut screen, &mut rows);
+    assert!(rows[9]);
+    assert!(rows.iter().filter(|&&r| r).count() <= 3);
+    s.resize_window(size(100, 40));
+    assert!(s.settle(Duration::from_secs(3)));
+    refresh(&mut screen, &mut rows);
+    assert!(rows.is_empty());
+    s.write(vec![b'\n'; 80]);
+    s.write(&b"bottom"[..]);
+    wait_text(&s, "bottom");
+    s.scroll(ViewScroll::Top);
+    assert!(s.settle(Duration::from_secs(3)));
+    refresh(&mut screen, &mut rows);
+    assert!(rows.is_empty() && screen.scrolled_back > 0);
+}

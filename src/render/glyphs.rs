@@ -72,6 +72,9 @@ pub struct GlyphCache {
     colors: Atlas,
     /// No atlas grows larger than this.
     largest: u32,
+    // Uncombined ASCII in the primary face has only four possible styles.
+    ascii: Box<[[Option<Glyph>; 128]; 4]>,
+    ascii_len: usize,
     pictures: HashMap<Key, Glyph>,
     /// What has nothing to draw, each with the frame that last asked for it.
     blanks: HashMap<Key, u32>,
@@ -109,6 +112,12 @@ struct Key {
     room: u8,
 }
 
+impl Style {
+    fn index(self) -> usize {
+        usize::from(self.bold) | (usize::from(self.italic) << 1)
+    }
+}
+
 impl GlyphCache {
     /// A cache whose atlas of masks starts 1024 pixels square and whose atlas of
     /// pictures in color 512; each doubles when it is full, up to 4096.
@@ -130,6 +139,8 @@ impl GlyphCache {
             masks: Atlas::new(masks),
             colors: Atlas::new(colors),
             largest,
+            ascii: Box::new([[None; 128]; 4]),
+            ascii_len: 0,
             pictures: HashMap::new(),
             blanks: HashMap::new(),
             blank_room: MAX_BLANKS,
@@ -270,7 +281,7 @@ impl GlyphCache {
             return None;
         };
         let (width, height, color) = (bitmap.width, bitmap.height, bitmap.color);
-        let full = self.pictures.len() >= self.limit;
+        let full = self.ascii_len + self.pictures.len() >= self.limit;
         let mut place = if full {
             None
         } else {
@@ -287,6 +298,8 @@ impl GlyphCache {
             }
             self.masks.clear();
             self.colors.clear();
+            self.ascii.fill([None; 128]);
+            self.ascii_len = 0;
             self.pictures.clear();
             self.uploads.clear();
             self.started_over = true;
@@ -314,7 +327,12 @@ impl GlyphCache {
             height,
             data: bitmap.data,
         });
-        self.pictures.insert(key, glyph);
+        if key.cells == 0 && key.c.is_ascii() {
+            self.ascii[key.style.index()][key.c as usize] = Some(glyph);
+            self.ascii_len += 1;
+        } else {
+            self.pictures.insert(key, glyph);
+        }
         Some(glyph)
     }
 
@@ -343,6 +361,11 @@ impl GlyphSource for GlyphCache {
         cells: u8,
         room: u8,
     ) -> Option<Glyph> {
+        if c.is_ascii() && cluster.is_none() {
+            if let Some(glyph) = self.ascii[style.index()][c as usize] {
+                return Some(glyph);
+            }
+        }
         if sprite::draws(c) {
             // One picture in every style. What combines with a line is left out:
             // with it the line would come from a font, and no longer meet the next.
@@ -497,6 +520,23 @@ mod tests {
             }
             cut
         }
+    }
+
+    #[test]
+    fn ordinary_ascii_bypasses_the_variable_size_picture_table() {
+        let mut cache = cache();
+        for c in '!'..='~' {
+            let expected = cache.glyph(c, None, PLAIN, 1, 1).unwrap();
+            assert_eq!(cache.glyph(c, None, PLAIN, 1, 2), Some(expected));
+        }
+        assert_eq!(cache.take_uploads().len(), 94);
+        assert!(
+            cache.pictures.is_empty(),
+            "ordinary glyphs filled the hash table"
+        );
+        let plain = cache.glyph('a', None, PLAIN, 1, 1).unwrap();
+        let accented = cache.glyph('a', Some("a\u{301}"), PLAIN, 1, 1).unwrap();
+        assert_ne!(plain, accented);
     }
 
     #[test]

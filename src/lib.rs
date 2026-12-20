@@ -13,3 +13,7 @@ pub mod platform;
 pub mod pty;
 pub mod render;
 pub mod session;
+
+#[cfg(test)]
+#[path = "../tests/perf/mod.rs"]
+mod perf;
