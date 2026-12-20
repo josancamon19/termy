@@ -86,12 +86,23 @@ class PageTests(unittest.TestCase):
             run["comparison"]["cursor_ms"].update(median=value, p95=value, p99=value, worst=value)
         self.assertIn("2.500 ms", page.matched(data))
 
-    def test_internal_echo_comparison_requires_the_same_workload_and_sample_count(self):
+    def test_public_comparison_shows_one_entry_per_terminal(self):
+        self.assertEqual(set(self.data["matched"]), {"current", "ghostty"})
+        self.assertNotIn("before_echo", self.data)
+        html = page.render(self.html, self.data)
+        self.assertNotIn("Termy before", html)
+        matched = page.matched(self.data)
+        self.assertEqual(matched.count('class="range '), 4)
+        for terminal in ("Termy", "Ghostty"):
+            self.assertEqual(matched.count(f"<span>{terminal}</span>"), 2)
+            self.assertEqual(matched.count(f"</span>{terminal}</th>"), 5)
+
+    def test_submission_reports_the_measured_latency_and_requires_100_keys(self):
         data = copy.deepcopy(self.data)
-        before = data["before_echo"]
-        before["median"] = 12.345
-        self.assertIn("12.345 ms", page.submission(data))
-        before["n"] = 25
+        echo = data["local"]["metrics"]["Streaming echo incl socket"]
+        echo["median"] = 4.25
+        self.assertIn("4.25 ms", page.submission(data))
+        echo["n"] = 25
         with self.assertRaises(ValueError):
             page.submission(data)
 

@@ -85,7 +85,7 @@ def timeline(runs, stats):
 
 def matched(data):
     """Pool visible edits but give each independent resource run equal weight."""
-    versions = [("current", "Termy", 0), ("base", "Termy before", 6), ("ghostty", "Ghostty", 3)]
+    versions = [("current", "Termy", 0), ("ghostty", "Ghostty", 3)]
     echoes, resources, phases, responses = [], [], [], []
     for key, label, color in versions:
         version = data["matched"][key]
@@ -140,7 +140,7 @@ def matched(data):
                       '30-key medians. Differences of a few milliseconds can vary across runs.</p>'
                       '</details></div>')
     html.append('<h3>Resource use and scroll speed</h3>'
-                '<p>The median of three runs per build on the same M1 Max, with the same 80 × 24 grid '
+                '<p>The median of three runs per terminal on the same M1 Max, with the same 80 × 24 grid '
                 'and 14 pt Menlo. Each 24-second trace was followed by seven scroll bursts.</p>')
     html.append(table("Matched process measurements",
                       ["Terminal", "CPU", "Energy", "Peak RSS", "Switches", "Scrolling"], resources))
@@ -167,17 +167,14 @@ def matched(data):
 
 
 def submission(data):
-    old, new = data["before_echo"], data["local"]["metrics"]["Streaming echo incl socket"]
-    rows = []
-    for label, key, stats in (("Termy before", "base", old), ("Termy", "current", new)):
-        values = [stats[k] for k in ("median", "p95", "p99", "max")]
-        if (stats["n"] != 100 or values != sorted(values)
-                or not all(0 < v < math.inf for v in values)):
-            raise ValueError("Expected 100 valid streaming echoes")
-        version = data["matched"][key]["version"]
-        rows.append([f'{label} · {escape(version)}'] + [f'{v:.3f} ms' for v in values])
-    return table("Echo through frame submission",
-                 ["Build", "Median", "p95", "p99", "Slowest"], rows)
+    stats = data["local"]["metrics"]["Streaming echo incl socket"]
+    values = [stats[k] for k in ("median", "p95", "p99", "max")]
+    if (stats["n"] != 100 or values != sorted(values)
+            or not all(0 < v < math.inf for v in values)):
+        raise ValueError("Expected 100 valid streaming echoes")
+    return (f'<p>Across 100 keystrokes, Termy submitted the frame containing each reply in '
+            f'<strong>{stats["median"]:.2f} ms</strong> at the median. '
+            f'95% of replies took <strong>{stats["p95"]:.2f} ms</strong> or less.</p>')
 
 
 def sessions(run):

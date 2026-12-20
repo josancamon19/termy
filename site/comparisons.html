@@ -27,7 +27,7 @@
     </nav>
     <section id="typing">
       <h2>From keystroke to visible change</h2>
-      <p>We watched the window change after each of 90 keys per build. The solid bar shows the median and the lighter end marks the 95th percentile. Shorter is faster.</p>
+      <p>We timed 90 keystrokes per terminal, watching for a color change after every key. The solid bar shows the median and the lighter end marks the 95th percentile. Shorter is faster.</p>
       <div class="pick" role="group" aria-label="Typing workload">
         <input type="radio" id="streaming" name="keys" checked><label for="streaming">While streaming</label>
         <input type="radio" id="edits" name="keys"><label for="edits">At rest</label>
@@ -35,49 +35,42 @@
       <!-- generated:matched -->
 <div class="echo streaming_ms"><div class="ranges" aria-hidden="true">
 <div class="range c0"><span>Termy</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="715.13" height="16" opacity=".32"/><rect width="541.10" height="16"/></svg><span>27.1 <i>/</i> 35.8 ms</span></div>
-<div class="range c6"><span>Termy before</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="707.44" height="16" opacity=".32"/><rect width="526.35" height="16"/></svg><span>26.3 <i>/</i> 35.4 ms</span></div>
 <div class="range c3"><span>Ghostty</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="638.73" height="16" opacity=".32"/><rect width="509.81" height="16"/></svg><span>25.5 <i>/</i> 31.9 ms</span></div>
 </div><details><summary>Percentiles and variation between runs</summary><div class="scroll" tabindex="0" role="region" aria-label="Typing during output"><table><caption class="sr">Typing during output</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Slowest</th><th scope="col">Run medians</th></tr></thead>
 <tbody>
 <tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>27.1 ms</td><td>35.8 ms</td><td>45.9 ms</td><td>45.9 ms</td><td>23.8–29.3 ms</td></tr>
-<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>26.3 ms</td><td>35.4 ms</td><td>44.2 ms</td><td>44.2 ms</td><td>25.0–28.3 ms</td></tr>
 <tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>25.5 ms</td><td>31.9 ms</td><td>35.7 ms</td><td>35.7 ms</td><td>25.1–26.1 ms</td></tr>
 </tbody></table></div><p>The first four values use all 90 edits. With 90 samples the 99th percentile is the slowest edit. The last column shows the range of the three separate 30-key medians. Differences of a few milliseconds can vary across runs.</p></details></div>
 <div class="echo edits_ms"><div class="ranges" aria-hidden="true">
 <div class="range c0"><span>Termy</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="834.72" height="16" opacity=".32"/><rect width="577.39" height="16"/></svg><span>28.9 <i>/</i> 41.7 ms</span></div>
-<div class="range c6"><span>Termy before</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="778.22" height="16" opacity=".32"/><rect width="551.47" height="16"/></svg><span>27.6 <i>/</i> 38.9 ms</span></div>
 <div class="range c3"><span>Ghostty</span><svg viewBox="0 0 1000 16" preserveAspectRatio="none"><rect width="846.88" height="16" opacity=".32"/><rect width="619.52" height="16"/></svg><span>31.0 <i>/</i> 42.3 ms</span></div>
 </div><details><summary>Percentiles and variation between runs</summary><div class="scroll" tabindex="0" role="region" aria-label="Typing at rest"><table><caption class="sr">Typing at rest</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Slowest</th><th scope="col">Run medians</th></tr></thead>
 <tbody>
 <tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>28.9 ms</td><td>41.7 ms</td><td>49.7 ms</td><td>49.7 ms</td><td>26.8–33.1 ms</td></tr>
-<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>27.6 ms</td><td>38.9 ms</td><td>57.2 ms</td><td>57.2 ms</td><td>26.3–30.3 ms</td></tr>
 <tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>31.0 ms</td><td>42.3 ms</td><td>48.5 ms</td><td>48.5 ms</td><td>29.0–33.4 ms</td></tr>
 </tbody></table></div><p>The first four values use all 90 edits. With 90 samples the 99th percentile is the slowest edit. The last column shows the range of the three separate 30-key medians. Differences of a few milliseconds can vary across runs.</p></details></div>
-<h3>Resource use and scroll speed</h3><p>The median of three runs per build on the same M1 Max, with the same 80 × 24 grid and 14 pt Menlo. Each 24-second trace was followed by seven scroll bursts.</p>
+<h3>Resource use and scroll speed</h3><p>The median of three runs per terminal on the same M1 Max, with the same 80 × 24 grid and 14 pt Menlo. Each 24-second trace was followed by seven scroll bursts.</p>
 <div class="scroll" tabindex="0" role="region" aria-label="Matched process measurements"><table><caption class="sr">Matched process measurements</caption><thead><tr><th scope="col">Terminal</th><th scope="col">CPU</th><th scope="col">Energy</th><th scope="col">Peak RSS</th><th scope="col">Switches</th><th scope="col">Scrolling</th></tr></thead>
 <tbody>
 <tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>2.17%</td><td>103.9 mJ</td><td>65.1 MiB</td><td>13,409</td><td>97.0 MiB/s</td></tr>
-<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>2.39%</td><td>153.0 mJ</td><td>65.0 MiB</td><td>13,224</td><td>79.6 MiB/s</td></tr>
 <tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>4.24%</td><td>178.3 mJ</td><td>105.8 MiB</td><td>17,330</td><td>199.7 MiB/s</td></tr>
 </tbody></table></div>
 <p class="caption">CPU is relative to one core. Energy is the macOS estimate for the main process in millijoules. Child processes, display power and total system energy are outside this measurement.</p>
 <details><summary>Cursor replies, repaints and scroll range</summary><div class="scroll" tabindex="0" role="region" aria-label="Matched cursor reports"><table><caption class="sr">Matched cursor reports</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Move</th><th scope="col">Repaint</th><th scope="col">Scroll burst</th><th scope="col">Scroll range</th></tr></thead>
 <tbody>
 <tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>0.067 ms</td><td>0.091 ms</td><td>39.953 ms</td><td>93.5–110.6 MiB/s</td></tr>
-<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>0.043 ms</td><td>0.055 ms</td><td>48.707 ms</td><td>79.5–79.8 MiB/s</td></tr>
 <tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>0.085 ms</td><td>0.130 ms</td><td>19.404 ms</td><td>171.6–203.5 MiB/s</td></tr>
 </tbody></table></div><p>Each run timed 350 cursor moves, 210 colored repaints and seven 3.875 MiB bursts. We show the median of the three run medians and the range of scroll rates. These timers stop when the program reads a correct cursor reply. The typing charts above wait for the window to change.</p></details>
 <details><summary>CPU by workload and test conditions</summary><div class="scroll" tabindex="0" role="region" aria-label="Matched CPU by phase"><table><caption class="sr">Matched CPU by phase</caption><thead><tr><th scope="col">Terminal</th><th scope="col">Idle</th><th scope="col">Typing</th><th scope="col">Streaming</th><th scope="col">Redraw</th><th scope="col">Scrolling</th><th scope="col">Recovery</th></tr></thead>
 <tbody>
 <tr><th scope="row"><span class="c0 dot" aria-hidden="true"></span>Termy</th><td>0.06%</td><td>1.12%</td><td>2.66%</td><td>3.65%</td><td>5.53%</td><td>0.06%</td></tr>
-<tr><th scope="row"><span class="c6 dot" aria-hidden="true"></span>Termy before</th><td>0.08%</td><td>1.16%</td><td>3.20%</td><td>3.28%</td><td>7.16%</td><td>0.07%</td></tr>
 <tr><th scope="row"><span class="c3 dot" aria-hidden="true"></span>Ghostty</th><td>0.09%</td><td>1.49%</td><td>4.00%</td><td>5.17%</td><td>14.82%</td><td>0.07%</td></tr>
-</tbody></table></div><p>We rotated the launch order on each pass. The terminal programs ran directly, with prewarming off and no user config. The visible test ran separately. Each key had to reach its own PTY and change the marker before the next key. Each streaming trial also repainted eight rows roughly every 2 ms. WindowServer polling adds overhead and stops before physical display scanout.</p><p>Termy 528addf · Termy before 08c35bf · Ghostty 1.4.0</p></details>
+</tbody></table></div><p>We rotated the launch order on each pass. The terminal programs ran directly, with prewarming off and no user config. The visible test ran separately. Each key had to reach its own PTY and change the marker before the next key. Each streaming trial also repainted eight rows roughly every 2 ms. WindowServer polling adds overhead and stops before physical display scanout.</p><p>Termy 528addf · Ghostty 1.4.0</p></details>
         <!-- end -->
     </section>
     <section id="resources">
       <h2>Six terminals on one Mac</h2>
-      <p>This earlier run used Termy before the changes above. It gives each app its usual font and settings. Each plot follows a single 24-second run, so the numbers can differ from the matched trials.</p>
+      <p>We ran each terminal for 24 seconds with its usual font and settings. The Termy and Ghostty test above uses the same font and window size for both apps, so the results can differ.</p>
       <div class="monitor">
         <div class="toolbar">
           <h2>Resource use</h2>
@@ -269,15 +262,10 @@
 </tbody></table></div>
         <!-- end -->
       <h3>Typing while 18 rows redraw</h3>
-      <p>We sent 100 keys to each Termy build through the test socket. A local program numbered each reply while it redrew 18 rows every few milliseconds. The timer stopped when Termy submitted a frame containing the right reply.</p>
       <!-- generated:submission -->
-<div class="scroll" tabindex="0" role="region" aria-label="Echo through frame submission"><table><caption class="sr">Echo through frame submission</caption><thead><tr><th scope="col">Build</th><th scope="col">Median</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">Slowest</th></tr></thead>
-<tbody>
-<tr><th scope="row">Termy before · 08c35bf</th><td>32.919 ms</td><td>36.829 ms</td><td>38.922 ms</td><td>42.933 ms</td></tr>
-<tr><th scope="row">Termy · 528addf</th><td>8.203 ms</td><td>10.661 ms</td><td>13.213 ms</td><td>17.050 ms</td></tr>
-</tbody></table></div>
+<p>Across 100 keystrokes, Termy submitted the frame containing each reply in <strong>8.20 ms</strong> at the median. 95% of replies took <strong>10.66 ms</strong> or less.</p>
         <!-- end -->
-      <p class="caption">This hidden-window test includes the socket and skips the macOS compositor. The <a href="#typing">visible typing test</a> uses a different workload and waits for a change in the window image.</p>
+      <p class="caption">A local program numbered each reply while it redrew 18 rows every few milliseconds. Timing includes the test socket and ends at frame submission. The <a href="#typing">visible typing test</a> waits for a change in the window image.</p>
       <h3 id="sessions">Ten simultaneous sessions</h3>
       <!-- generated:sessions -->
 <p>Ten hidden tabs submitted <strong>11,123 frames</strong> while streaming code and Japanese text. Each tab returned its own final response. Over 120 seconds the app averaged <strong>5.40%</strong> of one core and reached <strong>94.4 MiB</strong> of resident memory.</p>

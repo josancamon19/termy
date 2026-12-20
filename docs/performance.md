@@ -46,14 +46,14 @@ The tests enforce time budgets and compare paired workloads on the same Mac.
 
 ## Comparing matched windows
 
-To compare the same app builds twice, pass paths to two different release
-binaries, both named `termy`. Keep the original binary before rebuilding. The
-third path below points to the executable inside Ghostty.app. Each command
-creates a new directory and rotates the starting app on every pass.
+Build a release copy of Termy and point the comparison script at both
+terminal executables. Each command creates a new directory and rotates
+the starting app on each pass.
 
 ```sh
-python3 -B scripts/bench_mac.py resources before/termy after/termy /Applications/Ghostty.app/Contents/MacOS/ghostty
-python3 -B scripts/bench_mac.py visible before/termy after/termy /Applications/Ghostty.app/Contents/MacOS/ghostty --visible
+cargo build --release --locked --bin termy
+python3 -B scripts/bench_mac.py resources target/release/termy /Applications/Ghostty.app/Contents/MacOS/ghostty
+python3 -B scripts/bench_mac.py visible target/release/termy /Applications/Ghostty.app/Contents/MacOS/ghostty --visible
 ```
 
 Run from an idle desktop. Leave each benchmark window visible and avoid
@@ -66,7 +66,7 @@ and waits for the expected color before posting the next event. It stores
 timings and a stream count. No images or keystroke logs are saved.
 
 We tested 30 keys at rest and 30 with eight other lines changing roughly
-every 2 ms per run, for 90 observations per condition in each build. Times
+every 2 ms per run, for 90 observations per condition in each terminal. Times
 include macOS event dispatch, the PTY, terminal work, compositing and polling.
 The endpoint is an observed WindowServer image. It does not measure physical
 scanout. Separate resource runs avoid charging the capture work to either
@@ -82,29 +82,23 @@ excluding the separate latency and burst tests.
 
 | Build | At rest | While streaming | Scroll | Mean CPU | Peak RSS | Process energy |
 |---|---:|---:|---:|---:|---:|---:|
-| Termy before (`08c35bf`) | 27.6 / 38.9 | 26.3 / 35.4 | 79.6 | 2.39% | 65.0 MiB | 153.0 mJ |
-| Termy updated (`528addf`) | 28.9 / 41.7 | 27.1 / 35.8 | 97.0 | 2.17% | 65.1 MiB | 103.9 mJ |
+| Termy (`528addf`) | 28.9 / 41.7 | 27.1 / 35.8 | 97.0 | 2.17% | 65.1 MiB | 103.9 mJ |
 | Ghostty 1.4.0 | 31.0 / 42.3 | 25.5 / 31.9 | 199.7 | 4.24% | 105.8 MiB | 178.3 mJ |
 
-Termy scrolled 22% faster and used 9% less CPU in this sample. Visible
-typing medians increased by 1.3 ms at rest and 0.7 ms under load. The
-individual run medians overlap. The smaller cursor and repaint reply
-tests slowed from 0.043 and 0.055 ms to 0.067 and 0.091 ms. Ghostty led
-on scroll throughput and visible input during streaming. Its process
-CPU differs substantially between this and the earlier six-terminal
-test below. The launch conditions and fonts differ across those tests.
+Termy used less CPU and memory in the matched trials. Ghostty led on
+scroll throughput and visible input during streaming. Both terminals'
+individual typing medians varied across runs. The six-terminal test below
+uses different launch conditions and fonts.
 
 #### Repeating a comparison
 
-The launch order is before, after, Ghostty on the first pass, after,
-Ghostty, before on the second and Ghostty, before, after on the third.
-For the two directories in the example above, file numbers 00, 05 and 07
-belong to the original build, 01, 03 and 08 to the updated build, and 02,
-04 and 06 to Ghostty. Each JSON file contains a single launch. The website
-groups files under `matched.base`, `matched.current` and `matched.ghostty`
-in `site/benchmarks.json`. Each group has a version, three `resources` traces
-and three `visible` traces. The visible percentiles pool all 90 observations
-per condition. With this sample size the reported p99 equals the maximum.
+The download groups the published results under `matched.current` for
+Termy and `matched.ghostty` for Ghostty in `site/benchmarks.json`. Each
+group has a version, three `resources` traces and three `visible` traces.
+The original rotation also included a development build for internal
+regression testing. Its measurements do not contribute to either result.
+The visible percentiles pool all 90 observations per condition. With
+this sample size the reported p99 equals the maximum.
 
 #### Isolating the terminal engine
 
@@ -299,15 +293,13 @@ a usable prompt when shell setup is expensive.
 
 ### Input while output is arriving
 
-In two separate local builds on the same Mac we ran
-`streaming_key_latency` with 100 keys each. The child repaints 18 lines
+We ran `streaming_key_latency` with 100 keys. The child repaints 18 lines
 and acknowledges each key with a distinct number. This test ends when
 the automation socket reports the submitted frame with that number.
 
 | Build | Median | p95 | p99 | Worst |
 |---|---:|---:|---:|---:|
-| Termy before (`08c35bf`) | 32.919 ms | 36.829 ms | 38.922 ms | 42.933 ms |
-| Termy updated (`528addf`) | 8.203 ms | 10.661 ms | 13.213 ms | 17.050 ms |
+| Termy (`528addf`) | 8.203 ms | 10.661 ms | 13.213 ms | 17.050 ms |
 
 The window is hidden and there is no wait for the compositor in this test.
 The visible benchmark uses eight changing rows, synthetic key events,
