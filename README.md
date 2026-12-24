@@ -151,3 +151,7 @@ TERMY_AGENT_TESTS=1 cargo test --all-features --test matrix -- --nocapture --tes
 
 The design is in [docs/superpowers/specs](docs/superpowers/specs) and the plans it was built
 from in [docs/superpowers/plans](docs/superpowers/plans). The website is in [site](site).
+
+## License
+
+Termy is available under the [MIT license](LICENSE).
