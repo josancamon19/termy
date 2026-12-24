@@ -87,8 +87,17 @@ impl Title {
         let label = raw.trim();
         let folder = self.folder.as_deref().unwrap_or("termy");
         let tool = agent(label);
-        let generic = matches!(label, "termy" | "zsh" | "bash" | "fish" | "sh" | "nu" | "~");
-        // A left-truncated prompt path from e.g. oh-my-zsh starts with two dots.
+        // Oh My Zsh cuts long paths from the left, sometimes inside the
+        // final component. Expand only a suffix of the actual folder.
+        let shortened = label.strip_prefix("..").is_some_and(|tail| {
+            !tail.is_empty()
+                && self
+                    .folder
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with(tail))
+        });
+        let generic =
+            shortened || matches!(label, "termy" | "zsh" | "bash" | "fish" | "sh" | "nu" | "~");
         let is_path = label.starts_with("~/")
             || label.starts_with('/')
             || (label.starts_with("..") && label.contains('/'));
@@ -257,6 +266,16 @@ mod tests {
         assert_eq!(title.name(), "Backend · Codex");
         title.tab = Some("Ship v1".into());
         assert_eq!(title.name(), "Ship v1");
+    }
+
+    #[test]
+    fn a_shell_can_shorten_the_folder_name_itself() {
+        let mut title = Title::default();
+        title.set_folder(Path::new("/work/some-long-folder"));
+        title.tab = Some("..e-long-folder".into());
+        assert_eq!(title.name(), "some-long-folder");
+        title.tab = Some("..different name".into());
+        assert_eq!(title.name(), "..different name");
     }
 
     #[test]
