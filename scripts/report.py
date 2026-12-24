@@ -171,7 +171,7 @@ def markdown(report, previous=None):
                       f"showed their own final acknowledgment. During the {report['soak']['seconds']:,}-second sample, the main app "
                       f"used {multi['cpu']:.2f}% of one core and peaked at {multi['peak']:.1f} MiB RSS "
                       f"({multi['growth']:+.1f} MiB change). Child processes are excluded."])
-        lines.extend(["", "[Compare six terminals on the same Mac](https://termy.web.app/comparisons.html)"])
+        lines.extend(["", "[Compare six terminals on the same Mac](https://termy-app.web.app/comparisons.html)"])
     if "GITHUB_RUN_ID" in os.environ:
         link = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
         lines.extend(["", f"[Test log and artifacts]({link})"])

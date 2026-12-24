@@ -1,3 +1,8 @@
 {
-  "projects": { "default": "gettermy" }
+  "projects": { "default": "rusty-apps" },
+  "targets": {
+    "rusty-apps": {
+      "hosting": { "termy": ["termy-app"] }
+    }
+  }
 }

@@ -1,6 +1,6 @@
 {
   "hosting": {
-    "site": "termy",
+    "target": "termy",
     "public": "site",
     "ignore": ["**/.*"],
     "headers": [

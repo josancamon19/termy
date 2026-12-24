@@ -1,0 +1,9 @@
+{
+  "hosting": {
+    "site": "termy",
+    "redirects": [
+      { "source": "/", "destination": "https://termy-app.web.app/", "type": 301 },
+      { "source": "/:path*", "destination": "https://termy-app.web.app/:path", "type": 301 }
+    ]
+  }
+}

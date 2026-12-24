@@ -4,7 +4,7 @@ A fast, minimal terminal for Mac, made for working with Claude Code and Codex. N
 one settings file applied as you save, and nothing else: no panels, no popups, no settings
 window.
 
-[termy.web.app](https://termy.web.app) · [Compare six terminals](https://termy.web.app/comparisons.html)
+[termy-app.web.app](https://termy-app.web.app) · [Compare six terminals](https://termy-app.web.app/comparisons.html)
 
 ## Install
 

@@ -168,7 +168,7 @@ to pass on a machine with Metal.
 
 ## Comparing terminals
 
-The [interactive comparison](https://termy.web.app/comparisons.html) shows
+The [interactive comparison](https://termy-app.web.app/comparisons.html) shows
 six terminal processes on one M1 Max. The
 [downloadable measurements](../site/benchmarks.json) include each trace,
 reply statistics and local Termy timings. The page is a fixed snapshot.
