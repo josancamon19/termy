@@ -28,13 +28,11 @@ use termy::session::{
 use unicode_width::UnicodeWidthChar;
 
 use super::renderers::Renderers;
+use super::title::{Editor, Title};
 use super::trace;
 
 /// The time between frames when the display's is not known: 60 a second.
 pub const REFRESH: Duration = Duration::from_micros(16_667);
-
-/// The longest window title, in characters.
-const MAX_TITLE: usize = 256;
 
 /// How far, in points each way, the presses of a double or triple click may be
 /// from each other.
@@ -157,11 +155,12 @@ pub struct Tab {
     pub(super) submitted_row: String,
     #[cfg(feature = "automation")]
     pub(super) submitted_screen: Option<String>,
-    /// The titles the program set: the window's, and the tab's.
-    title: Option<String>,
-    tab_title: Option<String>,
+    title: Title,
+    rename: Option<Editor>,
+    /// One check after submitting a command for shells without OSC 7.
+    check_folder: Option<Instant>,
     /// The folder the shell said it is in (OSC 7), as it said it.
-    directory: Option<String>,
+    directory: Option<PathBuf>,
     /// The message on the bottom row, which the grid gives up while it is there.
     message: Option<String>,
     search: Option<String>,
@@ -259,8 +258,9 @@ impl Tab {
             submitted_screen: std::env::var_os("TERMY_TRACE_SCREEN")
                 .filter(|value| value == "1")
                 .map(|_| String::new()),
-            title: None,
-            tab_title: None,
+            title: Title::default(),
+            rename: None,
+            check_folder: None,
             directory: None,
             message: None,
             search: None,
@@ -288,6 +288,7 @@ impl Tab {
             blink_at: None,
             traced_key: None,
         };
+        tab.refresh_folder();
         tab.fit();
         Ok(tab)
     }
@@ -301,17 +302,32 @@ impl Tab {
         }
         let mut retitled = false;
         if let Some(title) = mail.title {
-            self.title = title;
+            self.title.window = title;
             retitled = true;
         }
         if let Some(tab_title) = mail.tab_title {
-            self.tab_title = Some(tab_title).filter(|title| !title.is_empty());
+            self.title.tab = Some(tab_title).filter(|title| !title.is_empty());
             retitled = true;
         }
         if let Some(directory) = mail.working_directory {
-            self.directory = Some(directory);
-            // Begin checking OSC 7 before a tab needs the directory.
-            self.working_directory();
+            self.directory = links::file_url_path(&directory)
+                .or_else(|| directory.starts_with('/').then_some(directory))
+                .map(PathBuf::from);
+            if let Some(folder) = &self.directory {
+                // Start the asynchronous check for opening files and new tabs.
+                // Displaying just the folder name need not wait for the result.
+                self.lookup(folder, true);
+                self.check_folder = None;
+            }
+            retitled = true;
+        }
+        if let Some(status) = &mail.status {
+            retitled |= self
+                .title
+                .set_agent(status.as_ref().and_then(|s| s.app.as_deref()));
+        }
+        if retitled && self.title.custom.is_none() {
+            self.refresh_folder();
         }
         let mut changed = false;
         while let Ok((key, exists)) = self.answers.1.try_recv() {
@@ -341,7 +357,7 @@ impl Tab {
             })
         };
         Changes {
-            title: retitled.then(|| self.title()),
+            title: (retitled && self.title.custom.is_none()).then(|| self.title()),
             close: mail.exited.is_some(),
             copied: mail.copied,
             clipboard: mail.clipboard,
@@ -506,6 +522,13 @@ impl Tab {
             Action::ScrollPageDown => self.scroll(Scroll::PageDown),
             Action::ScrollToTop => self.scroll(Scroll::Top),
             Action::ScrollToBottom => self.scroll(Scroll::Bottom),
+            Action::RenameTab => {
+                if self.rename.is_none() {
+                    self.rename = Some(Editor::new(self.title.name()));
+                    self.composing = None;
+                    self.wanted = true;
+                }
+            }
             Action::Find => {
                 self.search = Some(String::new());
                 self.session.clear_selection();
@@ -641,10 +664,58 @@ impl Tab {
         None
     }
 
+    pub fn renaming(&self) -> bool {
+        self.rename.is_some()
+    }
+
+    fn rename_key(&mut self, input: KeyInput) -> Option<Action> {
+        if input.action == KeyAction::Release {
+            self.taken.remove(&input.key);
+            return None;
+        }
+        self.taken.insert(input.key);
+        self.wanted = true;
+        match input.key {
+            Key::Enter | Key::Keypad(termy::input::Keypad::Enter) => {
+                self.title.custom = self.rename.take()?.finish();
+                if self.title.custom.is_none() {
+                    self.refresh_folder();
+                }
+                self.composing = None;
+            }
+            Key::Escape => {
+                self.rename = None;
+                self.composing = None;
+            }
+            _ => {
+                if let Some(action) = self.shortcut(&input) {
+                    match action {
+                        Action::Send(_) => {}
+                        Action::Paste
+                        | Action::NextTab
+                        | Action::PreviousTab
+                        | Action::GoToTab(_)
+                        | Action::NewTab
+                        | Action::NewWindow
+                        | Action::CloseTab => return Some(action),
+                        _ => return None,
+                    }
+                }
+                self.rename
+                    .as_mut()?
+                    .edit(input.key, input.mods, input.text.as_deref());
+            }
+        }
+        None
+    }
+
     /// A key: a shortcut wins, and what it sends is written here; a shortcut's
     /// action that is not the tab's to do is given back. Any other key goes to the
     /// program as the program asked for keys, and the view goes back to the bottom.
     pub fn key(&mut self, input: KeyInput) -> Option<Action> {
+        if self.rename.is_some() {
+            return self.rename_key(input);
+        }
         if self.search.is_some() {
             return self.search_key(input);
         }
@@ -688,6 +759,12 @@ impl Tab {
     /// blinking cursor shows, and starts over.
     fn type_in(&mut self, bytes: Vec<u8>) {
         self.input_pending = true;
+        if self.directory.is_none()
+            && self.title.custom.is_none()
+            && (bytes.contains(&b'\r') || bytes.contains(&b'\n'))
+        {
+            self.check_folder = Some(Instant::now() + Duration::from_millis(150));
+        }
         self.session.write(bytes);
         self.session.scroll(Scroll::Bottom);
         if self.retained.screen.scrolled_back > 0 || !self.cursor_on {
@@ -706,8 +783,8 @@ impl Tab {
     /// Pastes `text`: bracketed when the program asked for that, so that it cannot
     /// be taken for typing; otherwise with its line breaks as Enter sends them.
     pub fn paste(&mut self, text: &str) {
-        if self.search.is_some() {
-            return self.edit_search(text);
+        if self.rename.is_some() || self.search.is_some() {
+            return self.text_typed(text);
         }
         let bracketed = self.session.modes().bracketed_paste;
         self.type_in(encode_paste(text, bracketed));
@@ -726,7 +803,7 @@ impl Tab {
     /// Pastes nothing, which an agent takes for "read the picture on the clipboard":
     /// an empty bracketed paste. Without bracketed paste, nothing at all.
     pub fn paste_empty(&mut self) {
-        if self.search.is_some() {
+        if self.rename.is_some() || self.search.is_some() {
             return;
         }
         if self.session.modes().bracketed_paste {
@@ -736,6 +813,11 @@ impl Tab {
 
     /// Text an input method put together: it goes to the program as it is.
     pub fn text_typed(&mut self, text: &str) {
+        if let Some(edit) = &mut self.rename {
+            edit.insert(text);
+            self.wanted = true;
+            return;
+        }
         if self.search.is_some() {
             return self.edit_search(text);
         }
@@ -989,7 +1071,35 @@ impl Tab {
         if let Some(hovered) = &self.hovered {
             underline(shown.screen, hovered.cells, &mut shown.undo);
         }
-        if let Some(query) = &self.search {
+        if let Some(edit) = &self.rename {
+            // Temporarily cover the last row. Resizing the PTY would reflow
+            // output and force full-screen programs to repaint.
+            shown.screen.cursor = None;
+            shown.damage = &[];
+            let cols = shown.screen.cols;
+            let (line, selected) = edit.line(self.composing.as_deref().unwrap_or(""), cols);
+            if self.message.is_some() || self.search.is_some() {
+                add_message(shown.screen, &line, &self.config.colors);
+            } else if cols > 0 && shown.screen.rows > 0 {
+                let start = shown.screen.cells.len() - cols;
+                shown.undo.extend(
+                    shown.screen.cells[start..]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(offset, cell)| (start + offset, cell)),
+                );
+                paint_message(&mut shown.screen.cells[start..], &line, &self.config.colors);
+            }
+            let start = shown.screen.cells.len().saturating_sub(cols);
+            for cell in shown.screen.cells[start..]
+                .iter_mut()
+                .skip(selected.start)
+                .take(selected.len())
+            {
+                std::mem::swap(&mut cell.bg, &mut cell.fg);
+            }
+        } else if let Some(query) = &self.search {
             shown.screen.cursor = None;
             let preedit = self.composing.as_deref().unwrap_or("");
             let status = if query.is_empty() {
@@ -1217,10 +1327,30 @@ impl Tab {
         }
     }
 
-    /// The window's title: the program's, with `●` before it while the tab is marked
+    fn refresh_folder(&mut self) {
+        if let Some(folder) = &self.directory {
+            self.title.set_folder(folder);
+        } else if let Some(folder) = platform::process_directory(self.session.pid()) {
+            self.title.set_folder(&folder);
+        }
+    }
+
+    pub fn folder_deadline(&self) -> Option<Instant> {
+        self.check_folder
+    }
+
+    pub fn check_folder(&mut self) -> Option<String> {
+        self.check_folder = None;
+        let previous = self.title();
+        self.refresh_folder();
+        let current = self.title();
+        (current != previous).then_some(current)
+    }
+
+    /// The window's title: the user's name or the automatic one, with `●` before it while the tab is marked
     /// (when the config has the marker).
     pub fn title(&self) -> String {
-        let title = clean_title(self.tab_title.as_deref(), self.title.as_deref());
+        let title = self.title.name();
         if self.marked && self.config.attention.tab_marker {
             format!("● {title}")
         } else {
@@ -1287,11 +1417,10 @@ impl Tab {
     /// The folder the program is in: where the shell said it is (OSC 7), else the
     /// folder of its process.
     pub fn working_directory(&self) -> Option<PathBuf> {
-        let said = self.directory.as_deref().and_then(|said| {
-            links::file_url_path(said).or_else(|| said.starts_with('/').then(|| said.to_owned()))
-        });
-        said.map(PathBuf::from)
+        self.directory
+            .as_ref()
             .filter(|folder| self.lookup(folder, true) == Some(true))
+            .cloned()
             .or_else(|| platform::process_directory(self.session.pid()))
     }
 
@@ -1322,25 +1451,6 @@ impl Tab {
     pub fn scrolled_back(&self) -> usize {
         self.retained.screen.scrolled_back
     }
-}
-
-/// The window's title: the tab title the program set, else its window title, else
-/// `termy`. What could act on a terminal or turn text around is taken out, and the
-/// title is cut to [`MAX_TITLE`] characters.
-pub fn clean_title(tab_title: Option<&str>, title: Option<&str>) -> String {
-    let clean = |title: &str| -> String {
-        title
-            .chars()
-            .filter(|c| !c.is_control() && !turns_text(*c) && !unseen(*c))
-            .take(MAX_TITLE)
-            .collect()
-    };
-    [tab_title, title]
-        .into_iter()
-        .flatten()
-        .map(clean)
-        .find(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| "termy".into())
 }
 
 /// A temporary view. Remember only overwritten cells and undo overlapping
@@ -1449,7 +1559,15 @@ fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
     if cols == 0 {
         return;
     }
-    let blank = Cell {
+    let start = screen.cells.len();
+    screen.cells.resize(start + cols, message_cell(colors));
+    paint_message(&mut screen.cells[start..], message, colors);
+    screen.rows += 1;
+    screen.wrapped.push(false);
+}
+
+fn message_cell(colors: &Colors) -> Cell {
+    Cell {
         c: ' ',
         fg: colors.background,
         bg: colors.yellow,
@@ -1458,10 +1576,13 @@ fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
         underline_color: None,
         cluster: 0,
         link: 0,
-    };
-    let start = screen.cells.len();
-    screen.cells.resize(start + cols, blank);
-    let row = &mut screen.cells[start..];
+    }
+}
+
+fn paint_message(row: &mut [Cell], message: &str, colors: &Colors) {
+    let cols = row.len();
+    let blank = message_cell(colors);
+    row.fill(blank);
     let mut col = 0;
     let mut cut = false;
     for c in std::iter::once(' ').chain(message.chars().filter(|c| !c.is_control())) {
@@ -1497,20 +1618,6 @@ fn add_message(screen: &mut Snapshot, message: &str, colors: &Colors) {
         }
         row[last] = Cell { c: '…', ..blank };
     }
-    screen.rows += 1;
-    screen.wrapped.push(false);
-}
-
-/// Whether `c` takes no room and shows nothing, or breaks a line: a title could
-/// hide text in it, or not be one line.
-fn unseen(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-}
-
-/// Whether `c` sets the direction text is laid out in: a title could show other
-/// text than it holds.
-fn turns_text(c: char) -> bool {
-    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 #[cfg(test)]
@@ -1520,6 +1627,7 @@ mod tests {
     use termy::session::{EventSink, SessionOptions};
 
     use super::*;
+    use crate::app::title::{MAX_TITLE, clean_title};
 
     /// A drawing area of 80 by 24 cells of Menlo at 1 pixel a point, or nearly.
     const SIZE: (u32, u32) = (740, 430);
@@ -2036,6 +2144,37 @@ mod tests {
         rig.tab.text_typed("sentinel");
         rig.shows("sentinel");
         assert_eq!(rig.tab.session.screen_text().trim(), "needlesentinel");
+    }
+
+    #[test]
+    fn rename_overlay_preserves_the_last_row_and_composed_input_stays_local() {
+        let mut rig = rig(
+            "stty raw -echo; printf 'ready\\033[999;1Hlast'; exec cat",
+            SIZE,
+        );
+        rig.shows("last");
+        rig.tab.picture().unwrap();
+        let screen = rig.tab.retained.screen.clone();
+        let size = rig.tab.grid();
+        assert!(rig.tab.perform(&Action::RenameTab));
+        rig.tab.text_typed("日本");
+        rig.tab.composing("語");
+        {
+            let shown = rig.tab.shown();
+            assert_eq!(shown.rows, screen.rows);
+            assert_eq!(shown.cell(shown.rows - 1, 1).c, 'R');
+            assert_eq!(shown.cell(shown.rows - 1, 13).c, '語');
+            assert!(shown.cursor.is_none());
+        }
+        assert_eq!(screen, rig.tab.retained.screen);
+        rig.tab.composing("");
+        rig.tab.text_typed("語");
+        rig.tab.key(KeyInput::press(Key::Enter, none()));
+        assert_eq!(rig.tab.title(), "日本語");
+        assert_eq!(size, rig.tab.grid());
+        rig.tab.text_typed("sentinel");
+        rig.shows("sentinel");
+        assert!(rig.tab.session.screen_text().contains("lastsentinel"));
     }
 
     #[test]

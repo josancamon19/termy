@@ -71,6 +71,7 @@ option_as_alt = "none"    # none | left | right | both
 # Shortcuts, added to (or overriding) the built-in ones.
 [keys.bindings]
 # "cmd+t" = "new_tab"
+# "cmd+shift+r" = "rename_tab"
 # "ctrl+shift+x" = { send = "\u001b[A" }
 # "cmd+k" = "none"        # removes a default
 

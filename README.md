@@ -61,11 +61,23 @@ size = 15
 background = "#101214"
 ```
 
+## Tab names
+
+Choose **Window → Rename Tab…** or press **⌘⇧R**. Type a name and press
+Return to save it, or Escape to cancel. To restore automatic naming, press
+⌘⇧R, Delete, then Return. To rebind the shortcut, use `rename_tab`.
+
+A name stays with its tab until you clear it or close the tab. Automatic
+names use the folder for plain shells and add the agent when recognized,
+as in `website · Codex`. Programs can still supply their own descriptive
+titles. A dot marks tabs that need your attention in either mode.
+
 ## Shortcuts
 
 | Keys | Does |
 |---|---|
 | ⌘N, ⌘T, ⌘W | New window, new tab, close tab |
+| ⌘⇧R | Rename the current tab |
 | ⌘⇧], ⌘⇧[, ⌃Tab, ⌃⇧Tab, ⌘1–9 | Switch tabs |
 | ⌘⇧A | Jump to the next tab that needs attention, across all windows |
 | ⌘C, ⌘V | Copy, paste (copied files paste as their paths) |

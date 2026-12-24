@@ -16,6 +16,7 @@ use crate::config::{Binding, KeysConfig};
 pub enum Action {
     NewWindow,
     NewTab,
+    RenameTab,
     CloseTab,
     NextTab,
     NextAttention,
@@ -48,6 +49,7 @@ impl Action {
         Some(match name {
             "new_window" => Action::NewWindow,
             "new_tab" => Action::NewTab,
+            "rename_tab" => Action::RenameTab,
             "close_tab" => Action::CloseTab,
             "next_tab" => Action::NextTab,
             "next_attention" => Action::NextAttention,
@@ -77,6 +79,7 @@ impl Action {
         let name = match self {
             Action::NewWindow => "new_window",
             Action::NewTab => "new_tab",
+            Action::RenameTab => "rename_tab",
             Action::CloseTab => "close_tab",
             Action::NextTab => "next_tab",
             Action::NextAttention => "next_attention",
@@ -171,6 +174,7 @@ fn defaults() -> HashMap<(Mods, Key), Action> {
     let mut actions = HashMap::from([
         ((CMD, Key::Char('n')), NewWindow),
         ((CMD, Key::Char('t')), NewTab),
+        ((cmd_shift, Key::Char('r')), RenameTab),
         ((CMD, Key::Char('w')), CloseTab),
         ((cmd_shift, Key::Char(']')), NextTab),
         ((CTRL, Key::Tab), NextTab),
@@ -251,6 +255,7 @@ mod tests {
         let mut all = vec![
             NewWindow,
             NewTab,
+            RenameTab,
             CloseTab,
             NextTab,
             NextAttention,
@@ -280,6 +285,7 @@ mod tests {
         let table = [
             ("cmd+n", NewWindow),
             ("cmd+t", NewTab),
+            ("cmd+shift+r", RenameTab),
             ("cmd+w", CloseTab),
             ("cmd+shift+]", NextTab),
             ("ctrl+tab", NextTab),
@@ -321,7 +327,7 @@ mod tests {
         }
         // And nothing else: these are the program's, or the system's.
         assert_eq!(bindings.len(), table.len() + 9);
-        assert_eq!(bindings.len(), 39);
+        assert_eq!(bindings.len(), 40);
         for shortcut in [
             "shift+enter",
             "enter",

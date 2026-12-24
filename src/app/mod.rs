@@ -9,6 +9,7 @@ mod spare;
 mod start;
 mod tab;
 mod tabs;
+mod title;
 mod trace;
 
 use std::ffi::{OsString, c_void};
@@ -77,6 +78,8 @@ enum Place {
 
 /// What wakes the event loop besides the system.
 pub enum UserEvent {
+    /// The user chose Rename Tab in the Window menu.
+    RenameTab,
     /// The session of the tab with this number has news.
     Mail(u64),
     /// A request that came on the automation socket.
@@ -303,7 +306,26 @@ struct Open {
     log: Arc<termy::control::EventLog>,
 }
 
+impl Open {
+    fn key(&mut self, input: termy::input::KeyInput) -> Option<Action> {
+        let renaming = self.tab.renaming();
+        let action = self.tab.key(input);
+        if renaming && !self.tab.renaming() {
+            self.window.set_title(&self.tab.title());
+        }
+        action
+    }
+}
+
 impl App {
+    fn update_menu(&self) {
+        platform::menu::rename_shortcut(
+            self.bindings
+                .get(Mods::SUPER | Mods::SHIFT, termy::input::Key::Char('r'))
+                == Some(&Action::RenameTab),
+        );
+    }
+
     /// Opens the first window, once the starter thread has handed over the program
     /// and what draws: the window is shown with its first frame drawn.
     fn open(&mut self, event_loop: &ActiveEventLoop, first: First) -> Result<(), String> {
@@ -348,9 +370,7 @@ impl App {
         tab.set_message(self.message.as_deref());
         // What the session said before there was a window to say it to.
         let changes = tab.mail();
-        if let Some(title) = &changes.title {
-            window.set_title(title);
-        }
+        window.set_title(&tab.title());
         self.clipboard(&changes, tab.focused());
         self.wrote |= changes.redraw;
         if tab.frame(Instant::now()) == Frame::Drawn {
@@ -456,6 +476,7 @@ impl App {
         };
         self.renderers = Some(Rc::clone(&renderers));
         self.bindings = Rc::new(bindings);
+        self.update_menu();
         let restart = self.config.shell != config.shell
             || font_changed
             || self.config.colors != config.colors
@@ -630,9 +651,7 @@ impl App {
         tab.set_refresh(refresh(&window));
         tab.set_message(self.message.as_deref());
         let changes = tab.mail();
-        if let Some(title) = &changes.title {
-            window.set_title(title);
-        }
+        window.set_title(&tab.title());
         let drawn = tab.frame(Instant::now()) == Frame::Drawn;
         if let (Place::Tab, Some(group)) = (place, &group) {
             groups::add_tab(group, &ns_window);
@@ -1128,7 +1147,7 @@ impl App {
             let input = termy::input::KeyInput::press(key, mods);
             let id = self.tabs.current().ok_or("there is no window yet")?;
             let open = self.tabs.get_mut(&id).ok_or("there is no window yet")?;
-            if let Some(action) = open.tab.key(input) {
+            if let Some(action) = open.key(input) {
                 self.perform(event_loop, id, action)?;
             }
         }
@@ -1198,7 +1217,13 @@ impl ApplicationHandler<UserEvent> for App {
         trace::step("resumed");
         // Tabs are made by the app alone: a window shown is not made a tab of another.
         event_loop.set_allows_automatic_window_tabbing(false);
-        platform::install_window_menu();
+        let proxy = self.proxy.clone();
+        platform::install_window_menu(move || {
+            if let Some(proxy) = proxy.get() {
+                let _ = proxy.send_event(UserEvent::RenameTab);
+            }
+        });
+        self.update_menu();
         if let Err(error) = self.open(event_loop, first) {
             eprintln!("termy: {error}");
             self.code = 1;
@@ -1209,6 +1234,11 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Mail(number) => self.mail(event_loop, number),
+            UserEvent::RenameTab => {
+                if let Some(open) = self.tabs.current_mut() {
+                    open.tab.perform(&Action::RenameTab);
+                }
+            }
             #[cfg(feature = "automation")]
             UserEvent::Automation(call) => self.automate(event_loop, call),
             #[cfg(feature = "automation")]
@@ -1259,7 +1289,7 @@ impl ApplicationHandler<UserEvent> for App {
                     repeat: event.repeat,
                     option_is_alt,
                 };
-                let action = key_input(&parts, mods).and_then(|input| open.tab.key(input));
+                let action = key_input(&parts, mods).and_then(|input| open.key(input));
                 if let Some(action) = action {
                     if let Err(error) = self.perform(event_loop, id, action) {
                         eprintln!("termy: {error}");
@@ -1329,6 +1359,13 @@ impl ApplicationHandler<UserEvent> for App {
             if !open.dropped.is_empty() {
                 let dropped = std::mem::take(&mut open.dropped);
                 open.tab.paste_paths(&dropped);
+            }
+            if let Some(at) = open.tab.folder_deadline() {
+                if at > now {
+                    next = Some(next.map_or(at, |other| other.min(at)));
+                } else if let Some(title) = open.tab.check_folder() {
+                    open.window.set_title(&title);
+                }
             }
             // A selection dragged past an edge scrolls on its own; a blinking cursor
             // blinks.

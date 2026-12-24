@@ -319,6 +319,107 @@ fn titles_reach_the_window() {
     app.wait_for_window(|window| window["title"] == "tab");
 }
 
+fn chords(app: &App, names: &[&str]) {
+    app.ok(&Request::Key {
+        chords: names.iter().map(|name| name.to_string()).collect(),
+    });
+}
+
+#[test]
+fn rename_tab_is_local_and_keeps_following_the_program_in_the_background() {
+    let app = App::start(
+        Some(SHELL),
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033]2;build\007ready'; read line; printf '\033]1;tests\007\007done'; sleep 30",
+        ],
+    );
+    app.wait("ready");
+    let rows = app.window()["rows"].clone();
+    app.act("rename_tab");
+    app.ok(&Request::Paste {
+        text: "  API 🚀\n\u{202e}  ".into(),
+    });
+    chords(&app, &["enter"]);
+    assert_eq!(app.window()["title"], "API 🚀");
+    assert_eq!(app.window()["rows"], rows);
+    assert_eq!(app.ok(&Request::Text { history: false }).trim(), "ready");
+    app.act("new_tab");
+    assert_ne!(app.window()["title"], "API 🚀");
+    app.ok(&Request::Select { tab: 1 });
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait("done");
+    wait_for_tabs(&app, |app| tab_of(app, 1).1);
+    assert_eq!(tab_of(&app, 1).0, "● API 🚀");
+    app.ok(&Request::Focus { focused: true });
+    assert_eq!(app.window()["title"], "API 🚀");
+    chords(&app, &["cmd+shift+r", "x", "escape"]);
+    assert_eq!(app.window()["title"], "API 🚀");
+    chords(&app, &["cmd+shift+r", "cmd+a", "backspace", "enter"]);
+    assert_eq!(app.window()["title"], "tests");
+}
+
+#[test]
+fn rename_tab_shortcut_edits_without_typing_into_the_pty() {
+    let app = App::start(None, &SHOWN);
+    app.wait("ready");
+    let rows = app.window()["rows"].clone();
+    tap(&app, 15, "R", "R", "cmd+shift");
+    chords(&app, &["a", "c", "left", "b"]);
+    assert_eq!(app.window()["rows"], rows);
+    tap(&app, code::RETURN, "\r", "\r", "");
+    app.wait_for_window(|w| w["title"] == "abc");
+    tap(&app, code::Z, "z", "z", "");
+    app.wait("^readyz$");
+}
+
+#[test]
+fn tab_names_distinguish_agents_and_follow_the_reported_folder() {
+    let app = App::start(
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf '\033]7;file://localhost/work/My%%20Project\007\033]1;codex\007'; read a; printf '\033]7;file://localhost/work/other\007'; read b; printf '\033]1;Release notes\007'; sleep 30",
+        ],
+    );
+    app.wait_for_window(|w| w["title"] == "My Project · Codex");
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait_for_window(|w| w["title"] == "other · Codex");
+    app.ok(&Request::Send { text: "\n".into() });
+    app.wait_for_window(|w| w["title"] == "Release notes");
+}
+
+#[test]
+fn tab_names_follow_cd_in_a_plain_shell_without_title_sequences() {
+    let app = App::start(Some(SHELL), &["/bin/sh"]);
+    app.wait(PROMPT);
+    app.ok(&Request::Paste {
+        text: "mkdir demo && cd demo".into(),
+    });
+    chords(&app, &["enter"]);
+    app.wait_for_window(|w| w["title"] == "demo");
+}
+
+#[test]
+fn rename_tab_can_be_rebound_without_leaving_a_menu_shortcut() {
+    let config = "[keys.bindings]\n\"cmd+shift+r\" = \"none\"\n\"cmd+i\" = \"rename_tab\"\n";
+    let app = App::start(Some(config), &SHOWN);
+    app.wait("ready");
+    assert!(
+        app.window()["menus"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "Window: Rename Tab…")
+    );
+    chords(&app, &["cmd+i", "a", "enter"]);
+    assert_eq!(app.window()["title"], "a");
+    chords(&app, &["cmd+shift+r", "z"]);
+    app.wait("^readyz$");
+}
+
 #[test]
 fn an_argument_that_is_not_one_is_said() {
     let folder = std::env::temp_dir().join(format!("termy-test-args-{}", std::process::id()));
@@ -1191,6 +1292,7 @@ fn the_window_menu_is_there() {
         .map(|item| item.as_str().unwrap())
         .collect();
     assert!(menus.contains(&"Window: Minimize ⌘M"), "{menus:?}");
+    assert!(menus.contains(&"Window: Rename Tab… ⌘⇧R"), "{menus:?}");
 }
 
 #[test]
@@ -1527,7 +1629,7 @@ fn markers_follow_the_config() {
     app.wait("ready");
     wait_for_tabs(&app, |app| tab_of(app, 1).1);
     let (title, _, badge) = tab_of(&app, 1);
-    assert_eq!((title.as_str(), badge), ("termy", Value::from("1")));
+    assert_eq!((title.as_str(), badge), ("Home", Value::from("1")));
     let app = App::start(Some("[attention]\ndock_badge = false\n"), &ring);
     app.wait("ready");
     wait_for_tabs(&app, |app| tab_of(app, 1).1);

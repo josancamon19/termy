@@ -3,13 +3,50 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
-use objc2::sel;
-use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2::{ClassType, DeclaredClass, declare_class, msg_send_id, mutability, sel};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_foundation::{MainThreadMarker, NSObject, NSString};
 
-/// Adds the Window menu: Minimize (Cmd+M), Zoom, Bring All to Front, and the windows.
+const RENAME: isize = 101;
+
+declare_class!(
+    struct RenameTarget;
+
+    unsafe impl ClassType for RenameTarget {
+        type Super = NSObject;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "TermyRenameTarget";
+    }
+
+    impl DeclaredClass for RenameTarget {
+        type Ivars = Box<dyn Fn()>;
+    }
+
+    unsafe impl RenameTarget {
+        #[method(renameTab:)]
+        fn rename(&self, _sender: &NSMenuItem) {
+            (self.ivars())();
+        }
+    }
+);
+
+/// Keep AppKit from intercepting the default shortcut when it is rebound.
+pub fn rename_shortcut(enabled: bool) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(main);
+    // SAFETY: access our own menu item on the main thread.
+    unsafe {
+        if let Some(rename) = app.windowsMenu().and_then(|m| m.itemWithTag(RENAME)) {
+            rename.setKeyEquivalent(&NSString::from_str(if enabled { "r" } else { "" }));
+        }
+    }
+}
+
+/// Adds the Window menu with a Rename Tab action for the current tab.
 /// Does nothing off the main thread, without a menu bar, or a second time.
-pub fn install_window_menu() {
+pub fn install_window_menu(on_rename: impl Fn() + 'static) {
     let Some(main) = MainThreadMarker::new() else {
         return;
     };
@@ -38,6 +75,22 @@ pub fn install_window_menu() {
     let menu = unsafe { NSMenu::initWithTitle(main.alloc(), &NSString::from_str("Window")) };
     menu.addItem(&item("Minimize", Some(sel!(performMiniaturize:)), "m"));
     menu.addItem(&item("Zoom", Some(sel!(performZoom:)), ""));
+    menu.addItem(&NSMenuItem::separatorItem(main));
+    let rename = item("Rename Tab…", Some(sel!(renameTab:)), "");
+    let target = main.alloc::<RenameTarget>().set_ivars(Box::new(on_rename));
+    // SAFETY: initialize the NSObject on the main thread. The represented
+    // object retains the target for the item's lifetime (target itself is weak).
+    unsafe {
+        let target: Retained<RenameTarget> = msg_send_id![super(target), init];
+        rename.setRepresentedObject(Some(&target));
+        rename.setTarget(Some(&target));
+        rename.setTag(RENAME);
+    }
+    rename.setKeyEquivalentModifierMask(
+        NSEventModifierFlags::NSEventModifierFlagCommand
+            | NSEventModifierFlags::NSEventModifierFlagShift,
+    );
+    menu.addItem(&rename);
     menu.addItem(&NSMenuItem::separatorItem(main));
     menu.addItem(&item("Bring All to Front", Some(sel!(arrangeInFront:)), ""));
     let top = item("Window", None, "");
@@ -73,7 +126,11 @@ pub fn menu_titles() -> Vec<String> {
                 let mut line = format!("{name}: {}", item.title());
                 let key = item.keyEquivalent().to_string();
                 if !key.is_empty() {
-                    line.push_str(&format!(" ⌘{}", key.to_uppercase()));
+                    let shift = item
+                        .keyEquivalentModifierMask()
+                        .contains(NSEventModifierFlags::NSEventModifierFlagShift);
+                    line.push_str(if shift { " ⌘⇧" } else { " ⌘" });
+                    line.push_str(&key.to_uppercase());
                 }
                 titles.push(line);
             }
